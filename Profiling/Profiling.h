@@ -4,6 +4,12 @@
 #include <Core/Timer.h>
 #include <span>
 
+// Pastes after expanding, so COLUMBUS_UNIQUE_NAME(Marker) is Marker123 rather than Marker__LINE__.
+// Scoped-marker macros use it so several can live in one scope.
+#define COLUMBUS_CONCAT_IMPL(A, B) A##B
+#define COLUMBUS_CONCAT(A, B) COLUMBUS_CONCAT_IMPL(A, B)
+#define COLUMBUS_UNIQUE_NAME(Prefix) COLUMBUS_CONCAT(Prefix, __LINE__)
+
 namespace Columbus
 {
 
@@ -78,7 +84,7 @@ namespace Columbus
 	#define DECLARE_COUNTING_PROFILING_COUNTER(counter) extern Columbus::ProfileCounterCounting counter;
 	#define IMPLEMENT_COUNTING_PROFILING_COUNTER(text, category, counter, resetEveryFrame) Columbus::ProfileCounterCounting counter (text, category, resetEveryFrame);
 
-	#define PROFILE_CPU(counter) Columbus::ProfileMarkerScopedCPU MarkerCPU(counter);
+	#define PROFILE_CPU(counter) Columbus::ProfileMarkerScopedCPU COLUMBUS_UNIQUE_NAME(MarkerCPU)(counter);
 	// #define PROFILE_GPU(counter) // TODO: use ProfileMarkerScopedGPU
 
 	void AddProfilingMemory(ProfileCounterMemory& Counter, u64 Bytes);

@@ -13,7 +13,8 @@ namespace Columbus
 		UAV,
 		AccelerationStructureStorage,
 		AccelerationStructureInput,
-		ShaderBindingTable
+		ShaderBindingTable,
+		IndirectArgs, // written by compute shaders, consumed by indirect dispatches
 	};
 
 	enum class BufferMapAccess

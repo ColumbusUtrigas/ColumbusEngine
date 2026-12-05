@@ -108,7 +108,7 @@ namespace Columbus
 		~ProfileMarkerScopedGPU();
 	};
 
-	#define PROFILE_GPU(counter, profiler, commandbuffer) Columbus::ProfileMarkerScopedGPU MarkerGPU ## __LINE__ (&counter, profiler, commandbuffer);
+	#define PROFILE_GPU(counter, profiler, commandbuffer) Columbus::ProfileMarkerScopedGPU COLUMBUS_UNIQUE_NAME(MarkerGPU)(&counter, profiler, commandbuffer);
 
 	template <typename T>
 	struct ResourceDeferredDestroyVulkan

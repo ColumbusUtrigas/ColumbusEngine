@@ -52,6 +52,8 @@ namespace Columbus
 		void SetScissor(i32 X, i32 Y, u32 Width, u32 Height);
 
 		void Dispatch(uint32 X, uint32 Y, uint32 Z);
+		// Args holds a VkDispatchIndirectCommand (three u32 group counts) at Offset.
+		void DispatchIndirect(const Buffer* Args, u64 Offset);
 		void Draw(uint32 vertexCount, uint32 instanceCount, uint32 firstVertex, uint32 firstInstance);
 		void DrawIndexed(uint32 indexCount, uint32 instanceCount, uint32 firstIndex, int32 vertexOffset, uint32 firstInstance);
 		void TraceRays(const RayTracingPipeline* pipeline, uint32_t x, uint32_t y, uint32_t depth);

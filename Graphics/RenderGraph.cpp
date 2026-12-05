@@ -27,6 +27,7 @@ IMPLEMENT_MEMORY_PROFILING_COUNTER("RG Textures", "RenderGraphMemory", MemoryCou
 IMPLEMENT_MEMORY_PROFILING_COUNTER("RG Buffers", "RenderGraphMemory", MemoryCounter_RenderGraphBuffers);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("RG CPU Side", "RenderGraphMemory", MemoryCounter_RenderGraphCPU);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("RG Allocator Waste", "RenderGraphMemory", MemoryCounter_RenderGraphAllocatorWaste);
+IMPLEMENT_MEMORY_PROFILING_COUNTER("RG Allocator Used", "RenderGraphMemory", MemoryCounter_RenderGraphAllocatorUsed);
 
 IMPLEMENT_GPU_PROFILING_COUNTER("RG GPU Frame", "RenderGraphGPU", GpuCounter_RenderGraphFrame);
 
@@ -934,6 +935,8 @@ namespace Columbus
 			}
 		}
 
+		// Peak use of the fixed pool this frame (RenderGraphMemoryPoolSize), including execution.
+		SetProfilingMemory(MemoryCounter_RenderGraphAllocatorUsed, Allocator.CurrentOffset);
 		Allocator.Clear();
 		ExecutionHasFinished = false;
 	}

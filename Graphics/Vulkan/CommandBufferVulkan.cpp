@@ -200,6 +200,12 @@ namespace Columbus
 		vkCmdDispatch(_CmdBuf, X, Y, Z);
 	}
 
+	void CommandBufferVulkan::DispatchIndirect(const Buffer* Args, u64 Offset)
+	{
+		COLUMBUS_ASSERT(Args != nullptr && Args->GetDesc().BindFlags == BufferType::IndirectArgs && Offset % 4 == 0);
+		vkCmdDispatchIndirect(_CmdBuf, static_cast<const BufferVulkan*>(Args)->_Buffer, Offset);
+	}
+
 	void CommandBufferVulkan::Draw(uint32 vertexCount, uint32 instanceCount, uint32 firstVertex, uint32 firstInstance)
 	{
 		vkCmdDraw(_CmdBuf, vertexCount, instanceCount, firstVertex, firstInstance);

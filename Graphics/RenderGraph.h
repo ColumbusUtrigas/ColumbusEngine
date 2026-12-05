@@ -29,6 +29,7 @@ DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_RenderGraphTextures);
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_RenderGraphBuffers);
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_RenderGraphCPU);
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_RenderGraphAllocatorWaste);
+DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_RenderGraphAllocatorUsed);
 
 DECLARE_GPU_PROFILING_COUNTER(GpuCounter_RenderGraphFrame);
 
@@ -583,7 +584,7 @@ namespace Columbus
 		RenderGraph& Graph;
 	};
 
-	#define RENDER_GRAPH_SCOPED_MARKER(Graph, Marker) RenderGraphScopedMarker _RG_ScopedMarker_##LINE(Graph, Marker);
+	#define RENDER_GRAPH_SCOPED_MARKER(Graph, Marker) RenderGraphScopedMarker COLUMBUS_UNIQUE_NAME(_RG_ScopedMarker_)(Graph, Marker);
 
 	struct RenderGraphExecuteParameters
 	{
