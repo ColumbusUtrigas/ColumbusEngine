@@ -25,6 +25,10 @@ namespace Columbus
 	{
 		Matrix Transform;
 		AccelerationStructure* Blas;
+
+		// Non-opaque for rays without RAY_FLAG_FORCE_OPAQUE, so their any-hit shader can reject
+		// cut-out texels. Every other instance is forced opaque and never invokes any-hit.
+		bool AlphaTested = false;
 	};
 
 	struct AccelerationStructureDesc

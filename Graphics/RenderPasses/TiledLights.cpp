@@ -19,6 +19,50 @@ namespace Columbus
 	static constexpr u32 LightTileSize = 16;
 	static constexpr u32 LightTileBits = 32;
 
+	// DeferredRenderContext::LightTouched holds, per half (frame parity), a bit for every possible
+	// GPU light, then after both bit halves, per half, a 4-word tile box for every possible light.
+	static constexpr u32 LightTouchedWordsPerHalf = (GPUScene::MaxGPULights + LightTileBits - 1) / LightTileBits;
+	static constexpr u32 LightRectWords           = 4; // see Shaders/RayTracedShadows/DenoiserShadowsRect.hlsli
+	static constexpr u32 LightRectWordsPerHalf    = GPUScene::MaxGPULights * LightRectWords;
+	static constexpr u32 LightTouchedTotalWords   = 2 * LightTouchedWordsPerHalf + 2 * LightRectWordsPerHalf;
+
+	static u32 GetLightRectWordOffset(u32 Half)
+	{
+		return 2 * LightTouchedWordsPerHalf + Half * LightRectWordsPerHalf;
+	}
+
+	u32 DeferredRenderContext::GetLightTouchedBit(u32 LightIndex, bool PreviousFrame) const
+	{
+		const bool Valid = PreviousFrame ? LightTouchedPrevValid : LightTouchedValid;
+
+		if (!Valid || LightIndex == ~0u || LightIndex >= (u32)GPUScene::MaxGPULights)
+		{
+			return ~0u;
+		}
+
+		const u32 Half = PreviousFrame ? (LightTouchedHalf ^ 1) : LightTouchedHalf;
+		return Half * LightTouchedWordsPerHalf * LightTileBits + LightIndex;
+	}
+
+	u32 DeferredRenderContext::GetLightRectRecord(u32 LightIndex, bool PreviousFrame) const
+	{
+		const bool Valid = PreviousFrame ? LightTouchedPrevValid : LightTouchedValid;
+
+		if (!Valid || LightIndex == ~0u || LightIndex >= (u32)GPUScene::MaxGPULights)
+		{
+			return ~0u;
+		}
+
+		const u32 Half = PreviousFrame ? (LightTouchedHalf ^ 1) : LightTouchedHalf;
+		return GetLightRectWordOffset(Half) + LightIndex * LightRectWords;
+	}
+
+	struct TiledLightsPrepareParams
+	{
+		u32 TouchedWordOffset = 0;
+		u32 RectWordOffset = 0;
+	};
+
 	struct TiledLightsPrepareShader
 	{
 		static constexpr const char* Path = "./PrecompiledShaders/TiledLightsPrepare.csd";
@@ -37,6 +81,8 @@ namespace Columbus
 			ShaderReadBuffer     Lights;
 			ShaderReadBuffer     Scene;
 			ShaderWriteBuffer    Tiles;
+			ShaderWriteBuffer    Touched;
+			ShaderPushConstants<TiledLightsPrepareParams> Constants { {}, ShaderType::Compute };
 		};
 
 		static void Bind(ShaderBinder& Binder, const Parameters& Params)
@@ -45,6 +91,8 @@ namespace Columbus
 			Binder.Bind(Params.Lights, 0, 1);
 			Binder.Bind(Params.Scene, 0, 2);
 			Binder.Bind(Params.Tiles, 0, 3);
+			Binder.Bind(Params.Touched, 0, 4);
+			Binder.Bind(Params.Constants);
 		}
 	};
 
@@ -53,9 +101,49 @@ namespace Columbus
 		PROFILE_CPU(CpuCounterPrepareTiledLights);
 		DeferredContext.LightTiles = -1;
 
+		// The touched bitmask exists and is bound every frame; it is only trusted while written.
+		if (DeferredContext.LightTouched == nullptr)
+		{
+			BufferDesc TouchedDesc(LightTouchedTotalWords * sizeof(u32), BufferType::UAV);
+			DeferredContext.LightTouched = Graph.Device->CreateBuffer(TouchedDesc, nullptr);
+			DeferredContext.LightTouchedValid = false;
+		}
+
+		DeferredContext.LightTouchedPrevValid = DeferredContext.LightTouchedValid;
+		DeferredContext.LightTouchedHalf     ^= 1;
+		DeferredContext.LightTouchedValid     = CVar_TiledLights.GetValue();
+		DeferredContext.LightTouchedRef       = Graph.RegisterExternalBuffer(DeferredContext.LightTouched, "TiledLightsTouched");
+
 		if (!CVar_TiledLights.GetValue())
 		{
 			return;
+		}
+
+		const u32 TouchedWordOffset = DeferredContext.LightTouchedHalf * LightTouchedWordsPerHalf;
+		const u32 RectWordOffset    = GetLightRectWordOffset(DeferredContext.LightTouchedHalf);
+		const u32 RectWordsUsed     = std::min((u32)Graph.Scene->Lights.Size(), (u32)GPUScene::MaxGPULights) * LightRectWords;
+
+		{
+			const RenderGraphBufferRef Touched = DeferredContext.LightTouchedRef;
+
+			RenderPassParameters Parameters;
+			RenderPassDependencies Dependencies(Graph.Allocator);
+			Dependencies.WriteBuffer(Touched, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+			// Only this frame's half; the other half keeps last frame's bits for history validation.
+			Graph.AddPass("ClearTiledLightsTouched", RenderGraphPassType::Compute, Parameters, Dependencies,
+				[Touched, TouchedWordOffset, RectWordOffset, RectWordsUsed](RenderGraphContext& Context)
+				{
+					const Buffer* TouchedBuffer = Context.GetRenderGraphBuffer(Touched).get();
+					Context.CommandBuffer->MemsetBuffer(TouchedBuffer, u64(TouchedWordOffset) * sizeof(u32), u64(LightTouchedWordsPerHalf) * sizeof(u32), 0);
+
+					// Boxes of lights past the scene's count are never read.
+					if (RectWordsUsed > 0)
+					{
+						Context.CommandBuffer->MemsetBuffer(TouchedBuffer, u64(RectWordOffset) * sizeof(u32), u64(RectWordsUsed) * sizeof(u32), 0);
+					}
+				}
+			);
 		}
 
 		const iVector2 TileCount    = (View.RenderSize + (LightTileSize - 1)) / LightTileSize;
@@ -70,6 +158,8 @@ namespace Columbus
 		ShaderParams.Lights = Graph.Scene->LightsBuffer;
 		ShaderParams.Scene  = Graph.Scene->SceneBuffer;
 		ShaderParams.Tiles  = DeferredContext.LightTiles;
+		ShaderParams.Touched = DeferredContext.LightTouchedRef;
+		ShaderParams.Constants.Value = { .TouchedWordOffset = TouchedWordOffset, .RectWordOffset = RectWordOffset };
 
 		RenderPassParameters Parameters;
 		RenderPassDependencies Dependencies(Graph.Allocator);

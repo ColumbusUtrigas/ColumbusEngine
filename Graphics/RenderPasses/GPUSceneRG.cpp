@@ -528,6 +528,9 @@ namespace Columbus
 						? Mesh.Deform->BLAS
 						: Mesh.MeshResource->BLAS;
 					Instance.Transform = Mesh.Transform;
+
+					const Material* Mat = Context.Scene->Materials.Get(Mesh.MaterialId);
+					Instance.AlphaTested = Mat != nullptr && Mat->ShadingMode == MaterialShadingMode::Masked;
 				}
 
 				Context.Device->UpdateAccelerationStructureBuffer(Context.Scene->TLAS, Context.CommandBuffer, (u32)Context.Scene->Meshes.Size());

@@ -6,6 +6,33 @@
 [[vk::binding(1, 0)]] StructuredBuffer<GPULight> Lights;
 [[vk::binding(2, 0)]] StructuredBuffer<GPUSceneStruct> Scene;
 [[vk::binding(3, 0)]] RWStructuredBuffer<uint> Tiles;
+// This frame's half of the persistent per-light "touches any tile" bitmask and per-light tile
+// bounding boxes, both cleared beforehand. Box layout: RayTracedShadows/DenoiserShadowsRect.hlsli.
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> Touched;
+
+[[vk::push_constant]]
+struct _Params
+{
+	uint TouchedWordOffset;
+	uint RectWordOffset;
+} Params;
+
+// Grows the light's box to include this tile. Every field only grows, so a stale plain load
+// can only cause a redundant atomic, never a missed one; it saves most of the contention.
+void GrowLightRect(uint LightId, uint2 Tile)
+{
+	const uint  Base  = Params.RectWordOffset + LightId * 4;
+	const uint4 Value = uint4(0xFFFFu - Tile, Tile + 1);
+
+	[unroll]
+	for (uint i = 0; i < 4; ++i)
+	{
+		if (Touched[Base + i] < Value[i])
+		{
+			InterlockedMax(Touched[Base + i], Value[i]);
+		}
+	}
+}
 
 static const uint LightsPerGroup = LightTileSize * LightTileSize;
 static const uint WordsPerGroup  = LightsPerGroup / LightTileBits;
@@ -186,6 +213,7 @@ void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint
 			if (LightIntersectsTile(Lights[LightId]))
 			{
 				InterlockedOr(LightMasks[GroupIndex / LightTileBits], 1u << (GroupIndex % LightTileBits));
+				GrowLightRect(LightId, GroupId.xy);
 			}
 		}
 
@@ -193,7 +221,13 @@ void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint
 
 		if (GroupIndex < WordsPerGroup && FirstWord + GroupIndex < WordsPerTile)
 		{
-			Tiles[TileOffset + FirstWord + GroupIndex] = LightMasks[GroupIndex];
+			const uint Mask = LightMasks[GroupIndex];
+			Tiles[TileOffset + FirstWord + GroupIndex] = Mask;
+
+			if (Mask != 0)
+			{
+				InterlockedOr(Touched[Params.TouchedWordOffset + FirstWord + GroupIndex], Mask);
+			}
 		}
 
 		GroupMemoryBarrierWithGroupSync();

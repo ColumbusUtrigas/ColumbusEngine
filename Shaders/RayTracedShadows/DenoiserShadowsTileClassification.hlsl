@@ -39,7 +39,17 @@ struct _Params {
 	int2 BufferDimensions;
 	int2 PackedBufferDimensions;
 	int FirstFrame;
+	uint RectRecord;     // this frame, ~0u: whole screen
+	uint Indirect;
+	uint PrevRectRecord; // last frame's box, at the light's index then; ~0u: whole screen
 } Params;
+
+[[vk::binding(11, 0)]] StructuredBuffer<uint> LightTouched;
+
+#include "DenoiserShadowsRect.hlsli"
+
+// This light's screen box (see DenoiserShadowsRect.hlsli). Groups outside it do nothing; an
+// indirect launch covers only the box and starts at its origin.
 
 RWTexture2D<uint> PackedTilesBuffer : register(u0);
 
@@ -161,6 +171,30 @@ bool FFX_DNSR_Shadows_IsShadowReciever(uint2 did)
 int FFX_DNSR_Shadows_IsFirstFrame()
 {
 	return Params.FirstFrame == 1;
+}
+
+// Last frame's history was only computed inside last frame's box (empty when the light was
+// skipped); outside it the history textures hold stale or aliased data.
+bool FFX_DNSR_Shadows_IsHistoryInPreviousRect(int2 history_pos)
+{
+	if (Params.PrevRectRecord == 0xffffffffu)
+	{
+		return true;
+	}
+
+	const uint2 Size = uint2(Params.BufferDimensions);
+	const RTShadowDenoiseRect Rect = ReadRTShadowDenoiseRect(LightTouched, Params.PrevRectRecord, Size);
+
+	if (IsRTShadowDenoiseRectEmpty(Rect))
+	{
+		return false;
+	}
+
+	// Only box edges inside the screen had unwritten neighbours; screen edges clamp as usual.
+	const int  Inset = int(RTShadowDenoiseHistoryInset);
+	const int2 Min   = int2(Rect.Min) + select(Rect.Min > 0, int2(Inset, Inset), int2(0, 0));
+	const int2 Max   = int2(Rect.Max) - select(Rect.Max < Size, int2(Inset, Inset), int2(0, 0));
+	return all(history_pos >= Min) && all(history_pos < Max);
 }
 
 // end user code
@@ -604,6 +638,7 @@ void FFX_DNSR_Shadows_TileClassification(uint group_index, uint2 gid)
 	const float2 history_uv = uv;
 #endif
 	const int2 history_pos = history_uv * FFX_DNSR_Shadows_GetBufferDimensions();
+	const bool history_in_rect = FFX_DNSR_Shadows_IsHistoryInPreviousRect(history_pos);
 
 	const uint2 tile_index = FFX_DNSR_Shadows_GetTileIndexFromPixelPosition(did);
 	const uint linear_tile_index = FFX_DNSR_Shadows_LinearTileIndex(tile_index, FFX_DNSR_Shadows_GetBufferDimensions().x);
@@ -647,6 +682,11 @@ void FFX_DNSR_Shadows_TileClassification(uint group_index, uint2 gid)
 			clip_space_z_dbg = disoc.clip_space_z;
 			reprojected_ndc_xy_dbg = disoc.reprojected_ndc_xy;
 			clip_space_raw_dbg = disoc.clip_space_before_divide;
+			if (!history_in_rect)
+			{
+				disoc.is_disoccluded = true;
+				is_disoccluded_dbg = true;
+			}
 			const float3 previous_moments = disoc.is_disoccluded ? float3(0.0f, 0.0f, 0.0f)
 				: FFX_DNSR_Shadows_ReadPreviousMomentsBuffer(history_pos);
 
@@ -684,7 +724,7 @@ void FFX_DNSR_Shadows_TileClassification(uint group_index, uint2 gid)
 
 			float shadow_previous = shadow_current;
 			history_uv_valid_dbg = (all(history_uv > 0.0) && all(history_uv < 1.0)) ? 1.0 : 0.0;
-			if (FFX_DNSR_Shadows_IsFirstFrame() == 0)
+			if (FFX_DNSR_Shadows_IsFirstFrame() == 0 && history_in_rect)
 			{
 				shadow_previous = FFX_DNSR_Shadows_ReadHistory(history_uv);
 			}
@@ -833,7 +873,15 @@ void FFX_DNSR_Shadows_TileClassification(uint group_index, uint2 gid)
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
-	FFX_DNSR_Shadows_TileClassification(groupIndex, gid.xy);
+	const RTShadowDenoiseRect Rect = ReadRTShadowDenoiseRect(LightTouched, Params.RectRecord, uint2(Params.BufferDimensions));
+	uint2 GroupId = gid.xy;
+
+	if (!MapRTShadowDenoiseGroup(Rect, Params.Indirect, uint2(8, 8), GroupId))
+	{
+		return;
+	}
+
+	FFX_DNSR_Shadows_TileClassification(groupIndex, GroupId);
 }
 
 #endif

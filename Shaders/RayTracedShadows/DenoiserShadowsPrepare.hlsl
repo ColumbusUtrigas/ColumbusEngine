@@ -48,7 +48,16 @@ void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint3 did : SV_
 struct _Params {
 	int2 BufferDimensions;
 	int2 PackedBufferDimensions;
+	uint RectRecord; // ~0u: whole screen
+	uint Indirect;
 } Params;
+
+[[vk::binding(2, 0)]] StructuredBuffer<uint> LightTouched;
+
+#include "DenoiserShadowsRect.hlsli"
+
+// This light's screen box (see DenoiserShadowsRect.hlsli). Groups outside it do nothing; an
+// indirect launch covers only the box and starts at its origin.
 
 uint2 FFX_DNSR_Shadows_GetBufferDimensions()
 {
@@ -100,7 +109,16 @@ void FFX_DNSR_Shadows_PrepareShadowMask(uint2 gtid, uint2 gid)
 [numthreads(8, 4, 1)]
 void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
 {
-	FFX_DNSR_Shadows_PrepareShadowMask(gtid.xy, gid.xy);
+	// One group handles 4x4 packed tiles of 8x4 pixels.
+	const RTShadowDenoiseRect Rect = ReadRTShadowDenoiseRect(LightTouched, Params.RectRecord, uint2(Params.BufferDimensions));
+	uint2 GroupId = gid.xy;
+
+	if (!MapRTShadowDenoiseGroup(Rect, Params.Indirect, uint2(32, 16), GroupId))
+	{
+		return;
+	}
+
+	FFX_DNSR_Shadows_PrepareShadowMask(gtid.xy, GroupId);
 }
 #endif
 

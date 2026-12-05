@@ -4,6 +4,8 @@
 #include "Graphics/ShaderCache.h"
 #include "RenderPasses.h"
 
+#include <memory>
+#include <type_traits>
 #include <utility>
 
 namespace Columbus
@@ -13,6 +15,12 @@ namespace Columbus
 
 	ConsoleVariable<bool> CVar_PackRTShadows("r.RTShadows.DirectPacked", "Write denoised RT shadows directly to 8x4 bit masks with atomics, bypassing compaction.", false);
 
+	ConsoleVariable<bool> CVar_SkipUnlitRTShadows("r.RTShadows.SkipUnlit", "Skip shadow rays for pixels the light cannot shade: facing away from it, or behind a one-sided area light.", true);
+
+	ConsoleVariable<bool> CVar_SkipUntouchedRTShadowDenoise("r.RTShadows.SkipUntouchedDenoise", "Skip denoiser work for RT shadow lights that touch no screen tile (requires r.TiledLights).", true);
+
+	ConsoleVariable<bool> CVar_CheckerboardRTShadows("r.RTShadows.Checkerboard", "Trace denoised lights at half the pixels per frame, alternating; untraced pixels take a neighbour's sample.", false);
+
 	ConsoleVariable<bool> Cvar_Denoiser("r.RTShadows.Denoiser", "Controls whether shadow denoiser is active or not", true);
 
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterRayTracedShadows);
@@ -21,17 +29,29 @@ namespace Columbus
 	IMPLEMENT_GPU_PROFILING_COUNTER("Raytraced Shadows", "RenderGraphGPU", GpuCounterRayTracedShadows);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Raytraced Shadows Denoise", "RenderGraphGPU", GpuCounterRayTracedShadowsDenoise);
 
+	// Per-stage breakdown, nested inside the denoise total above.
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterRTShadowsDenoisePrepare);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterRTShadowsDenoiseTileClassification);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterRTShadowsDenoiseFilter);
+
+	IMPLEMENT_GPU_PROFILING_COUNTER("RT Shadows Denoise Prepare", "RenderGraphGPU", GpuCounterRTShadowsDenoisePrepare);
+	IMPLEMENT_GPU_PROFILING_COUNTER("RT Shadows Denoise Tile Classification", "RenderGraphGPU", GpuCounterRTShadowsDenoiseTileClassification);
+	IMPLEMENT_GPU_PROFILING_COUNTER("RT Shadows Denoise Filter", "RenderGraphGPU", GpuCounterRTShadowsDenoiseFilter);
+
 	struct RTShadowParams
 	{
 		u32 Random      = 0;
 		u32 LightId     = 0;
 		u32 ShadowCount = 0;
+		u32 SkipUnlit   = 0;
+		u32 CheckerboardFrame = ~0u; // ~0u: trace every pixel
 	};
 
-	// Matches the shader's uint4[8] constant-buffer layout; one bit per RT mask slot.
+	// Matches the shader's two uint4[8] constant-buffer arrays; one bit per RT mask slot each.
 	struct RTShadowOutputModes
 	{
-		u32 PackedBits[8][4]{};
+		u32 PackedBits[8][4]{};       // the mask is an 8x4 bitmask texture
+		u32 CheckerboardBits[8][4]{}; // the mask is denoised, so half its pixels are traced
 
 		bool IsPacked(u32 Index) const
 		{
@@ -42,15 +62,22 @@ namespace Columbus
 		{
 			PackedBits[Index / 128][(Index / 32) % 4] |= 1u << (Index % 32);
 		}
+
+		void SetCheckerboard(u32 Index)
+		{
+			CheckerboardBits[Index / 128][(Index / 32) % 4] |= 1u << (Index % 32);
+		}
 	};
 
 	static_assert(RTShadowMaskDescriptorCount <= 1024);
-	static_assert(sizeof(RTShadowOutputModes) == 128);
+	static_assert(sizeof(RTShadowOutputModes) == 256);
 
 	struct RTShadowDenoiserPrepareParams
 	{
 		iVector2 BufferDimensions{};
 		iVector2 PackedBufferDimensions{};
+		u32 RectRecord = ~0u; // see RTShadowDenoiserTouched
+		u32 Indirect   = 0;
 	};
 
 	struct RTShadowDenoiserTileClassificationParams
@@ -63,6 +90,9 @@ namespace Columbus
 		iVector2 BufferDimensions{};
 		iVector2 PackedBufferDimensions{};
 		int FirstFrame = 0;
+		u32 RectRecord     = ~0u;
+		u32 Indirect       = 0;
+		u32 PrevRectRecord = ~0u;
 	};
 
 	struct RTShadowDenoiserFilterParams
@@ -71,6 +101,8 @@ namespace Columbus
 		iVector2 BufferDimensions{};
 		u32 PassIndex = 0;
 		u32 StepSize = 1;
+		u32 RectRecord = ~0u;
+		u32 Indirect   = 0;
 	};
 
 	struct RTShadowTraceShader
@@ -107,6 +139,7 @@ namespace Columbus
 			ShaderGPUScene Scene;
 			ShaderAccelerationStructure AccelerationStructure;
 			ShaderSampledTexture InputDepth { TextureBindingFlags::AspectDepth };
+			ShaderSampledTexture InputNormal;
 			ShaderArray<ShaderStorageTexture> OutputShadows;
 			ShaderReadBuffer LightTiles;
 			ShaderConstants<RTShadowOutputModes> OutputModes{};
@@ -119,10 +152,8 @@ namespace Columbus
 			Binder.Bind(Params.Scene);
 			Binder.Bind(Params.AccelerationStructure, 2, 0);
 			Binder.Bind(Params.InputDepth, 2, 1);
-			if (Params.DirectPacked)
-			{
-				Binder.Bind(Params.OutputModes, 3, 0);
-			}
+			Binder.Bind(Params.InputNormal, 2, 2);
+			Binder.Bind(Params.OutputModes, 3, 0);
 
 			for (u32 i = 0; i < Params.OutputShadows.Count; i++)
 			{
@@ -139,13 +170,14 @@ namespace Columbus
 				}
 				else
 				{
-					Binder.Bind(Output, 2, Params.LightTiles.Ref != -1 ? 3 : 2, i);
+					// Variable-count array: must be the highest binding of set 2.
+					Binder.Bind(Output, 2, Params.LightTiles.Ref != -1 ? 4 : 3, i);
 				}
 			}
 
 			if (Params.LightTiles.Ref != -1)
 			{
-				Binder.Bind(Params.LightTiles, 2, 2);
+				Binder.Bind(Params.LightTiles, 2, 3);
 			}
 
 			Binder.Bind(Params.Constants);
@@ -163,6 +195,7 @@ namespace Columbus
 		{
 			ShaderReadStorageTexture InputBuffer;
 			ShaderStorageTexture PackedOutputBuffer;
+			ShaderReadBuffer LightTouched;
 			ShaderPushConstants<RTShadowDenoiserPrepareParams> Constants { {}, ShaderType::Compute };
 		};
 
@@ -170,6 +203,7 @@ namespace Columbus
 		{
 			Binder.Bind(Params.InputBuffer, 0, 0);
 			Binder.Bind(Params.PackedOutputBuffer, 0, 1);
+			Binder.Bind(Params.LightTouched, 0, 2);
 			Binder.Bind(Params.Constants);
 		}
 	};
@@ -194,6 +228,7 @@ namespace Columbus
 			ShaderStorageTexture Metadata;
 			ShaderSampledTexture History;
 			ShaderStaticSampler HistorySampler { SamplerDesc::Create<TextureFilter2::Linear, TextureAddressMode::ClampToEdge>() };
+			ShaderReadBuffer LightTouched;
 			ShaderPushConstants<RTShadowDenoiserTileClassificationParams> Constants { {}, ShaderType::Compute };
 		};
 
@@ -210,6 +245,7 @@ namespace Columbus
 			Binder.Bind(Params.Metadata, 0, 8);
 			Binder.Bind(Params.History, 0, 9);
 			Binder.Bind(Params.HistorySampler, 0, 10);
+			Binder.Bind(Params.LightTouched, 0, 11);
 			Binder.Bind(Params.Constants);
 		}
 	};
@@ -229,6 +265,7 @@ namespace Columbus
 			ShaderReadStorageTexture Metadata;
 			ShaderStorageTexture Output;
 			ShaderStorageTexture History;
+			ShaderReadBuffer LightTouched;
 			ShaderPushConstants<RTShadowDenoiserFilterParams> Constants { {}, ShaderType::Compute };
 		};
 
@@ -240,21 +277,202 @@ namespace Columbus
 			Binder.Bind(Params.Metadata, 0, 3);
 			Binder.Bind(Params.Output, 0, 4);
 			Binder.Bind(Params.History, 0, 5);
+			Binder.Bind(Params.LightTouched, 0, 6);
 			Binder.Bind(Params.Constants);
 		}
 	};
 
-	struct RTShadowDenoiserDummies
+	// Group counts of the denoiser dispatches at a render size, shared by direct and indirect paths.
+	struct RTShadowDenoiserGroups
 	{
-		RenderGraphTextureRef Final   = -1;
-		RenderGraphTextureRef History = -1;
+		iVector2 Prepare; // prepare shader iterates over 4x4 tiles of 8x4 pixels
+		iVector2 Tiles;   // tile classification and filter: 8x8 pixel groups
 	};
 
-	// implements AMD FidelityFX Shadow Denoiser
-	RenderGraphTextureRef DenoiseRayTracedShadow(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, RenderGraphTextureRef Shadow, RTShadowDenoiserHistory& History, RTShadowDenoiserDummies& Dummies, bool Render, bool Packed = false)
+	static RTShadowDenoiserGroups GetDenoiserGroups(iVector2 RenderSize)
 	{
-		RENDER_GRAPH_SCOPED_MARKER(Graph, "Raytraced Shadows Denoise");
+		const iVector2 PackedTiles = iVector2((RenderSize.X + 7) / 8, (RenderSize.Y + 3) / 4);
+		return { (PackedTiles + 3) / 4, iVector2((RenderSize.X + 7) / 8, (RenderSize.Y + 7) / 8) };
+	}
 
+	// Two VkDispatchIndirectCommand records per dense light index; mirrored in DenoiserShadowsArgs.hlsl.
+	static constexpr u32 RTShadowDenoiseArgsStride        = 6 * sizeof(u32);
+	static constexpr u32 RTShadowDenoiseArgsPrepareOffset = 0;
+	static constexpr u32 RTShadowDenoiseArgsTilesOffset   = 3 * sizeof(u32);
+
+	struct RTShadowDenoiseArgsParams
+	{
+		u32 LightCount      = 0;
+		u32 FirstRectRecord = 0;
+		iVector2 RenderSize{};
+	};
+
+	struct RTShadowDenoiseArgsShader
+	{
+		static constexpr const char* Path = "./PrecompiledShaders/RayTracedShadows/DenoiserShadowsArgs.csd";
+
+		struct Permutation {};
+		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder) {}
+
+		struct Parameters
+		{
+			ShaderReadBuffer LightTouched;
+			ShaderWriteBuffer Args;
+			ShaderPushConstants<RTShadowDenoiseArgsParams> Constants { {}, ShaderType::Compute };
+		};
+
+		static void Bind(ShaderBinder& Binder, const Parameters& Params)
+		{
+			Binder.Bind(Params.LightTouched, 0, 0);
+			Binder.Bind(Params.Args, 0, 1);
+			Binder.Bind(Params.Constants);
+		}
+	};
+
+	// Returns -1 when lights are denoised over the whole screen (skipping off, or no tile data this frame).
+	static RenderGraphBufferRef BuildDenoiseIndirectArgs(RenderGraph& Graph, const RenderView& View, const DeferredRenderContext& Context)
+	{
+		const u32 LightCount = (u32)Graph.Scene->Lights.Size();
+		const u32 FirstRect  = Context.GetLightRectRecord(0, false);
+
+		if (!CVar_SkipUntouchedRTShadowDenoise.GetValue() || LightCount == 0 || FirstRect == ~0u)
+		{
+			return -1;
+		}
+
+		// The graph pools buffers by exact size. Round the capacity up so adding or removing lights
+		// (or views with different light counts) reuses one buffer instead of reallocating.
+		u64 Capacity = 64;
+		while (Capacity < LightCount)
+		{
+			Capacity *= 2;
+		}
+
+		const RenderGraphBufferRef Args = Graph.CreateBuffer(BufferDesc(Capacity * RTShadowDenoiseArgsStride, BufferType::IndirectArgs), "RTShadowDenoiseIndirectArgs");
+
+		RTShadowDenoiseArgsShader::Parameters ArgsParams;
+		ArgsParams.LightTouched = Context.LightTouchedRef;
+		ArgsParams.Args = Args;
+		ArgsParams.Constants.Value = {
+			.LightCount     = LightCount,
+			.FirstRectRecord = FirstRect,
+			.RenderSize      = View.RenderSize,
+		};
+
+		RenderPassParameters Parameters;
+		RenderPassDependencies Dependencies(Graph.Allocator);
+		Dependencies.Bind<RTShadowDenoiseArgsShader>(ArgsParams);
+
+		Graph.AddPass("BuildRTShadowDenoiseArgs", RenderGraphPassType::Compute, Parameters, Dependencies, [ArgsParams, LightCount](RenderGraphContext& Context)
+		{
+			ComputePipeline* Pipeline = GetComputePipeline<RTShadowDenoiseArgsShader>(Context, {});
+			Context.CommandBuffer->BindComputePipeline(Pipeline);
+			Context.BindComputeParameters<RTShadowDenoiseArgsShader>(Pipeline, ArgsParams);
+			Context.CommandBuffer->Dispatch((LightCount + 63) / 64, 1, 1);
+		});
+
+		return Args;
+	}
+
+	// Either an indirect record for this light or a direct group count.
+	static void DispatchDenoise(RenderGraphContext& Context, RenderGraphBufferRef Args, u32 Offset, iVector2 Groups)
+	{
+		if (Args != -1)
+		{
+			Context.CommandBuffer->DispatchIndirect(Context.GetRenderGraphBuffer(Args).get(), Offset);
+		}
+		else
+		{
+			Context.CommandBuffer->Dispatch((u32)Groups.X, (u32)Groups.Y, 1);
+		}
+	}
+
+	// implements AMD FidelityFX Shadow Denoiser
+	// Which bits of DeferredRenderContext::LightTouched gate one light's denoiser work.
+	struct RTShadowDenoiserTouched
+	{
+		RenderGraphBufferRef Buffer = -1;
+		u32 LightIndex = ~0u;
+		u32 RectRecord     = ~0u; // this frame's screen box in Buffer; ~0u denoises the whole screen
+		u32 PrevRectRecord = ~0u; // box last frame's history is valid in; ~0u: whole screen
+		RenderGraphBufferRef Args = -1; // indirect dispatch records, indexed by LightIndex
+	};
+
+	static RTShadowDenoiserTouched GetDenoiserTouched(const DeferredRenderContext& Context, const RTShadowDenoiserHistory& History, u32 LightIndex, RenderGraphBufferRef Args)
+	{
+		// Last frame's box limits the history whether or not this frame uses one.
+		const u32 PrevRectRecord = History.Valid && History.LastPartial ? Context.GetLightRectRecord(History.LastLightIndex, true) : ~0u;
+
+		if (!CVar_SkipUntouchedRTShadowDenoise.GetValue())
+		{
+			return RTShadowDenoiserTouched { .Buffer = Context.LightTouchedRef, .LightIndex = LightIndex, .PrevRectRecord = PrevRectRecord };
+		}
+
+		return RTShadowDenoiserTouched {
+			.Buffer         = Context.LightTouchedRef,
+			.LightIndex     = LightIndex,
+			.RectRecord     = Context.GetLightRectRecord(LightIndex, false),
+			.PrevRectRecord = PrevRectRecord,
+			.Args           = Args,
+		};
+	}
+
+	// One light's denoiser parameters for every stage. The lights are collected first and each
+	// stage is then recorded as one pass over all of them (AddDenoisePasses), so the GPU waits at a
+	// barrier once per stage rather than once per light and stage.
+	struct RTShadowDenoiseLight
+	{
+		bool Packed = false; // the trace wrote packed masks; no prepare stage
+		RenderGraphBufferRef Args = -1;
+		u32 PrepareArgsOffset = 0;
+		u32 TilesArgsOffset   = 0;
+		RTShadowDenoiserPrepareShader::Parameters PrepareParams;
+		RTShadowDenoiserTileClassificationShader::Parameters TileParams;
+		RTShadowDenoiserFilterShader::Parameters FilterParams[3];
+	};
+
+	// Fixed-capacity array in graph frame memory, which lives until the graph has executed. It is
+	// allocated once at its final size: the frame allocator never frees, so a growing container
+	// would leave every outgrown copy behind.
+	struct RTShadowDenoiseList
+	{
+		static_assert(std::is_trivially_destructible_v<RTShadowDenoiseLight>, "frame memory is released without destructors");
+
+		RTShadowDenoiseLight* Data = nullptr;
+		u32 Count    = 0;
+		u32 Capacity = 0;
+
+		RTShadowDenoiseList(RenderGraphAllocator& Allocator, u32 InCapacity) : Capacity(InCapacity)
+		{
+			if (Capacity > 0)
+			{
+				void* Raw = Allocator.Allocate(sizeof(RTShadowDenoiseLight) * Capacity + alignof(RTShadowDenoiseLight));
+				Data = reinterpret_cast<RTShadowDenoiseLight*>((reinterpret_cast<uintptr_t>(Raw) + alignof(RTShadowDenoiseLight) - 1) & ~uintptr_t(alignof(RTShadowDenoiseLight) - 1));
+			}
+		}
+
+		RTShadowDenoiseLight& Add()
+		{
+			COLUMBUS_ASSERT(Count < Capacity);
+			return *new (&Data[Count++]) RTShadowDenoiseLight();
+		}
+	};
+
+	// A view of lights in an RTShadowDenoiseList, cheap to capture in pass lambdas.
+	struct RTShadowDenoiseSpan
+	{
+		const RTShadowDenoiseLight* Data = nullptr;
+		u32 Count = 0;
+
+		const RTShadowDenoiseLight* begin() const { return Data; }
+		const RTShadowDenoiseLight* end() const { return Data + Count; }
+		bool empty() const { return Count == 0; }
+	};
+
+	// Declares the light's denoiser resources and, when Render, adds its parameters to Lights.
+	// Returns the texture deferred lighting reads, written by the light's final filter pass.
+	RenderGraphTextureRef SetupRTShadowDenoise(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, RenderGraphTextureRef Shadow, RTShadowDenoiserHistory& History, const RTShadowDenoiserTouched& Touched, bool Render, bool Packed, RTShadowDenoiseList& Lights)
+	{
 		iVector2 ShadowSize = View.RenderSize;
 
 		// 8x4 tiles
@@ -284,51 +502,39 @@ namespace Columbus
 		const auto TmpHistory0    = Graph.CreateTexture(HistoryShadowDesc, "ShadowDenoiserFilterTmpHistory0");
 		const auto TmpHistory1    = Graph.CreateTexture(HistoryShadowDesc, "ShadowDenoiserFilterTmpHistory1");
 
-		if (Dummies.Final == -1)
-		{
-			// Only the active output is written; share format-correct bindings for the inactive slots.
-			TextureDesc2 DummyDesc { .Usage = TextureUsage::Storage, .Width = 1, .Height = 1, .Format = TextureFormat::R8 };
-			Dummies.Final = Graph.CreateTexture(DummyDesc, "ShadowDenoiserDummyFinalOutput");
+		// Each filter pass writes only one of its two outputs; the other is bound to a 1x1 dummy.
+		// Per light, because one batched stage dispatches every light without barriers between.
+		const auto DummyFinal   = Graph.CreateTexture(TextureDesc2 { .Usage = TextureUsage::Storage, .Width = 1, .Height = 1, .Format = TextureFormat::R8 }, "ShadowDenoiserDummyFinalOutput");
+		const auto DummyHistory = Graph.CreateTexture(TextureDesc2 { .Usage = TextureUsage::Storage, .Width = 1, .Height = 1, .Format = TextureFormat::RG16F }, "ShadowDenoiserDummyHistoryOutput");
 
-			DummyDesc.Format = TextureFormat::RG16F;
-			Dummies.History = Graph.CreateTexture(DummyDesc, "ShadowDenoiserDummyHistoryOutput");
-		}
-
+		// Read by GetDenoiserTouched for this light's next frame, so update after it ran.
 		History.Valid = Render;
+		History.LastLightIndex = Render ? Touched.LightIndex : ~0u;
+		History.LastPartial    = Render && Touched.RectRecord != ~0u;
 
 		if (!Render)
 		{
 			return Shadow;
 		}
 
+		RTShadowDenoiseLight& Light = Lights.Add();
+		Light.Packed            = Packed;
+		Light.Args              = Touched.Args;
+		Light.PrepareArgsOffset = Touched.LightIndex * RTShadowDenoiseArgsStride + RTShadowDenoiseArgsPrepareOffset;
+		Light.TilesArgsOffset   = Touched.LightIndex * RTShadowDenoiseArgsStride + RTShadowDenoiseArgsTilesOffset;
+
+		const u32 Indirect = Touched.Args != -1;
+
 		// Prepare
-		if (!Packed)
-		{
-			RTShadowDenoiserPrepareShader::Parameters PrepareParams;
-			PrepareParams.InputBuffer = Shadow;
-			PrepareParams.PackedOutputBuffer = RTShadowTiles;
-			PrepareParams.Constants.Value = {
-				.BufferDimensions = ShadowSize,
-				.PackedBufferDimensions = TilesSize,
-			};
-
-			RenderPassParameters Parameters;
-
-			RenderPassDependencies Dependencies(Graph.Allocator);
-			Dependencies.Bind<RTShadowDenoiserPrepareShader>(PrepareParams);
-
-			Graph.AddPass("ShadowDenoisePrepare", RenderGraphPassType::Compute, Parameters, Dependencies, [TilesSize, PrepareParams](RenderGraphContext& Context)
-			{
-				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterRayTracedShadowsDenoise, Context);
-
-				iVector2 GroupCount = (TilesSize + 3) / 4; // prepare shader iterates over 4x4 tiles
-
-				ComputePipeline* Pipeline = GetComputePipeline<RTShadowDenoiserPrepareShader>(Context, RTShadowDenoiserPrepareShader::Permutation {});
-				Context.CommandBuffer->BindComputePipeline(Pipeline);
-				Context.BindComputeParameters<RTShadowDenoiserPrepareShader>(Pipeline, PrepareParams);
-				Context.CommandBuffer->Dispatch((u32)GroupCount.X, (u32)GroupCount.Y, 1);
-			});
-		}
+		Light.PrepareParams.InputBuffer = Shadow;
+		Light.PrepareParams.PackedOutputBuffer = RTShadowTiles;
+		Light.PrepareParams.LightTouched = Touched.Buffer;
+		Light.PrepareParams.Constants.Value = {
+			.BufferDimensions = ShadowSize,
+			.PackedBufferDimensions = TilesSize,
+			.RectRecord = Touched.RectRecord,
+			.Indirect = Indirect,
+		};
 
 		// Tile classification
 		{
@@ -354,7 +560,7 @@ namespace Columbus
 
 			Matrix ViewToPrevView = Rprev * Tdelta * InvRcur;
 
-			RTShadowDenoiserTileClassificationShader::Parameters TileParams;
+			RTShadowDenoiserTileClassificationShader::Parameters& TileParams = Light.TileParams;
 			TileParams.PackedTilesBuffer = RTShadowTiles;
 			TileParams.Normals = Textures.GBufferNormal;
 			TileParams.Depth = Textures.GBufferDS;
@@ -372,6 +578,7 @@ namespace Columbus
 			TileParams.MomentsHistory = History.Moments;
 			TileParams.Metadata = Metadata;
 			TileParams.History = History.Shadow;
+			TileParams.LightTouched = Touched.Buffer;
 			TileParams.Constants.Value = {
 				.InvViewProjectionMatrix = InvViewProjection,
 				.InvProjectionMatrix = InvProjection,
@@ -380,76 +587,39 @@ namespace Columbus
 				.BufferDimensions = ShadowSize,
 				.PackedBufferDimensions = FilterTilesSize,
 				.FirstFrame = bFirstFrame,
+				.RectRecord = Touched.RectRecord,
+				.Indirect = Indirect,
+				.PrevRectRecord = Touched.PrevRectRecord,
 			};
-
-			RenderPassParameters Parameters;
-
-			RenderPassDependencies Dependencies(Graph.Allocator);
-			Dependencies.Bind<RTShadowDenoiserTileClassificationShader>(TileParams);
-
-			Graph.AddPass("ShadowDenoiseTileClassification", RenderGraphPassType::Compute, Parameters, Dependencies,
-			[TileParams, Textures, FilterTilesSize](RenderGraphContext& Context)
-			{
-				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterRayTracedShadowsDenoise, Context);
-
-				if (Textures.History.Depth)
-				{
-					Context.CommandBuffer->TransitionImageLayout(Textures.History.Depth, VK_IMAGE_LAYOUT_GENERAL);
-				}
-
-				ComputePipeline* Pipeline = GetComputePipeline<RTShadowDenoiserTileClassificationShader>(Context, RTShadowDenoiserTileClassificationShader::Permutation {});
-				Context.CommandBuffer->BindComputePipeline(Pipeline);
-				Context.BindComputeParameters<RTShadowDenoiserTileClassificationShader>(Pipeline, TileParams);
-				Context.CommandBuffer->Dispatch((u32)FilterTilesSize.X, (u32)FilterTilesSize.Y, 1);
-			});			
 		}
 
-		// Filter
-		const auto ShadowHistoryFeedback = TmpHistory0; // filter pass 0 output -> next frame's history (FFX SCRATCH1)
+		// Filter: pass 0's output is next frame's history (FFX SCRATCH1), pass 2's the result.
+		const auto ShadowHistoryFeedback = TmpHistory0;
 		{
-			RENDER_GRAPH_SCOPED_MARKER(Graph, "Raytraced Shadows Denoise Filter");
-
 			RenderGraphTextureRef CurrentFilterInput = ReprojectionResult;
-			const int NumPasses = 3;
+			const u32 StepSizes[] = { 1, 2, 4 };
 
-			for (int i = 0; i < NumPasses; i++)
+			for (int i = 0; i < 3; i++)
 			{
-				const bool bFinalPass = i == NumPasses - 1;
+				const bool bFinalPass = i == 2;
 				const RenderGraphTextureRef FilterOutput = (i == 0) ? TmpHistory0 : (i == 1) ? TmpHistory1 : DenoisedResult;
-				const RenderGraphTextureRef FinalOutputBinding = bFinalPass ? DenoisedResult : Dummies.Final;
-				const RenderGraphTextureRef HistoryOutputBinding = bFinalPass ? Dummies.History : FilterOutput;
 
-				const u32 StepSizes[] = { 1, 2, 4 };
-
-				RTShadowDenoiserFilterShader::Parameters FilterParams;
+				RTShadowDenoiserFilterShader::Parameters& FilterParams = Light.FilterParams[i];
 				FilterParams.Normals = Textures.GBufferNormal;
 				FilterParams.Depth = Textures.GBufferDS;
 				FilterParams.Input = CurrentFilterInput;
 				FilterParams.Metadata = Metadata;
-				FilterParams.Output = FinalOutputBinding;
-				FilterParams.History = HistoryOutputBinding;
+				FilterParams.Output = bFinalPass ? DenoisedResult : DummyFinal;
+				FilterParams.History = bFinalPass ? DummyHistory : FilterOutput;
+				FilterParams.LightTouched = Touched.Buffer;
 				FilterParams.Constants.Value = {
 					.InvProjectionMatrix = View.CameraCur.GetProjectionMatrix().GetInverted(),
 					.BufferDimensions = ShadowSize,
 					.PassIndex = (u32)i,
 					.StepSize = StepSizes[i],
+					.RectRecord = Touched.RectRecord,
+					.Indirect = Indirect,
 				};
-
-				RenderPassParameters Parameters;
-
-				RenderPassDependencies Dependencies(Graph.Allocator);
-				Dependencies.Bind<RTShadowDenoiserFilterShader>(FilterParams);
-
-				Graph.AddPass("ShadowDenoiseFilter", RenderGraphPassType::Compute, Parameters, Dependencies,
-				[FilterParams, FilterTilesSize](RenderGraphContext& Context)
-				{
-					RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterRayTracedShadowsDenoise, Context);
-
-					ComputePipeline* Pipeline = GetComputePipeline<RTShadowDenoiserFilterShader>(Context, RTShadowDenoiserFilterShader::Permutation {});
-					Context.CommandBuffer->BindComputePipeline(Pipeline);
-					Context.BindComputeParameters<RTShadowDenoiserFilterShader>(Pipeline, FilterParams);
-					Context.CommandBuffer->Dispatch((u32)FilterTilesSize.X, (u32)FilterTilesSize.Y, 1);
-				});
 
 				CurrentFilterInput = FilterOutput;
 			}
@@ -461,6 +631,134 @@ namespace Columbus
 		Graph.ExtractTexture(ShadowHistoryFeedback, &History.Shadow);
 
 		return DenoisedResult;
+	}
+
+	// Records the denoiser for all jobs, one graph pass per stage. Barriers go before each pass,
+	// so within a stage the lights' dispatches overlap freely.
+	// Records the denoiser for Lights, one graph pass per stage. Barriers go before each pass, so
+	// within a stage the lights' dispatches overlap freely. Lights must live in graph frame memory.
+	static void AddDenoisePasses(RenderGraph& Graph, const SceneTextures& Textures, RTShadowDenoiseSpan Lights)
+	{
+		if (Lights.empty())
+		{
+			return;
+		}
+
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "Raytraced Shadows Denoise");
+
+		const iVector2 RenderSize      = Lights.Data[0].TileParams.Constants.Value.BufferDimensions;
+		const iVector2 PrepareGroups   = GetDenoiserGroups(RenderSize).Prepare;
+		const iVector2 FilterTilesSize = GetDenoiserGroups(RenderSize).Tiles;
+
+		const auto ReadArgs = [Lights](RenderPassDependencies& Dependencies)
+		{
+			// Every job shares the frame's args buffer, or none uses one.
+			if (Lights.Data[0].Args != -1)
+			{
+				Dependencies.ReadBuffer(Lights.Data[0].Args, VK_ACCESS_INDIRECT_COMMAND_READ_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+			}
+		};
+
+		// Prepare
+		{
+			RenderGraphDynamicArray<const RTShadowDenoiseLight*> PrepareLights(Graph.Allocator);
+			PrepareLights.reserve(Lights.Count);
+			RenderPassDependencies Dependencies(Graph.Allocator);
+
+			for (const RTShadowDenoiseLight& Light : Lights)
+			{
+				if (!Light.Packed)
+				{
+					PrepareLights.push_back(&Light);
+					Dependencies.Bind<RTShadowDenoiserPrepareShader>(Light.PrepareParams);
+				}
+			}
+
+			if (!PrepareLights.empty())
+			{
+				ReadArgs(Dependencies);
+				RenderPassParameters Parameters;
+
+				Graph.AddPass("ShadowDenoisePrepare", RenderGraphPassType::Compute, Parameters, Dependencies, [PrepareLights, PrepareGroups](RenderGraphContext& Context)
+				{
+					RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterRayTracedShadowsDenoise, Context);
+					RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterRTShadowsDenoisePrepare, Context);
+
+					ComputePipeline* Pipeline = GetComputePipeline<RTShadowDenoiserPrepareShader>(Context, RTShadowDenoiserPrepareShader::Permutation {});
+					Context.CommandBuffer->BindComputePipeline(Pipeline);
+
+					for (const RTShadowDenoiseLight* Light : PrepareLights)
+					{
+						Context.BindComputeParameters<RTShadowDenoiserPrepareShader>(Pipeline, Light->PrepareParams);
+						DispatchDenoise(Context, Light->Args, Light->PrepareArgsOffset, PrepareGroups);
+					}
+				});
+			}
+		}
+
+		// Tile classification
+		{
+			RenderPassDependencies Dependencies(Graph.Allocator);
+			for (const RTShadowDenoiseLight& Light : Lights)
+			{
+				Dependencies.Bind<RTShadowDenoiserTileClassificationShader>(Light.TileParams);
+			}
+			ReadArgs(Dependencies);
+			RenderPassParameters Parameters;
+
+			Graph.AddPass("ShadowDenoiseTileClassification", RenderGraphPassType::Compute, Parameters, Dependencies,
+			[Lights, Textures, FilterTilesSize](RenderGraphContext& Context)
+			{
+				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterRayTracedShadowsDenoise, Context);
+				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterRTShadowsDenoiseTileClassification, Context);
+
+				if (Textures.History.Depth)
+				{
+					Context.CommandBuffer->TransitionImageLayout(Textures.History.Depth, VK_IMAGE_LAYOUT_GENERAL);
+				}
+
+				ComputePipeline* Pipeline = GetComputePipeline<RTShadowDenoiserTileClassificationShader>(Context, RTShadowDenoiserTileClassificationShader::Permutation {});
+				Context.CommandBuffer->BindComputePipeline(Pipeline);
+
+				for (const RTShadowDenoiseLight& Light : Lights)
+				{
+					Context.BindComputeParameters<RTShadowDenoiserTileClassificationShader>(Pipeline, Light.TileParams);
+					DispatchDenoise(Context, Light.Args, Light.TilesArgsOffset, FilterTilesSize);
+				}
+			});
+		}
+
+		// Filter
+		{
+			RENDER_GRAPH_SCOPED_MARKER(Graph, "Raytraced Shadows Denoise Filter");
+
+			for (int i = 0; i < 3; i++)
+			{
+				RenderPassDependencies Dependencies(Graph.Allocator);
+				for (const RTShadowDenoiseLight& Light : Lights)
+				{
+					Dependencies.Bind<RTShadowDenoiserFilterShader>(Light.FilterParams[i]);
+				}
+				ReadArgs(Dependencies);
+				RenderPassParameters Parameters;
+
+				Graph.AddPass("ShadowDenoiseFilter", RenderGraphPassType::Compute, Parameters, Dependencies,
+				[Lights, i, FilterTilesSize](RenderGraphContext& Context)
+				{
+					RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterRayTracedShadowsDenoise, Context);
+					RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterRTShadowsDenoiseFilter, Context);
+
+					ComputePipeline* Pipeline = GetComputePipeline<RTShadowDenoiserFilterShader>(Context, RTShadowDenoiserFilterShader::Permutation {});
+					Context.CommandBuffer->BindComputePipeline(Pipeline);
+
+					for (const RTShadowDenoiseLight& Light : Lights)
+					{
+						Context.BindComputeParameters<RTShadowDenoiserFilterShader>(Pipeline, Light.FilterParams[i]);
+						DispatchDenoise(Context, Light.Args, Light.TilesArgsOffset, FilterTilesSize);
+					}
+				});
+			}
+		}
 	}
 
 	static void ClearPackedShadowMasks(RenderGraph& Graph, const RenderGraphDynamicArray<ShaderStorageTexture>& Outputs, const RTShadowOutputModes& Modes)
@@ -496,7 +794,7 @@ namespace Columbus
 		);
 	}
 
-	static void TraceRayTracedShadows(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, RenderGraphBufferRef LightTiles, RenderGraphDynamicArray<ShaderStorageTexture> Outputs, bool DirectPacked, RTShadowOutputModes OutputModes, u32 LightId = 0)
+	static void TraceRayTracedShadows(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, RenderGraphBufferRef LightTiles, RenderGraphDynamicArray<ShaderStorageTexture> Outputs, bool DirectPacked, RTShadowOutputModes OutputModes, u32 CheckerboardFrame, u32 LightId = 0)
 	{
 		const bool Fused = LightTiles != -1;
 
@@ -508,11 +806,12 @@ namespace Columbus
 		RTShadowTraceShader::Parameters TraceParams;
 		TraceParams.Scene.UseCombinedSampler = false;
 		TraceParams.InputDepth = Textures.GBufferDS;
+		TraceParams.InputNormal = Textures.GBufferNormal;
 		TraceParams.LightTiles = LightTiles;
 		TraceParams.DirectPacked = DirectPacked;
 		TraceParams.OutputModes.Value = OutputModes;
 		TraceParams.OutputShadows.Set(Outputs.data(), (u32)Outputs.size());
-		TraceParams.Constants.Value = { .LightId = LightId, .ShadowCount = (u32)Outputs.size() };
+		TraceParams.Constants.Value = { .LightId = LightId, .ShadowCount = (u32)Outputs.size(), .SkipUnlit = CVar_SkipUnlitRTShadows.GetValue() ? 1u : 0u, .CheckerboardFrame = CheckerboardFrame };
 
 		RenderPassParameters Parameters;
 		RenderPassDependencies Dependencies(Graph.Allocator);
@@ -536,7 +835,14 @@ namespace Columbus
 				Context.CommandBuffer->BindRayTracingPipeline(Pipeline);
 				Context.BindRayTracingParameters<RTShadowTraceShader>(Pipeline, Parameters);
 
-				const iVector2 DispatchSize = DirectPacked ? (View.RenderSize + iVector2(7, 3)) / iVector2(8, 4) * iVector2(8, 4) : View.RenderSize;
+				iVector2 DispatchSize = DirectPacked ? (View.RenderSize + iVector2(7, 3)) / iVector2(8, 4) * iVector2(8, 4) : View.RenderSize;
+
+				// One thread per checkerboard pair: half the columns, and whole 2x2 blocks vertically
+				// so a partner below an odd last row is still reached.
+				if (Parameters.Constants.Value.CheckerboardFrame != ~0u)
+				{
+					DispatchSize = iVector2((DispatchSize.X + 1) / 2, (DispatchSize.Y + 1) / 2 * 2);
+				}
 				Context.CommandBuffer->TraceRays(Pipeline, DispatchSize.X, DispatchSize.Y, 1);
 			}
 		);
@@ -556,7 +862,23 @@ namespace Columbus
 		const bool Fused        = CVar_FuseRTShadows.GetValue() && DeferredContext.LightTiles != -1;
 		const bool DirectPacked = CVar_PackRTShadows.GetValue() && Cvar_Denoiser.GetValue();
 		RTShadowOutputModes OutputModes;
-		RTShadowDenoiserDummies DenoiserDummies;
+
+		// Alternates per view, so trace and prepare of one frame agree and frames alternate halves.
+		const bool Checkerboard = CVar_CheckerboardRTShadows.GetValue() && Cvar_Denoiser.GetValue();
+		const u32 CheckerboardFrame = Checkerboard ? (DeferredContext.RTShadowCheckerboardFrame++ & 1) : ~0u;
+
+		// Lights denoised this frame, sizing the list once; the args are built only if there are any.
+		u32 DenoisedLightCount = 0;
+		if (Cvar_Denoiser.GetValue())
+		{
+			for (int i = 0; i < Graph.Scene->Lights.Size(); i++)
+			{
+				DenoisedLightCount += DeferredContext.Shadows.Frame.Lights[i].RTShadowMaskIndex != ~0u && Graph.Scene->Lights[i].NeedsRTShadowDenoiser();
+			}
+		}
+
+		const RenderGraphBufferRef DenoiseArgs = DenoisedLightCount > 0 ? BuildDenoiseIndirectArgs(Graph, View, DeferredContext) : -1;
+		RTShadowDenoiseList DenoiseLights(Graph.Allocator, DenoisedLightCount);
 
 		RenderGraphDynamicArray<RenderGraphTextureRef> ShadowOutputs(Graph.Allocator);
 		RenderGraphDynamicArray<ShaderStorageTexture> Outputs(Graph.Allocator);
@@ -595,6 +917,12 @@ namespace Columbus
 					OutputModes.SetPacked(Light.RTShadowMaskIndex);
 				}
 
+				// Only denoised masks: the rest are read by lighting as traced.
+				if (Checkerboard && Graph.Scene->Lights[i].NeedsRTShadowDenoiser())
+				{
+					OutputModes.SetCheckerboard(Light.RTShadowMaskIndex);
+				}
+
 				ShaderStorageTexture Output;
 				Output = ShadowOutputs[i];
 				Outputs.push_back(Output);
@@ -603,7 +931,7 @@ namespace Columbus
 
 		if (!Outputs.empty())
 		{
-			TraceRayTracedShadows(Graph, View, Textures, DeferredContext.LightTiles, std::move(Outputs), DirectPacked, OutputModes);
+			TraceRayTracedShadows(Graph, View, Textures, DeferredContext.LightTiles, std::move(Outputs), DirectPacked, OutputModes, CheckerboardFrame);
 		}
 
 		for (int i = 0; i < Graph.Scene->Lights.Size(); i++)
@@ -626,7 +954,8 @@ namespace Columbus
 			{
 				if (Denoise)
 				{
-					DenoiseRayTracedShadow(Graph, View, Textures, RTShadow, DeferredContext.Shadows.RTHistories[ShadowLightKey(*Graph.Scene, i)], DenoiserDummies, false, Packed);
+					auto& History = DeferredContext.Shadows.RTHistories[ShadowLightKey(*Graph.Scene, i)];
+					SetupRTShadowDenoise(Graph, View, Textures, RTShadow, History, GetDenoiserTouched(DeferredContext, History, (u32)i, DenoiseArgs), false, Packed, DenoiseLights);
 				}
 
 				continue;
@@ -645,12 +974,18 @@ namespace Columbus
 					SingleModes.SetPacked(0);
 				}
 
-				TraceRayTracedShadows(Graph, View, Textures, -1, std::move(SingleOutput), DirectPacked, SingleModes, (u32)i);
+				if (Checkerboard && Denoise)
+				{
+					SingleModes.SetCheckerboard(0);
+				}
+
+				TraceRayTracedShadows(Graph, View, Textures, -1, std::move(SingleOutput), DirectPacked, SingleModes, CheckerboardFrame, (u32)i);
 			}
 
 			if (Denoise)
 			{
-				RTShadow = DenoiseRayTracedShadow(Graph, View, Textures, RTShadow, DeferredContext.Shadows.RTHistories[ShadowLightKey(*Graph.Scene, i)], DenoiserDummies, true, Packed);
+				auto& History = DeferredContext.Shadows.RTHistories[ShadowLightKey(*Graph.Scene, i)];
+				RTShadow = SetupRTShadowDenoise(Graph, View, Textures, RTShadow, History, GetDenoiserTouched(DeferredContext, History, (u32)i, DenoiseArgs), true, Packed, DenoiseLights);
 			}
 
 			// TODO: improve that mechanism
@@ -659,6 +994,9 @@ namespace Columbus
 			};
 			DeferredContext.LightRenderInfos.push_back(LightInfo);
 		}
+
+		// After every trace, so each stage covers all lights.
+		AddDenoisePasses(Graph, Textures, { DenoiseLights.Data, DenoiseLights.Count });
 	}
 
 }

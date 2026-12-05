@@ -202,6 +202,12 @@ namespace Columbus
 
 		pContext->History.Destroy(Device);
 		pContext->Shadows.Destroy(Device);
+
+		if (pContext->LightTouched)
+		{
+			Device->DestroyBuffer(pContext->LightTouched);
+			pContext->LightTouched = nullptr;
+		}
 		pContext->RadianceCache.Destroy(Device);
 	}
 

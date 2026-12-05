@@ -124,6 +124,21 @@ namespace Columbus
 		// Rebuilt for the current view/frame; the render graph owns the pooled buffer.
 		RenderGraphBufferRef LightTiles = -1;
 
+		// Persistent bit per dense light index: "touches at least one screen tile", written by tile
+		// culling. Two halves alternate per frame so consumers can also see last frame's bits.
+		Buffer* LightTouched = nullptr;
+		RenderGraphBufferRef LightTouchedRef = -1; // registered this frame; bound even when unused
+		u32  LightTouchedHalf = 0;                 // half written this frame
+		bool LightTouchedValid = false;            // this frame's half was written (tiled lights on)
+		bool LightTouchedPrevValid = false;        // the other half holds last frame's bits
+
+		u32 RTShadowCheckerboardFrame = 0; // advances once per frame while RT shadow checkerboarding is on
+
+		// Bit index into LightTouched for a dense light index, or ~0u when there is nothing to test.
+		u32 GetLightTouchedBit(u32 LightIndex, bool PreviousFrame) const;
+		// Word offset into LightTouched of a light's 4-word tile box, or ~0u when there is none.
+		u32 GetLightRectRecord(u32 LightIndex, bool PreviousFrame) const;
+
 		// prepared once per view per frame, read by render passes
 		BakedLightingPrepared BakedLighting;
 

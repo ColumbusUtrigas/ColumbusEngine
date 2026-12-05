@@ -47,7 +47,16 @@ struct _Params {
 	int2 BufferDimensions;
 	uint PassIndex;
 	uint StepSize;
+	uint RectRecord; // ~0u: whole screen
+	uint Indirect;
 } Params;
+
+[[vk::binding(6, 0)]] StructuredBuffer<uint> LightTouched;
+
+#include "DenoiserShadowsRect.hlsli"
+
+// This light's screen box (see DenoiserShadowsRect.hlsli). Groups outside it do nothing; an
+// indirect launch covers only the box and starts at its origin.
 
 uint2 FFX_DNSR_Shadows_GetBufferDimensions()
 {
@@ -351,8 +360,19 @@ float2 FFX_DNSR_Shadows_FilterSoftShadowsPass(uint2 gid, uint2 gtid, uint2 did, 
 #endif
 
 [numthreads(GROUPSIZE, GROUPSIZE, 1)]
-void main(uint3 gid : SV_GroupID, uint2 gtid : SV_GroupThreadID, uint2 did : SV_DispatchThreadID)
+void main(uint3 group_id : SV_GroupID, uint2 gtid : SV_GroupThreadID)
 {
+	// Uniform per group, so the whole group leaves before any groupshared barrier.
+	const RTShadowDenoiseRect Rect = ReadRTShadowDenoiseRect(LightTouched, Params.RectRecord, uint2(Params.BufferDimensions));
+	uint2 gid = group_id.xy;
+
+	if (!MapRTShadowDenoiseGroup(Rect, Params.Indirect, uint2(GROUPSIZE, GROUPSIZE), gid))
+	{
+		return;
+	}
+
+	const uint2 did = gid * GROUPSIZE + gtid;
+
 	const uint PASS_INDEX = (uint)Params.PassIndex;
 	const uint STEP_SIZE = (uint)Params.StepSize;
 
