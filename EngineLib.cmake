@@ -121,8 +121,36 @@ add_dependencies(Shaders ShaderCompiler)
 # Deploy shaders for the active configuration whenever an engine consumer is built.
 add_dependencies(ColumbusEngine Shaders)
 
-# Focused CPU checks for persistent shadow allocation and projection conventions.
-add_executable(ShadowMapTests EXCLUDE_FROM_ALL Tests/ShadowAtlasAllocatorTests.cpp)
-target_link_libraries(ShadowMapTests PRIVATE ColumbusEngine)
-target_include_engine_directories(ShadowMapTests)
-set_target_properties(ShadowMapTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES FOLDER "Engine/Tests")
+# Engine regression tests: one executable, one CTest test per suite (see Tests/TestFramework.h).
+# Build and run everything with the RunEngineTests target, or build EngineTests and run
+# `ctest -C <config> [-L cpu|gpu]` in the build directory.
+add_executable(EngineTests EXCLUDE_FROM_ALL
+    Tests/TestFramework.h
+    Tests/TestMain.cpp
+    Tests/CoreTests.cpp
+    Tests/WorldTests.cpp
+    Tests/RenderingTests.cpp
+    Tests/RenderGraphTests.cpp
+)
+target_link_libraries(EngineTests PRIVATE ColumbusEngine)
+target_include_engine_directories(EngineTests)
+set_target_properties(EngineTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES FOLDER "Engine/Tests")
+
+set(ENGINE_TEST_CPU_SUITES Core Rendering)
+set(ENGINE_TEST_GPU_SUITES World RenderGraph)
+foreach(Suite IN LISTS ENGINE_TEST_CPU_SUITES ENGINE_TEST_GPU_SUITES)
+    add_test(NAME Engine.${Suite} COMMAND EngineTests --suite ${Suite} WORKING_DIRECTORY $<TARGET_FILE_DIR:EngineTests>)
+    if(Suite IN_LIST ENGINE_TEST_GPU_SUITES)
+        set_tests_properties(Engine.${Suite} PROPERTIES LABELS gpu)
+    else()
+        set_tests_properties(Engine.${Suite} PROPERTIES LABELS cpu)
+    endif()
+endforeach()
+
+add_custom_target(RunEngineTests
+    COMMAND ${CMAKE_CTEST_COMMAND} -C $<CONFIG> --output-on-failure -R "^Engine\\."
+    WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    DEPENDS EngineTests
+    USES_TERMINAL
+)
+set_target_properties(RunEngineTests PROPERTIES FOLDER "Engine/Tests")

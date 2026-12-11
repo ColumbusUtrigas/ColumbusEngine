@@ -1,0 +1,889 @@
+#include "TestFramework.h"
+
+#include "Core/Reflection.h"
+#include "Core/Serialisation.h"
+#include "Graphics/World.h"
+#include "Scene/Project.h"
+
+#include <filesystem>
+#include <fstream>
+
+using namespace Columbus;
+
+// Levels, prefab instances and ThingRefs through a real editor world: save, reload, typed
+// instance templates, promotion of generic roots and prefab-local GUID remapping.
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Test types
+
+class AStage1TargetThing : public AThing
+{
+	CREFLECT_BODY_STRUCT_VIRTUAL(AThing);
+	using Super = AThing;
+public:
+	int Value = 0;
+};
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(AStage1TargetThing, AThing, 1, "87B37F41-799F-47E8-A245-91433E30D641");
+
+class AStage1RefThing : public AThing
+{
+	CREFLECT_BODY_STRUCT_VIRTUAL(AThing);
+	using Super = AThing;
+public:
+	ThingRef<AStage1TargetThing> Target;
+};
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(AStage1RefThing, AThing, 1, "960B701B-52F4-446F-BA85-03026EA0D0A8");
+
+class AStage3PrefabRootThing : public ALevelThing
+{
+	CREFLECT_BODY_STRUCT_VIRTUAL(ALevelThing);
+	using Super = ALevelThing;
+public:
+	int RootValue = 0;
+};
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(AStage3PrefabRootThing, ALevelThing, 1, "AE8CC55C-98D4-49B7-98B8-B43E4E321E5E");
+
+class AStage6DerivedTargetThing : public AStage1TargetThing
+{
+	CREFLECT_BODY_STRUCT_VIRTUAL(AStage1TargetThing);
+	using Super = AStage1TargetThing;
+public:
+	int DerivedValue = 0;
+};
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(AStage6DerivedTargetThing, AStage1TargetThing, 1, "66A57C2A-0D41-4B2F-88B9-315841CF6106");
+
+class AStage6DerivedRefThing : public AThing
+{
+	CREFLECT_BODY_STRUCT_VIRTUAL(AThing);
+	using Super = AThing;
+public:
+	ThingRef<AStage6DerivedTargetThing> Target;
+};
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(AStage6DerivedRefThing, AThing, 1, "1E7A6115-2EAA-41C9-A908-A81036BA273E");
+
+class AStage6TypedRootRefThing : public AThing
+{
+	CREFLECT_BODY_STRUCT_VIRTUAL(AThing);
+	using Super = AThing;
+public:
+	ThingRef<AStage3PrefabRootThing> Root;
+};
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(AStage6TypedRootRefThing, AThing, 1, "75D1C558-259F-44BC-9F53-E2C2F1D41E1C");
+
+class APrefabGuidRemapRootThing : public ALevelThing
+{
+	CREFLECT_BODY_STRUCT_VIRTUAL(ALevelThing);
+	using Super = ALevelThing;
+public:
+	ThingRef<ALight> PanelLight;
+};
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(APrefabGuidRemapRootThing, ALevelThing, 1, "558C2D09-2D66-45C0-9EAB-3A1C7A60A7E9");
+
+class APrefabGuidRemapChildRefThing : public AThing
+{
+	CREFLECT_BODY_STRUCT_VIRTUAL(AThing);
+	using Super = AThing;
+public:
+	ThingRef<ALight> PanelLight;
+};
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(APrefabGuidRemapChildRefThing, AThing, 1, "DB35136D-DC4F-4906-B897-5AF47249374B");
+
+class APrefabGuidRemapOuterRefThing : public AThing
+{
+	CREFLECT_BODY_STRUCT_VIRTUAL(AThing);
+	using Super = AThing;
+public:
+	ThingRef<ALight> InnerLight;
+};
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(APrefabGuidRemapOuterRefThing, AThing, 1, "E0D5315D-368F-4362-8291-91BF01683236");
+
+CREFLECT_DEFINE_VIRTUAL(AStage1TargetThing);
+CREFLECT_STRUCT_BEGIN(AStage1TargetThing, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD(int, Value, "")
+CREFLECT_STRUCT_END()
+
+CREFLECT_DEFINE_VIRTUAL(AStage1RefThing);
+CREFLECT_STRUCT_BEGIN(AStage1RefThing, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD_THINGREF(AStage1TargetThing, Target, "")
+CREFLECT_STRUCT_END()
+
+CREFLECT_DEFINE_VIRTUAL(AStage3PrefabRootThing);
+CREFLECT_STRUCT_BEGIN(AStage3PrefabRootThing, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD(int, RootValue, "")
+CREFLECT_STRUCT_END()
+
+CREFLECT_DEFINE_VIRTUAL(AStage6DerivedTargetThing);
+CREFLECT_STRUCT_BEGIN(AStage6DerivedTargetThing, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD(int, DerivedValue, "")
+CREFLECT_STRUCT_END()
+
+CREFLECT_DEFINE_VIRTUAL(AStage6DerivedRefThing);
+CREFLECT_STRUCT_BEGIN(AStage6DerivedRefThing, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD_THINGREF(AStage6DerivedTargetThing, Target, "")
+CREFLECT_STRUCT_END()
+
+CREFLECT_DEFINE_VIRTUAL(AStage6TypedRootRefThing);
+CREFLECT_STRUCT_BEGIN(AStage6TypedRootRefThing, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD_THINGREF(AStage3PrefabRootThing, Root, "")
+CREFLECT_STRUCT_END()
+
+CREFLECT_DEFINE_VIRTUAL(APrefabGuidRemapRootThing);
+CREFLECT_STRUCT_BEGIN(APrefabGuidRemapRootThing, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD_THINGREF(ALight, PanelLight, "")
+CREFLECT_STRUCT_END()
+
+CREFLECT_DEFINE_VIRTUAL(APrefabGuidRemapChildRefThing);
+CREFLECT_STRUCT_BEGIN(APrefabGuidRemapChildRefThing, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD_THINGREF(ALight, PanelLight, "")
+CREFLECT_STRUCT_END()
+
+CREFLECT_DEFINE_VIRTUAL(APrefabGuidRemapOuterRefThing);
+CREFLECT_STRUCT_BEGIN(APrefabGuidRemapOuterRefThing, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD_THINGREF(ALight, InnerLight, "")
+CREFLECT_STRUCT_END()
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Fixtures
+
+// One editor world and project for the suite, in the run's temporary directory.
+static EngineWorld& GetTestWorld()
+{
+	static EngineProject Project;
+	static EngineWorld*  World = nullptr;
+
+	if (World == nullptr)
+	{
+		const std::filesystem::path ProjectDir = Testing::GetTempDirectory() / "WorldProject";
+		std::filesystem::create_directories(ProjectDir / "Data");
+
+		Project.Version     = EngineProject::DataVersion;
+		Project.ProjectName = "EngineTests";
+		Project.BasePath    = ProjectDir.string();
+		Project.DataPath    = (ProjectDir / "Data").string();
+
+		World = new EngineWorld(Testing::GetDevice(), false);
+		World->WorldType = EWorldType::Editor;
+		Project.World = World;
+		GCurrentProject = &Project;
+		AssetSystem::Get().DataPath = Project.DataPath;
+
+		Testing::AddShutdownCallback([]
+		{
+			CloseCurrentLevelDocument();
+			World->ClearWorld();
+			delete World;
+			World = nullptr;
+			GCurrentProject = nullptr;
+		});
+	}
+
+	return *World;
+}
+
+static std::filesystem::path GetPrefabTestDirectory()
+{
+	const std::filesystem::path Directory = std::filesystem::path(GCurrentProject->DataPath) / "PrefabTests";
+	std::filesystem::create_directories(Directory);
+	return Directory;
+}
+
+// Saved .clvl inspection. Failures report and return a value no check expects.
+static bool LoadSavedLevelJson(const std::filesystem::path& Path, nlohmann::json& OutJson)
+{
+	std::ifstream Stream(Path);
+	REQUIRE_OR_RETURN(Stream.is_open(), "Could not open saved .clvl for inspection: " + Path.string(), false);
+	OutJson = nlohmann::json::parse(Stream, nullptr, false);
+	REQUIRE_OR_RETURN(!OutJson.is_discarded(), "Saved .clvl is not valid JSON: " + Path.string(), false);
+	return true;
+}
+
+static int CountSavedThingsInClvl(const std::filesystem::path& Path)
+{
+	nlohmann::json Json;
+	if (!LoadSavedLevelJson(Path, Json))
+		return -1;
+	REQUIRE_OR_RETURN(Json.contains("things") && Json["things"].is_array(), "Saved .clvl does not contain a things array", -1);
+	return (int)Json["things"].size();
+}
+
+static std::string GetSavedThingTypeGuid(const std::filesystem::path& Path, int ThingIndex)
+{
+	nlohmann::json Json;
+	if (!LoadSavedLevelJson(Path, Json))
+		return {};
+	REQUIRE_OR_RETURN(Json.contains("things") && Json["things"].is_array(), "Saved .clvl does not contain a things array", {});
+	REQUIRE_OR_RETURN(ThingIndex >= 0 && ThingIndex < (int)Json["things"].size(), "Saved .clvl thing index is out of range", {});
+	return Json["things"][ThingIndex]["0_type_guid"].get<std::string>();
+}
+
+static std::string GetSavedInstanceTemplateTypeGuid(const std::filesystem::path& Path)
+{
+	nlohmann::json Json;
+	if (!LoadSavedLevelJson(Path, Json))
+		return {};
+	REQUIRE_OR_RETURN(Json.contains("InstanceTemplate") && Json["InstanceTemplate"].is_object(), "Saved .clvl does not contain InstanceTemplate object", {});
+	return Json["InstanceTemplate"]["0_type_guid"].get<std::string>();
+}
+
+static int CountThingsByExactType(EngineWorld& World, const Reflection::Struct* Type)
+{
+	int Count = 0;
+	for (AThing* Thing : World.AllThings)
+	{
+		if (Thing->GetTypeVirtual() == Type)
+			Count++;
+	}
+	return Count;
+}
+
+static int CountTransientThings(EngineWorld& World)
+{
+	int Count = 0;
+	for (AThing* Thing : World.AllThings)
+	{
+		if (Thing->bTransientThing)
+			Count++;
+	}
+	return Count;
+}
+
+static void DeleteLoadedLevelShellAfterWorldClear(HLevel*& Level)
+{
+	if (Level == nullptr)
+		return;
+
+	// EngineWorld::ClearWorld owns/deletes added Things. Avoid a second delete
+	// when removing this temporary HLevel shell created by LoadLevelCLVL.
+	Level->Things.clear();
+	delete Level;
+	Level = nullptr;
+}
+
+// Prefab of two flat things, a light and a volume, with no instance template. Clears the world.
+static bool SaveDummyPrefab(EngineWorld& World, const std::filesystem::path& Path)
+{
+	World.ClearWorld();
+
+	ALight* Light = new ALight();
+	Light->World = &World;
+	Light->Name = "Stage1Light";
+	Light->Guid = HGuid();
+	Light->Trans.Position = Vector3(0.0f, 2.0f, 0.0f);
+	Light->Energy = 42.0f;
+	World.AddThing(Light);
+
+	AVolume* Volume = new AVolume();
+	Volume->World = &World;
+	Volume->Name = "Stage1Volume";
+	Volume->Guid = HGuid();
+	Volume->Trans.Position = Vector3(1.0f, 1.0f, 0.0f);
+	Volume->Trans.Scale = Vector3(2.0f, 2.0f, 2.0f);
+	World.AddThing(Volume);
+
+	REQUIRE_OR_RETURN(World.AllThings.Size() == 2, "Dummy prefab source world should contain exactly two things", false);
+	World.SaveWorldLevel(Path.string().c_str());
+	REQUIRE_OR_RETURN(CountSavedThingsInClvl(Path) == 2, "Dummy prefab should save two flat things", false);
+	return true;
+}
+
+// Prefab of one flat light whose instance template is AStage3PrefabRootThing with RootValue 314.
+// Clears the world.
+static bool SaveTemplatePrefab(EngineWorld& World, const std::filesystem::path& Path)
+{
+	World.ClearWorld();
+
+	HLevel Metadata;
+	Metadata.World = &World;
+	Metadata.InstanceTemplate = new AStage3PrefabRootThing();
+	Metadata.InstanceTemplate->World = &World;
+	Metadata.InstanceTemplate->Name = "Stage3RootTemplate";
+	Reflection::Cast<AStage3PrefabRootThing>(Metadata.InstanceTemplate)->RootValue = 314;
+
+	ALight* Light = new ALight();
+	Light->World = &World;
+	Light->Name = "Stage3FlatLight";
+	Light->Guid = HGuid();
+	World.AddThing(Light);
+
+	World.SaveWorldLevel(Path.string().c_str(), {}, &Metadata);
+	REQUIRE_OR_RETURN(CountSavedThingsInClvl(Path) == 1, "Template prefab should save one flat thing", false);
+	REQUIRE_OR_RETURN(GetSavedInstanceTemplateTypeGuid(Path) == Reflection::FindStructGuid<AStage3PrefabRootThing>(), "Template root type should persist in JSON", false);
+	return true;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Prefabs and ThingRefs
+
+TEST_CASE(World, PrefabStage1Baseline)
+{
+	EngineWorld& World = GetTestWorld();
+	const std::filesystem::path TestDir = GetPrefabTestDirectory();
+
+	const std::string PrefabRelPath = "PrefabTests/stage1_dummy_prefab.clvl";
+	const std::filesystem::path PrefabAbsPath = TestDir / "stage1_dummy_prefab.clvl";
+	const std::filesystem::path ParentAbsPath = TestDir / "stage1_parent_level.clvl";
+	const std::filesystem::path RefsAbsPath = TestDir / "stage1_thingrefs.clvl";
+
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+
+	REQUIRE_MSG(SaveDummyPrefab(World, PrefabAbsPath), "Dummy prefab fixture could not be saved");
+
+	World.ClearWorld();
+
+	{
+		ALevelThing* LevelInstance = World.AddLevelInstance(AssetRef<HLevel>(PrefabRelPath));
+		REQUIRE_MSG(LevelInstance != nullptr, "Stage 1 generic prefab instance creation failed");
+		LevelInstance->Guid = HGuid();
+		LevelInstance->Name = "Stage1PrefabInstance";
+		LevelInstance->Trans.Position = Vector3(3.0f, 0.0f, 0.0f);
+		LevelInstance->Trans.Update();
+		LevelInstance->OnUpdateRenderState();
+
+		REQUIRE_MSG(World.AllThings.Size() == 3, "Placed prefab should expand to one saved root and two transient children");
+		REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<ALevelThing>()) == 1, "Placed prefab root should be a generic ALevelThing in stage 1");
+		REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<ALight>()) == 1, "Placed prefab should contain one transient ALight child");
+		REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<AVolume>()) == 1, "Placed prefab should contain one transient AVolume child");
+		REQUIRE_MSG(CountTransientThings(World) == 2, "Prefab-expanded children should be transient");
+
+		World.SaveWorldLevel(ParentAbsPath.string().c_str());
+		REQUIRE_MSG(CountSavedThingsInClvl(ParentAbsPath) == 1, "Parent level should only save the top-level prefab instance");
+		REQUIRE_MSG(GetSavedThingTypeGuid(ParentAbsPath, 0) == Reflection::FindStructGuid<ALevelThing>(), "Parent level saved root should be ALevelThing before typed prefabs exist");
+	}
+
+	World.ClearWorld();
+
+	{
+		AssetRef<HLevel> PrefabAsset(PrefabRelPath);
+		PrefabAsset.Resolve();
+		HLevel* SourceLevel = PrefabAsset.Get();
+		REQUIRE_MSG(SourceLevel != nullptr, "Hierarchy regression source level did not resolve");
+		REQUIRE_MSG(SourceLevel->Things.size() == 2, "Hierarchy regression source level should have two things");
+		AThing* SourceParent = SourceLevel->Things[0];
+		AThing* SourceChild = SourceLevel->Things[1];
+		SourceParent->Children.clear();
+		SourceChild->Parent = SourceParent;
+		SourceParent->Children.push_back(SourceChild);
+
+		ALevelThing* LevelInstance = World.AddLevelInstance(PrefabAsset);
+		REQUIRE_MSG(LevelInstance != nullptr, "Stage 1 hierarchy prefab instance creation failed");
+		LevelInstance->Guid = HGuid();
+		LevelInstance->Name = "Stage1PrefabHierarchyInstance";
+
+		REQUIRE_MSG(SourceChild->Parent == SourceParent, "ALevelThing::OnCreate must not mutate source asset child parent pointers");
+		REQUIRE_MSG(SourceParent->Children.size() == 1 && SourceParent->Children[0] == SourceChild, "ALevelThing::OnCreate must not mutate source asset child arrays");
+
+		AThing* CopiedParent = nullptr;
+		AThing* CopiedChild = nullptr;
+		for (AThing* Thing : LevelInstance->LevelCopy->Things)
+		{
+			if (Thing->Name == SourceParent->Name) CopiedParent = Thing;
+			if (Thing->Name == SourceChild->Name) CopiedChild = Thing;
+		}
+		REQUIRE_MSG(CopiedParent != nullptr, "Hierarchy regression copied parent not found");
+		REQUIRE_MSG(CopiedChild != nullptr, "Hierarchy regression copied child not found");
+		REQUIRE_MSG(CopiedParent != SourceParent && CopiedChild != SourceChild, "Hierarchy regression should operate on copied Things");
+		REQUIRE_MSG(CopiedChild->Parent == CopiedParent, "Copied child should point to copied parent");
+		REQUIRE_MSG(CopiedParent->Children.size() == 1 && CopiedParent->Children[0] == CopiedChild, "Copied parent should point to copied child");
+		REQUIRE_MSG(CopiedParent->Parent == LevelInstance, "Copied root parent should be the level instance");
+		REQUIRE_MSG(CopiedChild->Parent != LevelInstance, "Copied non-root child should not be parented directly to the level instance");
+
+		World.ClearWorld();
+	}
+
+	{
+		HLevel* LoadedParent = World.LoadLevelCLVL(ParentAbsPath.string().c_str());
+		REQUIRE_MSG(LoadedParent != nullptr, "Parent level reload failed");
+		World.AddLevel(LoadedParent);
+
+		REQUIRE_MSG(World.AllThings.Size() == 3, "Reloaded parent should expand prefab to root plus two transient children");
+		REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<ALevelThing>()) == 1, "Reloaded parent root should be ALevelThing");
+		REQUIRE_MSG(CountTransientThings(World) == 2, "Reloaded prefab children should still be transient");
+
+		World.ClearWorld();
+		DeleteLoadedLevelShellAfterWorldClear(LoadedParent);
+	}
+
+	{
+		World.ClearWorld();
+
+		AStage1TargetThing* Target = new AStage1TargetThing();
+		Target->World = &World;
+		Target->Guid = HGuid();
+		Target->Name = "Stage1ThingRefTarget";
+		Target->Value = 77;
+		World.AddThing(Target);
+
+		AStage1RefThing* Ref = new AStage1RefThing();
+		Ref->World = &World;
+		Ref->Guid = HGuid();
+		Ref->Name = "Stage1ThingRefOwner";
+		Ref->Target.Guid = Target->Guid;
+		World.AddThing(Ref);
+
+		REQUIRE_MSG(Ref->Target.Thing == Target, "ThingRef should resolve when target already exists in world");
+		World.SaveWorldLevel(RefsAbsPath.string().c_str());
+		REQUIRE_MSG(CountSavedThingsInClvl(RefsAbsPath) == 2, "ThingRef test level should save target and ref owner");
+
+		World.ClearWorld();
+
+		HLevel* LoadedRefs = World.LoadLevelCLVL(RefsAbsPath.string().c_str());
+		REQUIRE_MSG(LoadedRefs != nullptr, "ThingRef test level reload failed");
+		World.AddLevel(LoadedRefs);
+
+		AStage1TargetThing* ReloadedTarget = Reflection::Cast<AStage1TargetThing>(World.FindThingByType<AStage1TargetThing>());
+		AStage1RefThing* ReloadedRef = Reflection::Cast<AStage1RefThing>(World.FindThingByType<AStage1RefThing>());
+		REQUIRE_MSG(ReloadedTarget != nullptr, "Reloaded ThingRef target not found");
+		REQUIRE_MSG(ReloadedRef != nullptr, "Reloaded ThingRef owner not found");
+		REQUIRE_MSG(ReloadedRef->Target.Thing == ReloadedTarget, "ThingRef should resolve after save/reload");
+		REQUIRE_MSG(ReloadedTarget->Value == 77, "Reloaded target reflected field value should persist");
+
+		World.ClearWorld();
+		DeleteLoadedLevelShellAfterWorldClear(LoadedRefs);
+	}
+
+	World.ClearWorld();
+	CloseCurrentLevelDocument();
+}
+
+TEST_CASE(World, PrefabStage3TemplateMetadata)
+{
+	EngineWorld& World = GetTestWorld();
+	const std::filesystem::path TestDir = GetPrefabTestDirectory();
+
+	const std::filesystem::path TemplateAbsPath = TestDir / "stage3_template_prefab.clvl";
+
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+
+	REQUIRE_MSG(SaveTemplatePrefab(World, TemplateAbsPath), "Template prefab fixture could not be saved");
+
+	World.ClearWorld();
+
+	HLevel* LoadedLevel = World.LoadLevelCLVL(TemplateAbsPath.string().c_str());
+	REQUIRE_MSG(LoadedLevel != nullptr, "Stage 3 template level reload failed");
+	REQUIRE_MSG(LoadedLevel->InstanceTemplate != nullptr, "Stage 3 InstanceTemplate should reload");
+	REQUIRE_MSG(LoadedLevel->InstanceTemplate->GetTypeVirtual() == Reflection::FindStruct<AStage3PrefabRootThing>(), "Stage 3 InstanceTemplate should reload with derived type");
+
+	AStage3PrefabRootThing* LoadedTemplate = Reflection::Cast<AStage3PrefabRootThing>(LoadedLevel->InstanceTemplate);
+	REQUIRE_MSG(LoadedTemplate != nullptr, "Stage 3 template cast failed");
+	REQUIRE_MSG(LoadedTemplate->RootValue == 314, "Stage 3 template reflected field should persist");
+	REQUIRE_MSG(LoadedTemplate->Name == "Stage3RootTemplate", "Stage 3 template AThing field should persist");
+
+	World.AddLevel(LoadedLevel);
+	REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<AStage3PrefabRootThing>()) == 0, "Opening a level must not spawn InstanceTemplate as a world thing");
+	REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<ALight>()) == 1, "Stage 3 flat level contents should still load");
+
+	World.ClearWorld();
+	DeleteLoadedLevelShellAfterWorldClear(LoadedLevel);
+	CloseCurrentLevelDocument();
+}
+
+TEST_CASE(World, PrefabStage4TypedSpawn)
+{
+	EngineWorld& World = GetTestWorld();
+	const std::filesystem::path TestDir = GetPrefabTestDirectory();
+	const std::string TemplateRelPath = "PrefabTests/stage3_template_prefab.clvl";
+	const std::filesystem::path ParentAbsPath = TestDir / "stage4_typed_parent.clvl";
+
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+
+	REQUIRE_MSG(SaveTemplatePrefab(World, TestDir / "stage3_template_prefab.clvl"), "Template prefab fixture could not be saved");
+	REQUIRE_MSG(SaveDummyPrefab(World, TestDir / "stage1_dummy_prefab.clvl"), "Dummy prefab fixture could not be saved");
+	World.ClearWorld();
+
+	{
+		ALevelThing* LevelInstance = World.AddLevelInstance(AssetRef<HLevel>(TemplateRelPath));
+		REQUIRE_MSG(LevelInstance != nullptr, "Stage 4 typed prefab spawn failed");
+		LevelInstance->Name = "Stage4TypedPrefabInstance";
+		LevelInstance->Trans.Position = Vector3(4.0f, 0.0f, 0.0f);
+		LevelInstance->Trans.Update();
+
+		REQUIRE_MSG(LevelInstance->GetTypeVirtual() == Reflection::FindStruct<AStage3PrefabRootThing>(), "Stage 4 typed spawn should use InstanceTemplate type");
+		AStage3PrefabRootThing* TypedInstance = Reflection::Cast<AStage3PrefabRootThing>(LevelInstance);
+		REQUIRE_MSG(TypedInstance != nullptr, "Stage 4 typed spawn cast failed");
+		REQUIRE_MSG(TypedInstance->RootValue == 314, "Stage 4 typed spawn should copy template reflected fields");
+		REQUIRE_MSG(TypedInstance->LevelAsset.Path == TemplateRelPath, "Stage 4 typed spawn should point at the spawned level asset");
+		REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<AStage3PrefabRootThing>()) == 1, "Stage 4 world should contain one typed prefab root");
+		REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<ALevelThing>()) == 0, "Stage 4 typed prefab root should not be saved as exact generic ALevelThing");
+		REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<ALight>()) == 1, "Stage 4 typed prefab should expand flat child contents");
+		REQUIRE_MSG(CountTransientThings(World) == 1, "Stage 4 typed prefab child contents should be transient");
+
+		// Level instances are saved as generic ALevelThing (placement only); the typed root and its
+		// reflected fields are rebuilt from the prefab's InstanceTemplate on load. Per-instance edits to
+		// template fields are therefore not persisted: this change must be gone after the reload below.
+		TypedInstance->RootValue = 999;
+
+		World.SaveWorldLevel(ParentAbsPath.string().c_str());
+		REQUIRE_MSG(CountSavedThingsInClvl(ParentAbsPath) == 1, "Stage 4 parent should save only the prefab root");
+		REQUIRE_MSG(GetSavedThingTypeGuid(ParentAbsPath, 0) == Reflection::FindStructGuid<ALevelThing>(), "Stage 4 parent JSON should save the root as generic ALevelThing");
+	}
+
+	World.ClearWorld();
+
+	{
+		HLevel* LoadedParent = World.LoadLevelCLVL(ParentAbsPath.string().c_str());
+		REQUIRE_MSG(LoadedParent != nullptr, "Stage 4 parent reload failed");
+		World.AddLevel(LoadedParent);
+
+		AStage3PrefabRootThing* ReloadedRoot = Reflection::Cast<AStage3PrefabRootThing>(World.FindThingByType<AStage3PrefabRootThing>());
+		REQUIRE_MSG(ReloadedRoot != nullptr, "Stage 4 reloaded parent should contain typed root");
+		REQUIRE_MSG(ReloadedRoot->RootValue == 314, "Stage 4 reloaded typed root should take reflected fields from the template, not the instance");
+		REQUIRE_MSG(ReloadedRoot->LevelAsset.Path == TemplateRelPath, "Stage 4 reloaded typed root should keep level asset path");
+		REQUIRE_MSG(ReloadedRoot->Name == "Stage4TypedPrefabInstance", "Stage 4 reloaded root should keep its instance name");
+		REQUIRE_MSG(ReloadedRoot->Trans.Position.X == 4.0f, "Stage 4 reloaded root should keep its instance placement");
+		REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<ALight>()) == 1, "Stage 4 reloaded parent should expand typed prefab child contents");
+		REQUIRE_MSG(CountTransientThings(World) == 1, "Stage 4 reloaded typed prefab child contents should be transient");
+
+		World.ClearWorld();
+		DeleteLoadedLevelShellAfterWorldClear(LoadedParent);
+	}
+
+	{
+		ALevelThing* GenericInstance = World.AddLevelInstance(AssetRef<HLevel>("PrefabTests/stage1_dummy_prefab.clvl"));
+		REQUIRE_MSG(GenericInstance != nullptr, "Stage 4 generic fallback spawn failed");
+		GenericInstance->Name = "Stage4GenericFallbackInstance";
+
+		REQUIRE_MSG(GenericInstance->GetTypeVirtual() == Reflection::FindStruct<ALevelThing>(), "Stage 4 no-template prefabs should still spawn as generic ALevelThing");
+		REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<ALevelThing>()) == 1, "Stage 4 generic fallback should contain one generic root");
+		REQUIRE_MSG(CountTransientThings(World) == 2, "Stage 4 generic fallback should still expand transient children");
+
+		World.ClearWorld();
+	}
+
+	World.ClearWorld();
+	CloseCurrentLevelDocument();
+}
+
+TEST_CASE(World, PrefabStage5GenericPromotion)
+{
+	EngineWorld& World = GetTestWorld();
+	const std::filesystem::path TestDir = GetPrefabTestDirectory();
+	const std::string TemplateRelPath = "PrefabTests/stage3_template_prefab.clvl";
+	const std::filesystem::path OldParentAbsPath = TestDir / "stage5_old_generic_parent.clvl";
+	const std::filesystem::path PromotedParentAbsPath = TestDir / "stage5_promoted_parent.clvl";
+
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+
+	REQUIRE_MSG(SaveTemplatePrefab(World, TestDir / "stage3_template_prefab.clvl"), "Template prefab fixture could not be saved");
+	World.ClearWorld();
+
+	HGuid OldGuid;
+	const Vector3 OldPosition(7.0f, 1.0f, 2.0f);
+
+	{
+		const Reflection::Struct* GenericType = Reflection::FindStruct<ALevelThing>();
+		ALevelThing* OldGenericInstance = (ALevelThing*)GenericType->Constructor();
+		OldGenericInstance->World = &World;
+		OldGenericInstance->Guid = HGuid();
+		OldGuid = OldGenericInstance->Guid;
+		OldGenericInstance->Name = "Stage5OldGenericInstance";
+		OldGenericInstance->LevelAsset = AssetRef<HLevel>(TemplateRelPath);
+		OldGenericInstance->Trans.Position = OldPosition;
+		OldGenericInstance->Trans.Update();
+		OldGenericInstance->OnLoad();
+		World.AddThing(OldGenericInstance);
+
+		REQUIRE_MSG(OldGenericInstance->GetTypeVirtual() == Reflection::FindStruct<ALevelThing>(), "Stage 5 fixture should start as exact generic ALevelThing");
+		World.SaveWorldLevel(OldParentAbsPath.string().c_str());
+		REQUIRE_MSG(GetSavedThingTypeGuid(OldParentAbsPath, 0) == Reflection::FindStructGuid<ALevelThing>(), "Stage 5 old parent fixture should save exact generic ALevelThing");
+	}
+
+	World.ClearWorld();
+
+	{
+		HLevel* LoadedParent = World.LoadLevelCLVL(OldParentAbsPath.string().c_str());
+		REQUIRE_MSG(LoadedParent != nullptr, "Stage 5 old parent reload failed");
+		REQUIRE_MSG(LoadedParent->Things.size() == 1, "Stage 5 loaded parent should contain one saved root");
+		REQUIRE_MSG(LoadedParent->Things[0]->GetTypeVirtual() == Reflection::FindStruct<AStage3PrefabRootThing>(), "Stage 5 load should promote generic root to typed root before AddLevel");
+
+		AStage3PrefabRootThing* PromotedRootFromLevel = Reflection::Cast<AStage3PrefabRootThing>(LoadedParent->Things[0]);
+		REQUIRE_MSG(PromotedRootFromLevel != nullptr, "Stage 5 promoted root cast failed before AddLevel");
+		REQUIRE_MSG(PromotedRootFromLevel->Guid == OldGuid, "Stage 5 promotion should preserve Guid");
+		REQUIRE_MSG(PromotedRootFromLevel->Name == "Stage5OldGenericInstance", "Stage 5 promotion should preserve Name");
+		REQUIRE_MSG(PromotedRootFromLevel->Trans.Position.X == OldPosition.X
+			&& PromotedRootFromLevel->Trans.Position.Y == OldPosition.Y
+			&& PromotedRootFromLevel->Trans.Position.Z == OldPosition.Z, "Stage 5 promotion should preserve Transform");
+		REQUIRE_MSG(PromotedRootFromLevel->RootValue == 314, "Stage 5 promotion should copy typed template fields");
+		REQUIRE_MSG(PromotedRootFromLevel->LevelAsset.Path == TemplateRelPath, "Stage 5 promotion should preserve LevelAsset");
+
+		World.AddLevel(LoadedParent);
+
+		AStage3PrefabRootThing* PromotedRoot = Reflection::Cast<AStage3PrefabRootThing>(World.FindThingByType<AStage3PrefabRootThing>());
+		REQUIRE_MSG(PromotedRoot != nullptr, "Stage 5 promoted root should exist in world");
+		REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<ALevelThing>()) == 0, "Stage 5 world should not contain exact generic root after promotion");
+		REQUIRE_MSG(CountThingsByExactType(World, Reflection::FindStruct<ALight>()) == 1, "Stage 5 promoted root should expand prefab children");
+		REQUIRE_MSG(CountTransientThings(World) == 1, "Stage 5 promoted prefab children should be transient");
+
+		World.SaveWorldLevel(PromotedParentAbsPath.string().c_str());
+		REQUIRE_MSG(GetSavedThingTypeGuid(PromotedParentAbsPath, 0) == Reflection::FindStructGuid<ALevelThing>(), "Stage 5 promoted root should resave as generic ALevelThing");
+
+		World.ClearWorld();
+		DeleteLoadedLevelShellAfterWorldClear(LoadedParent);
+	}
+
+	World.ClearWorld();
+	CloseCurrentLevelDocument();
+}
+
+TEST_CASE(World, PrefabStage6ThingRefValidation)
+{
+	EngineWorld& World = GetTestWorld();
+	const std::filesystem::path TestDir = GetPrefabTestDirectory();
+	const std::filesystem::path ValidRefsAbsPath = TestDir / "stage6_valid_thingrefs.clvl";
+	const std::filesystem::path InvalidRefsAbsPath = TestDir / "stage6_invalid_thingrefs.clvl";
+
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+
+	{
+		AStage6DerivedTargetThing* DerivedTarget = new AStage6DerivedTargetThing();
+		DerivedTarget->World = &World;
+		DerivedTarget->Guid = HGuid();
+		DerivedTarget->Name = "Stage6DerivedTarget";
+		DerivedTarget->Value = 101;
+		DerivedTarget->DerivedValue = 202;
+		World.AddThing(DerivedTarget);
+
+		AStage1RefThing* BaseRef = new AStage1RefThing();
+		BaseRef->World = &World;
+		BaseRef->Guid = HGuid();
+		BaseRef->Name = "Stage6BaseRefToDerivedTarget";
+		BaseRef->Target.Guid = DerivedTarget->Guid;
+		World.AddThing(BaseRef);
+
+		REQUIRE_MSG(BaseRef->Target.Thing == DerivedTarget, "Stage 6 ThingRef<Base> should accept derived target types");
+
+		World.SaveWorldLevel(ValidRefsAbsPath.string().c_str());
+	}
+
+	World.ClearWorld();
+
+	{
+		HLevel* LoadedValidRefs = World.LoadLevelCLVL(ValidRefsAbsPath.string().c_str());
+		REQUIRE_MSG(LoadedValidRefs != nullptr, "Stage 6 valid ThingRef level reload failed");
+		World.AddLevel(LoadedValidRefs);
+
+		AStage6DerivedTargetThing* ReloadedDerivedTarget = Reflection::Cast<AStage6DerivedTargetThing>(World.FindThingByType<AStage6DerivedTargetThing>());
+		AStage1RefThing* ReloadedBaseRef = Reflection::Cast<AStage1RefThing>(World.FindThingByType<AStage1RefThing>());
+		REQUIRE_MSG(ReloadedDerivedTarget != nullptr, "Stage 6 reloaded derived target not found");
+		REQUIRE_MSG(ReloadedBaseRef != nullptr, "Stage 6 reloaded base ref not found");
+		REQUIRE_MSG(ReloadedBaseRef->Target.Thing == ReloadedDerivedTarget, "Stage 6 reloaded ThingRef<Base> should resolve to derived target");
+
+		World.ClearWorld();
+		DeleteLoadedLevelShellAfterWorldClear(LoadedValidRefs);
+	}
+
+	{
+		Log::Message("[PrefabStage6] Expecting two wrong-type ThingRef errors for invalid in-memory refs");
+
+		ALight* WrongRootTarget = new ALight();
+		WrongRootTarget->World = &World;
+		WrongRootTarget->Guid = HGuid();
+		WrongRootTarget->Name = "Stage6WrongRootTarget";
+		World.AddThing(WrongRootTarget);
+
+		AStage6TypedRootRefThing* TypedRootRef = new AStage6TypedRootRefThing();
+		TypedRootRef->World = &World;
+		TypedRootRef->Guid = HGuid();
+		TypedRootRef->Name = "Stage6TypedRootRefToLight";
+		TypedRootRef->Root.Guid = WrongRootTarget->Guid;
+		World.AddThing(TypedRootRef);
+
+		AStage1TargetThing* BaseTarget = new AStage1TargetThing();
+		BaseTarget->World = &World;
+		BaseTarget->Guid = HGuid();
+		BaseTarget->Name = "Stage6BaseTarget";
+		World.AddThing(BaseTarget);
+
+		AStage6DerivedRefThing* DerivedRef = new AStage6DerivedRefThing();
+		DerivedRef->World = &World;
+		DerivedRef->Guid = HGuid();
+		DerivedRef->Name = "Stage6DerivedRefToBaseTarget";
+		DerivedRef->Target.Guid = BaseTarget->Guid;
+		World.AddThing(DerivedRef);
+
+		REQUIRE_MSG(TypedRootRef->Root.Guid == WrongRootTarget->Guid, "Stage 6 invalid typed root ref should preserve saved Guid");
+		REQUIRE_MSG(TypedRootRef->Root.Thing == nullptr, "Stage 6 ThingRef<AStage3PrefabRootThing> should reject unrelated ALight target");
+		REQUIRE_MSG(DerivedRef->Target.Guid == BaseTarget->Guid, "Stage 6 invalid derived ref should preserve saved Guid");
+		REQUIRE_MSG(DerivedRef->Target.Thing == nullptr, "Stage 6 ThingRef<Derived> should reject base target");
+
+		World.SaveWorldLevel(InvalidRefsAbsPath.string().c_str());
+	}
+
+	World.ClearWorld();
+
+	{
+		Log::Message("[PrefabStage6] Expecting two wrong-type ThingRef errors for invalid reloaded refs");
+
+		HLevel* LoadedInvalidRefs = World.LoadLevelCLVL(InvalidRefsAbsPath.string().c_str());
+		REQUIRE_MSG(LoadedInvalidRefs != nullptr, "Stage 6 invalid ThingRef level reload failed");
+		World.AddLevel(LoadedInvalidRefs);
+
+		AStage6TypedRootRefThing* ReloadedTypedRootRef = Reflection::Cast<AStage6TypedRootRefThing>(World.FindThingByType<AStage6TypedRootRefThing>());
+		AStage6DerivedRefThing* ReloadedDerivedRef = Reflection::Cast<AStage6DerivedRefThing>(World.FindThingByType<AStage6DerivedRefThing>());
+		REQUIRE_MSG(ReloadedTypedRootRef != nullptr, "Stage 6 reloaded typed root ref not found");
+		REQUIRE_MSG(ReloadedDerivedRef != nullptr, "Stage 6 reloaded derived ref not found");
+		REQUIRE_MSG(ReloadedTypedRootRef->Root.Thing == nullptr, "Stage 6 reloaded unrelated ThingRef should remain unresolved");
+		REQUIRE_MSG(ReloadedDerivedRef->Target.Thing == nullptr, "Stage 6 reloaded reverse-inheritance ThingRef should remain unresolved");
+
+		World.ClearWorld();
+		DeleteLoadedLevelShellAfterWorldClear(LoadedInvalidRefs);
+	}
+
+	World.ClearWorld();
+	CloseCurrentLevelDocument();
+}
+
+template <typename T>
+static T* FindLevelCopyThingByType(ALevelThing* LevelInstance)
+{
+	if (LevelInstance == nullptr || LevelInstance->LevelCopy == nullptr)
+		return nullptr;
+
+	for (AThing* Thing : LevelInstance->LevelCopy->Things)
+	{
+		if (Reflection::HasParentType(Thing->GetTypeVirtual(), Reflection::FindStruct<T>()))
+			return static_cast<T*>(Thing);
+	}
+
+	return nullptr;
+}
+
+TEST_CASE(World, PrefabGuidRemap)
+{
+	EngineWorld& World = GetTestWorld();
+	const std::filesystem::path TestDir = GetPrefabTestDirectory();
+
+	const std::string PrefabRelPath = "PrefabTests/guid_remap_prefab.clvl";
+	const std::filesystem::path PrefabAbsPath = TestDir / "guid_remap_prefab.clvl";
+	const std::filesystem::path ParentAbsPath = TestDir / "guid_remap_parent.clvl";
+
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+
+	HGuid SourceLightGuid;
+
+	{
+		ALight* SourceLight = new ALight();
+		SourceLight->World = &World;
+		SourceLight->Guid = HGuid();
+		SourceLightGuid = SourceLight->Guid;
+		SourceLight->Name = "GuidRemapPanelLight";
+		SourceLight->Energy = 11.0f;
+		World.AddThing(SourceLight);
+
+		APrefabGuidRemapChildRefThing* SourceChildRef = new APrefabGuidRemapChildRefThing();
+		SourceChildRef->World = &World;
+		SourceChildRef->Guid = HGuid();
+		SourceChildRef->Name = "GuidRemapChildRef";
+		SourceChildRef->PanelLight.Guid = SourceLightGuid;
+		World.AddThing(SourceChildRef);
+
+		REQUIRE_MSG(SourceChildRef->PanelLight.Thing == SourceLight, "Prefab GUID remap source child ref should resolve before save");
+
+		HLevel Metadata;
+		Metadata.World = &World;
+		Metadata.InstanceTemplate = new APrefabGuidRemapRootThing();
+		Metadata.InstanceTemplate->World = &World;
+		Metadata.InstanceTemplate->Guid = HGuid();
+		Metadata.InstanceTemplate->Name = "GuidRemapRootTemplate";
+		Reflection::Cast<APrefabGuidRemapRootThing>(Metadata.InstanceTemplate)->PanelLight.Guid = SourceLightGuid;
+
+		World.SaveWorldLevel(PrefabAbsPath.string().c_str(), {}, &Metadata);
+		REQUIRE_MSG(CountSavedThingsInClvl(PrefabAbsPath) == 2, "Prefab GUID remap source prefab should save two flat things");
+	}
+
+	World.ClearWorld();
+
+	AssetRef<HLevel> PrefabAsset(PrefabRelPath);
+	PrefabAsset.Resolve();
+	HLevel* SourceLevel = PrefabAsset.Get();
+	REQUIRE_MSG(SourceLevel != nullptr, "Prefab GUID remap source level did not resolve");
+
+	APrefabGuidRemapRootThing* InstanceA = Reflection::Cast<APrefabGuidRemapRootThing>(World.AddLevelInstance(PrefabAsset));
+	APrefabGuidRemapRootThing* InstanceB = Reflection::Cast<APrefabGuidRemapRootThing>(World.AddLevelInstance(PrefabAsset));
+	REQUIRE_MSG(InstanceA != nullptr && InstanceB != nullptr, "Prefab GUID remap typed instances should spawn");
+	REQUIRE_MSG(InstanceA->Guid != InstanceB->Guid, "Prefab GUID remap typed roots should get unique runtime GUIDs");
+
+	ALight* LightA = InstanceA->PanelLight.Thing;
+	ALight* LightB = InstanceB->PanelLight.Thing;
+	REQUIRE_MSG(LightA != nullptr && LightB != nullptr, "Prefab GUID remap root refs should resolve to copied lights");
+	REQUIRE_MSG(LightA != LightB, "Prefab GUID remap multiple instances should resolve to different copied lights");
+	REQUIRE_MSG(LightA->Guid != LightB->Guid, "Prefab GUID remap copied lights should have unique runtime GUIDs");
+	REQUIRE_MSG(LightA->Guid != SourceLightGuid && LightB->Guid != SourceLightGuid, "Prefab GUID remap copied lights should not reuse source asset GUIDs");
+	REQUIRE_MSG(InstanceA->PanelLight.Guid == SourceLightGuid && InstanceB->PanelLight.Guid == SourceLightGuid, "Prefab GUID remap root refs should preserve source asset GUIDs for serialization");
+	REQUIRE_MSG(LightA->bTransientThing && LightB->bTransientThing, "Prefab GUID remap copied lights should be transient");
+
+	APrefabGuidRemapChildRefThing* ChildRefA = FindLevelCopyThingByType<APrefabGuidRemapChildRefThing>(InstanceA);
+	APrefabGuidRemapChildRefThing* ChildRefB = FindLevelCopyThingByType<APrefabGuidRemapChildRefThing>(InstanceB);
+	REQUIRE_MSG(ChildRefA != nullptr && ChildRefB != nullptr, "Prefab GUID remap child ref things should exist in both instances");
+	REQUIRE_MSG(ChildRefA->PanelLight.Thing == LightA, "Prefab GUID remap child ref A should point to instance A light");
+	REQUIRE_MSG(ChildRefB->PanelLight.Thing == LightB, "Prefab GUID remap child ref B should point to instance B light");
+	REQUIRE_MSG(ChildRefA->PanelLight.Guid == SourceLightGuid && ChildRefB->PanelLight.Guid == SourceLightGuid, "Prefab GUID remap child refs should preserve source asset GUIDs");
+
+	APrefabGuidRemapChildRefThing* SourceChildRef = nullptr;
+	for (AThing* Thing : SourceLevel->Things)
+	{
+		if (Reflection::HasParentType(Thing->GetTypeVirtual(), Reflection::FindStruct<APrefabGuidRemapChildRefThing>()))
+			SourceChildRef = static_cast<APrefabGuidRemapChildRefThing*>(Thing);
+	}
+	REQUIRE_MSG(SourceChildRef != nullptr, "Prefab GUID remap source child ref should still exist");
+	REQUIRE_MSG(SourceChildRef->PanelLight.Guid == SourceLightGuid, "Prefab GUID remap should not mutate source asset ThingRef GUIDs");
+
+	World.SaveWorldLevel(ParentAbsPath.string().c_str());
+	REQUIRE_MSG(CountSavedThingsInClvl(ParentAbsPath) == 2, "Prefab GUID remap parent level should save only two prefab roots");
+
+	World.ClearWorld();
+
+	{
+		HLevel* LoadedParent = World.LoadLevelCLVL(ParentAbsPath.string().c_str());
+		REQUIRE_MSG(LoadedParent != nullptr, "Prefab GUID remap parent reload failed");
+		World.AddLevel(LoadedParent);
+
+		std::vector<APrefabGuidRemapRootThing*> ReloadedRoots;
+		for (AThing* Thing : World.AllThings)
+		{
+			if (Reflection::HasParentType(Thing->GetTypeVirtual(), Reflection::FindStruct<APrefabGuidRemapRootThing>()))
+				ReloadedRoots.push_back(static_cast<APrefabGuidRemapRootThing*>(Thing));
+		}
+
+		REQUIRE_MSG(ReloadedRoots.size() == 2, "Prefab GUID remap reloaded parent should contain two typed roots");
+		REQUIRE_MSG(ReloadedRoots[0]->PanelLight.Thing != nullptr && ReloadedRoots[1]->PanelLight.Thing != nullptr, "Prefab GUID remap reloaded root refs should resolve");
+		REQUIRE_MSG(ReloadedRoots[0]->PanelLight.Thing != ReloadedRoots[1]->PanelLight.Thing, "Prefab GUID remap reloaded roots should point to separate copied lights");
+		REQUIRE_MSG(ReloadedRoots[0]->PanelLight.Guid == SourceLightGuid && ReloadedRoots[1]->PanelLight.Guid == SourceLightGuid, "Prefab GUID remap reloaded refs should keep source GUIDs");
+
+		World.ClearWorld();
+		DeleteLoadedLevelShellAfterWorldClear(LoadedParent);
+	}
+
+	InstanceA = Reflection::Cast<APrefabGuidRemapRootThing>(World.AddLevelInstance(PrefabAsset));
+	REQUIRE_MSG(InstanceA != nullptr && InstanceA->PanelLight.Thing != nullptr, "Prefab GUID remap instance should respawn for boundary test");
+	LightA = InstanceA->PanelLight.Thing;
+
+	Log::Message("[PrefabGuidRemap] Expecting one transient-child reference error for outer-level direct ref");
+
+	APrefabGuidRemapOuterRefThing* OuterRef = new APrefabGuidRemapOuterRefThing();
+	OuterRef->World = &World;
+	OuterRef->Guid = HGuid();
+	OuterRef->Name = "GuidRemapOuterRefToInnerLight";
+	OuterRef->InnerLight.Guid = LightA->Guid;
+	World.AddThing(OuterRef);
+
+	REQUIRE_MSG(OuterRef->InnerLight.Guid == LightA->Guid, "Prefab GUID remap outer invalid ref should preserve saved Guid");
+	REQUIRE_MSG(OuterRef->InnerLight.Thing == nullptr, "Prefab GUID remap outer level should not resolve refs to transient inner children");
+
+	World.ClearWorld();
+	CloseCurrentLevelDocument();
+}

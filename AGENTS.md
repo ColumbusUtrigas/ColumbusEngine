@@ -84,9 +84,10 @@ CREFLECT_STRUCT_FIELD(float, ShadowDepthBias,  "")
 - Build the editor and shaders together using the configured CMake targets. On the current Windows game workspace, the relevant commands run from the game project, for example:
 
 ```powershell
-cmake --build ProjectFiles --config RelWithDebInfo --target TestGameEditor ShadowMapTests -- /m
-Binaries/RelWithDebInfo/ShadowMapTests.exe
+cmake --build ProjectFiles --config RelWithDebInfo --target TestGameEditor RunEngineTests -- /m
 ```
+
+- `RunEngineTests` builds `EngineTests` and runs it through CTest, one test per suite (`Core`, `Rendering`, `World`, `RenderGraph`; `ctest -L cpu` skips the GPU ones). Run a single suite or case directly with `Binaries/RelWithDebInfo/EngineTests.exe --suite World` or `--filter Prefab`; `--list` shows the cases. Add cases with `TEST_CASE` (see `Tests/TestFramework.h`) to the suite file that owns the behaviour.
 
 - Build configurations sequentially when they share shader output/deployment paths. Do not run competing Debug and RelWithDebInfo shader builds against the same output.
 - Run checks appropriate to the change. Reuse existing tests; extend them for meaningful invariants and regressions rather than adding tests that merely mirror implementation. Documentation-only or whitespace-only edits do not require a full rendering suite.

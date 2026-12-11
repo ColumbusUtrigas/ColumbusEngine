@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <type_traits>
 
 // Engine's reflection system
 
@@ -302,16 +303,18 @@ namespace Reflection
 
 
 	// finds type for both primitive and virtual structs
+	// FindStruct and friends are only specialised for the bare type, so const/volatile is stripped first
 	template <typename T>
 	static const Reflection::Struct* FindStructTypeForObject(T& Object)
 	{
-		if constexpr (Reflection::FindTypeIsVirtual<T>())
+		using BareT = std::remove_cv_t<T>;
+		if constexpr (Reflection::FindTypeIsVirtual<BareT>())
 		{
 			return (Reflection::Struct*)Object.GetTypeVirtual();
 		}
 		else
 		{
-			return (Reflection::Struct*)Reflection::FindStruct<T>();
+			return (Reflection::Struct*)Reflection::FindStruct<BareT>();
 		}
 	}
 
@@ -337,7 +340,7 @@ namespace Reflection
 			return nullptr;
 
 		const Struct* From = FindStructTypeForObject(*Obj);
-		const Struct* To = FindStruct<T>();
+		const Struct* To = FindStruct<std::remove_cv_t<T>>();
 		if (HasParentType(From, To) || HasParentType(To, From))
 			return static_cast<T*>(Obj);
 		return nullptr;

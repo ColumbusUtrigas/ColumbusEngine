@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.8)
 project(ColumbusEngine)
 
+# CTest picks up the engine tests (EngineLib.cmake); a parent project enables testing first.
+enable_testing()
+
 # TODO: engine as a library, game/app/editor as a target
 
 # TODO: project-related stuff here
