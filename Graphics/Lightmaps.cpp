@@ -1,189 +1,257 @@
 #include "Lightmaps.h"
 #include "World.h"
+#include "Scene/LightmapUVs.h"
 
-// Third party
-#include "Lib/xatlas/xatlas.h"
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <unordered_map>
 
 namespace Columbus
 {
 
-	LightmapMesh::~LightmapMesh()
+	namespace
 	{
-		if (Device)
+		// Bottom-left skyline packer for one square atlas. Each placed rectangle raises the
+		// skyline over its width; new rectangles go where they rest lowest.
+		class SkylinePacker
 		{
-			if (VertexBuffer != nullptr)
+			struct Segment { int X, Y, Width; };
+
+			int Size;
+			std::vector<Segment> Skyline;
+
+			// Height a rectangle of Width would rest at when its left edge is at segment Index,
+			// or -1 if it overhangs the atlas.
+			int RestingHeight(size_t Index, int Width) const
 			{
-				Device->DestroyBuffer(VertexBuffer);
-			}
+				if (Skyline[Index].X + Width > Size)
+					return -1;
 
-			if (IndexBuffer)
-			{
-				Device->DestroyBuffer(IndexBuffer);
-			}
-		}
-	}
-
-	void LightmapSystem::Clear()
-	{
-		Atlas.Width = 0;
-		Atlas.Height = 0;
-		BakingRequested = false;
-		Meshes.clear();
-	}
-
-	void GenerateAndPackLightmaps(EngineWorld& World)
-	{
-		// TODO: after refactoring of the World, UV2 storage is broken
-#if 0
-		LightmapSystem& System = World.Lightmaps;
-
-		System.Clear();
-
-		xatlas::Atlas* atlas = xatlas::Create();
-
-		for (const GameObject& GO : World.GameObjects)
-		{
-			for (const MeshPrimitive& Primitive : World.Meshes[GO.MeshId].Primitives)
-			{
-				const CPUMeshResource& Mesh = Primitive.CPU;
-				//const Matrix Transform = GO.Trans.GetMatrix();
-
-				xatlas::MeshDecl xmesh
+				int Height = 0;
+				for (int Remaining = Width; Remaining > 0 && Index < Skyline.size(); Index++)
 				{
-					.vertexPositionData = Mesh.Vertices.data(),
-					.vertexNormalData = Mesh.Normals.data(),
-					.vertexUvData = Mesh.UV1.data(),
-					.indexData = Mesh.Indices.data(),
-
-					.vertexCount = (u32)Mesh.Vertices.size(),
-					.vertexPositionStride = sizeof(Vector3),
-					.vertexNormalStride = sizeof(Vector3),
-					.vertexUvStride = sizeof(Vector2),
-					.indexCount = (u32)Mesh.Indices.size(),
-
-					.indexFormat = xatlas::IndexFormat::UInt32,
-				};
-
-				xatlas::AddMesh(atlas, xmesh);
+					Height = std::max(Height, Skyline[Index].Y);
+					Remaining -= Skyline[Index].Width;
+				}
+				return Height;
 			}
-		}
 
-		xatlas::ChartOptions chartOptions;
-		chartOptions.useInputMeshUvs = true;
-		xatlas::PackOptions packOptions;
-		packOptions.createImage = true;
-		xatlas::Generate(atlas, chartOptions, packOptions);
+		public:
+			explicit SkylinePacker(int InSize) : Size(InSize), Skyline{ { 0, 0, InSize } } {}
 
-		System.Atlas.Width = atlas->width;
-		System.Atlas.Height = atlas->height;
-
-		for (u32 i = 0; i < atlas->meshCount; i++)
-		{
-			xatlas::Mesh& mesh = atlas->meshes[i];
-
-			Scene.Meshes[i].UV2.resize(Scene.Meshes[i].UV1.size());
-
-			System.Meshes.push_back(LightmapMesh{});
-			System.Meshes[i].Vertices.resize(mesh.vertexCount);
-
-			for (u32 v = 0; v < mesh.vertexCount; v++)
+			bool Insert(int Width, int Height, int& OutX, int& OutY)
 			{
-				System.Meshes[i].Vertices[v] = LightmapMeshVertex {
-					.Position = Scene.Meshes[i].Vertices[mesh.vertexArray[v].xref],
-					.Normal = Scene.Meshes[i].Normals[mesh.vertexArray[v].xref],
-					.UV2 = Vector2(mesh.vertexArray[v].uv[0] / (float)atlas->width, mesh.vertexArray[v].uv[1] / (float)atlas->height),
-				};
-
-				if (mesh.vertexArray[v].chartIndex != -1)
+				int BestIndex = -1, BestY = INT_MAX, BestX = INT_MAX;
+				for (size_t Index = 0; Index < Skyline.size(); Index++)
 				{
-					Scene.Meshes[i].UV2[mesh.vertexArray[v].xref] = Vector2(mesh.vertexArray[v].uv[0] / (float)atlas->width, mesh.vertexArray[v].uv[1] / (float)atlas->height);
+					const int Y = RestingHeight(Index, Width);
+					if (Y < 0 || Y + Height > Size)
+						continue;
+
+					if (Y < BestY || (Y == BestY && Skyline[Index].X < BestX))
+					{
+						BestIndex = (int)Index;
+						BestY = Y;
+						BestX = Skyline[Index].X;
+					}
+				}
+
+				if (BestIndex < 0)
+					return false;
+
+				OutX = BestX;
+				OutY = BestY;
+
+				// Replace the covered span with the new top edge, trimming the last covered segment.
+				const int Right = BestX + Width;
+				size_t End = BestIndex;
+				while (End < Skyline.size() && Skyline[End].X + Skyline[End].Width <= Right)
+					End++;
+				if (End < Skyline.size() && Skyline[End].X < Right)
+				{
+					Skyline[End].Width -= Right - Skyline[End].X;
+					Skyline[End].X = Right;
+				}
+				Skyline.erase(Skyline.begin() + BestIndex, Skyline.begin() + End);
+				Skyline.insert(Skyline.begin() + BestIndex, Segment{ BestX, BestY + Height, Width });
+
+				for (size_t Index = 0; Index + 1 < Skyline.size();)
+				{
+					if (Skyline[Index].Y == Skyline[Index + 1].Y)
+					{
+						Skyline[Index].Width += Skyline[Index + 1].Width;
+						Skyline.erase(Skyline.begin() + Index + 1);
+					}
+					else Index++;
+				}
+				return true;
+			}
+		};
+
+		float CalculateSurfaceArea(const Mesh2& Mesh, const Matrix& Transform)
+		{
+			double Area = 0.0;
+			for (const MeshPrimitive& Primitive : Mesh.Primitives)
+			{
+				const CPUMeshResource& Cpu = Primitive.CPU;
+				std::vector<Vector3> World(Cpu.Vertices.size());
+				for (size_t Vertex = 0; Vertex < Cpu.Vertices.size(); Vertex++)
+					World[Vertex] = (Transform * Vector4(Cpu.Vertices[Vertex], 1.0f)).XYZ();
+
+				for (size_t Index = 0; Index + 2 < Cpu.Indices.size(); Index += 3)
+				{
+					const Vector3 A = World[Cpu.Indices[Index + 0]];
+					const Vector3 B = World[Cpu.Indices[Index + 1]];
+					const Vector3 C = World[Cpu.Indices[Index + 2]];
+					Area += 0.5 * Vector3::Cross(B - A, C - A).Length();
 				}
 			}
-
-			System.Meshes[i].Indices.resize(mesh.indexCount);
-			for (u32 v = 0; v < mesh.indexCount; v++)
-			{
-				System.Meshes[i].Indices[v] = mesh.indexArray[v];
-			}
+			return (float)Area;
 		}
 
-		xatlas::Destroy(atlas);
-#endif
+		std::string DescribeInstance(const AMeshInstance& Instance)
+		{
+			return "'" + Instance.Name + "' (" + Instance.Mesh.Path + ")";
+		}
 	}
 
-	void UploadLightmapMeshesToGPU(EngineWorld& World)
+	int ClampLightmapAtlasSize(int AtlasSize)
 	{
-		// TODO: after refactoring of the World, UV2 storage is broken
-#if 0
-		LightmapSystem& System = World.Lightmaps;
+		return std::clamp(AtlasSize, 64, MaxLightmapAtlasSize) & ~3;
+	}
 
-		for (u32 i = 0; i < System.Meshes.size(); i++)
+	HLightmapLayout BuildLightmapLayout(EngineWorld& World, const HLightmapSettings& Settings)
+	{
+		HLightmapLayout Layout;
+		Layout.AtlasSize = ClampLightmapAtlasSize(Settings.AtlasSize);
+		const int Padding = std::clamp(Settings.Padding, 0, 64);
+
+		std::unordered_map<const Mesh2*, float> CoverageCache;
+
+		for (AThing* Thing : World.AllThings)
 		{
-			LightmapMesh& Mesh = System.Meshes[i];
-			Mesh.Device = World.Device;
+			AMeshInstance* Instance = Reflection::Cast<AMeshInstance>(Thing);
+			if (Instance == nullptr || !Instance->Lightmapped)
+				continue;
 
-			BufferDesc VerticesDesc;
-			VerticesDesc.BindFlags = BufferType::UAV;
-			VerticesDesc.Size = Mesh.Vertices.size() * sizeof(Mesh.Vertices[0]);
+			const Mesh2* Mesh = Instance->Mesh.Get();
+			if (Mesh == nullptr)
+			{
+				Layout.Warnings.push_back(DescribeInstance(*Instance) + ": mesh not loaded");
+				continue;
+			}
+			if (IsMeshSkinned(*Mesh))
+			{
+				Layout.Warnings.push_back(DescribeInstance(*Instance) + ": skinned meshes can't be lightmapped");
+				continue;
+			}
 
-			BufferDesc IndicesDesc;
-			IndicesDesc.BindFlags = BufferType::UAV;
-			IndicesDesc.Size = Mesh.Indices.size() * sizeof(Mesh.Indices[0]);
+			auto Cached = CoverageCache.find(Mesh);
+			if (Cached == CoverageCache.end())
+				Cached = CoverageCache.emplace(Mesh, CalculateLightmapUVCoverage(*Mesh)).first;
+			const float Coverage = Cached->second;
+			if (Coverage <= 0.0f)
+			{
+				Layout.Warnings.push_back(DescribeInstance(*Instance) + ": mesh has no lightmap UVs; generate them in the mesh editor or with --cli generate-lightmap-uvs");
+				continue;
+			}
 
-			Mesh.VertexBuffer = World.Device->CreateBuffer(VerticesDesc, Mesh.Vertices.data());
-			Mesh.IndexBuffer = World.Device->CreateBuffer(IndicesDesc, Mesh.Indices.data());
+			const float Area = CalculateSurfaceArea(*Mesh, Instance->GetWorldTransform().GetMatrix());
+			const float Density = Settings.TexelsPerMetre * Mesh->LightmapScale * Instance->LightmapScale;
+			if (!(Area > 0.0f) || !(Density > 0.0f))
+			{
+				Layout.Warnings.push_back(DescribeInstance(*Instance) + ": zero surface area or texel density");
+				continue;
+			}
 
-			char VertexName[256]{0};
-			char IndexName[256]{0};
+			// The UV2 square of side S puts S^2 * Coverage texels on the surface.
+			const float Ideal = std::sqrt(Area / Coverage) * Density;
+			const int MinSize = std::clamp(Mesh->ImportSettings.LightmapUVResolution, 16, Layout.AtlasSize);
+			int Size = std::clamp((int)std::ceil(Ideal), MinSize, Layout.AtlasSize);
+			Size = std::min((Size + 3) & ~3, Layout.AtlasSize); // whole 4x4 blocks, for compression
 
-			snprintf(VertexName, 256, "LightmapMesh Vertices %i", i);
-			snprintf(IndexName, 256, "LightmapMesh Indices %i", i);
-
-			World.Device->SetDebugName(Mesh.VertexBuffer, VertexName);
-			World.Device->SetDebugName(Mesh.IndexBuffer, IndexName);
+			HLightmapInstanceLayout& Entry = Layout.Instances.emplace_back();
+			Entry.ThingGuid      = (u64)Instance->Guid;
+			Entry.Instance       = Instance;
+			Entry.MeshInstance   = Instance->GetMeshInstanceHandle();
+			Entry.Size           = Size;
+			Entry.SurfaceArea    = Area;
+			Entry.TexelsPerMetre = Size * std::sqrt(Coverage / Area);
 		}
 
-		// create lightmap
+		// Largest first; guid order keeps the layout stable between runs.
+		std::sort(Layout.Instances.begin(), Layout.Instances.end(), [](const HLightmapInstanceLayout& A, const HLightmapInstanceLayout& B)
 		{
-			// TODO: lightmap texture creation/management
-			TextureDesc2 LightmapTextureDesc {
-				.Usage = TextureUsage::StorageSampled,
-				.Width = System.Atlas.Width, .Height = System.Atlas.Height,
-				.Format = TextureFormat::RGBA16F,
-			};
+			return A.Size != B.Size ? A.Size > B.Size : A.ThingGuid < B.ThingGuid;
+		});
 
-			System.Atlas.Lightmap = World.Device->CreateTexture(LightmapTextureDesc);
-			World.Device->SetDebugName(System.Atlas.Lightmap, "Lightmap");
+		// Squares are packed with Padding on their right and top; the atlas is extended by the
+		// same amount so a square may still touch the far edges.
+		std::vector<SkylinePacker> Atlases;
+		std::vector<double> UsedTexels;
+		const float InvAtlasSize = 1.0f / Layout.AtlasSize;
+		for (HLightmapInstanceLayout& Entry : Layout.Instances)
+		{
+			const int Footprint = Entry.Size + Padding;
+			bool Placed = false;
+			for (size_t Atlas = 0; Atlas < Atlases.size() && !Placed; Atlas++)
+			{
+				if (Atlases[Atlas].Insert(Footprint, Footprint, Entry.X, Entry.Y))
+				{
+					Entry.Atlas = (int)Atlas;
+					Placed = true;
+				}
+			}
+			if (!Placed)
+			{
+				Atlases.emplace_back(Layout.AtlasSize + Padding);
+				UsedTexels.push_back(0.0);
+				Placed = Atlases.back().Insert(Footprint, Footprint, Entry.X, Entry.Y);
+				assert(Placed);
+				Entry.Atlas = (int)Atlases.size() - 1;
+			}
+
+			UsedTexels[Entry.Atlas] += (double)Entry.Size * Entry.Size;
+			Entry.ScaleOffset = Vector4(Entry.Size * InvAtlasSize, Entry.Size * InvAtlasSize, Entry.X * InvAtlasSize, Entry.Y * InvAtlasSize);
 		}
 
-		// register lightmap
-		int LightmapTexId = (int)GpuScene->Textures.size();
-		GpuScene->Textures.push_back(System.Atlas.Lightmap);
+		for (double Used : UsedTexels)
+			Layout.AtlasOccupancy.push_back((float)(Used / ((double)Layout.AtlasSize * Layout.AtlasSize)));
 
-		// assign lightmap to meshes
-		for (u32 i = 0; i < GpuScene->Meshes.size(); i++)
+		return Layout;
+	}
+
+	void ApplyLightmapLayout(EngineWorld& World, const HLightmapLayout& Layout)
+	{
+		// Baked atlases belong to the layout they were baked with.
+		World.SceneGPU->ClearLightmapAtlases();
+
+		for (AThing* Thing : World.AllThings)
 		{
-			GPUSceneMesh& GpuMesh = GpuScene->Meshes[i];
-			GpuMesh.LightmapId = LightmapTexId;
+			if (AMeshInstance* Instance = Reflection::Cast<AMeshInstance>(Thing))
+				Instance->SetLightmapPlacement(-1, 0, Vector4(0.0f));
 		}
 
-		// TODO: move to CPU/GPU scene management
-		for (u32 i = 0; i < GpuScene->Meshes.size(); i++)
+		for (const HLightmapInstanceLayout& Entry : Layout.Instances)
 		{
-			CPUSceneMesh& CpuMesh = CpuScene.Meshes[i];
-			GPUSceneMesh& GpuMesh = GpuScene->Meshes[i];
-
-			BufferDesc UV2Desc;
-			UV2Desc.BindFlags = BufferType::UAV;
-			UV2Desc.Size = CpuMesh.UV2.size() * sizeof(CpuMesh.UV2[0]);
-
-			GpuMesh.MeshResource->UV2 = Device->CreateBuffer(UV2Desc, CpuMesh.UV2.data());
-
-			char Uv2Name[256]{0};
-			snprintf(Uv2Name, 256, "Mesh UV2 %i", i);
-			Device->SetDebugName(GpuMesh.MeshResource->UV2, Uv2Name);
+			if (Entry.Instance != nullptr)
+				Entry.Instance->SetLightmapPlacement(Entry.Atlas, Layout.AtlasSize, Entry.ScaleOffset);
 		}
-#endif
+
+		World.LightingBake.SetLayout(Layout);
 	}
 
 }
+
+using namespace Columbus;
+
+CREFLECT_STRUCT_BEGIN(HLightmapSettings, "")
+	CREFLECT_STRUCT_FIELD(float, TexelsPerMetre, "")
+	CREFLECT_STRUCT_FIELD(int, AtlasSize, "")
+	CREFLECT_STRUCT_FIELD(int, Padding, "")
+	CREFLECT_STRUCT_FIELD(int, SamplesPerTexel, "")
+	CREFLECT_STRUCT_FIELD(int, Bounces, "")
+	CREFLECT_STRUCT_FIELD(float, IndirectClamp, "")
+	CREFLECT_STRUCT_FIELD(bool, Denoise, "")
+CREFLECT_STRUCT_END()

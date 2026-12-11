@@ -318,7 +318,11 @@ namespace Columbus
 
 	void ShaderBinder::BindGPUSceneImpl(const ShaderGPUScene& Scene)
 	{
-		if (CurrentMode == Mode::BindGraphics)
+		if (CurrentMode == Mode::BindCompute)
+		{
+			Context->BindGPUScene(Compute, Scene.UseCombinedSampler);
+		}
+		else if (CurrentMode == Mode::BindGraphics)
 		{
 			Context->BindGPUScene(Graphics, Scene.UseCombinedSampler);
 		}

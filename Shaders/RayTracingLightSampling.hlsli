@@ -55,6 +55,32 @@ RayTracedLightSample MakeRayTracedLightSample(float3 Direction, float Distance, 
 	return Sample;
 }
 
+// Planar area light sampled uniformly over its area: radiance times the solid angle the
+// sample stands for (Area * cos / d^2), so the estimate matches the deferred LTC integral.
+// Emits along +Direction; one-sided lights are dark behind.
+RayTracedLightSample MakeAreaLightSample(GPULight Light, float3 SamplePoint, float3 Origin, float Area)
+{
+	const float3 ToLight = SamplePoint - Origin;
+	const float DistanceSq = dot(ToLight, ToLight);
+	if (DistanceSq <= EPSILON)
+	{
+		return InvalidRayTracedLightSample();
+	}
+
+	const float Distance = sqrt(DistanceSq);
+	float CosLight = dot(normalize(Light.Direction.xyz), -ToLight / Distance);
+	if ((Light.Flags & GPULIGHT_FLAG_TWOSIDED) != 0)
+	{
+		CosLight = abs(CosLight);
+	}
+	if (CosLight <= 0.0f)
+	{
+		return InvalidRayTracedLightSample();
+	}
+
+	return MakeRayTracedLightSample(ToLight, Distance, Light.Color.rgb * (Area * CosLight / DistanceSq));
+}
+
 RayTracedLightSample SampleRayTracedLight(GPULight Light, float3 Origin, float2 Xi)
 {
 	switch (Light.Type)
@@ -100,8 +126,7 @@ RayTracedLightSample SampleRayTracedLight(GPULight Light, float3 Origin, float2 
 		float3 Ey = LightAxis[1] * HalfSize.y;
 		float2 Offset = Xi * 2.0f - 1.0f;
 		float3 SamplePoint = Light.Position.xyz + Offset.x * Ex + Offset.y * Ey;
-		float3 ToLight = SamplePoint - Origin;
-		return MakeRayTracedLightSample(ToLight, length(ToLight), Light.Color.rgb);
+		return MakeAreaLightSample(Light, SamplePoint, Origin, 4.0f * HalfSize.x * HalfSize.y);
 	}
 	case GPULIGHT_DISC:
 	{
@@ -111,8 +136,7 @@ RayTracedLightSample SampleRayTracedLight(GPULight Light, float3 Origin, float2 
 		float2 Disk = float2(cos(Phi), sin(Phi)) * Radius;
 		float2 HalfSize = Light.SizeOrSpotAngles;
 		float3 SamplePoint = Light.Position.xyz + LightAxis[0] * (Disk.x * HalfSize.x) + LightAxis[1] * (Disk.y * HalfSize.y);
-		float3 ToLight = SamplePoint - Origin;
-		return MakeRayTracedLightSample(ToLight, length(ToLight), Light.Color.rgb);
+		return MakeAreaLightSample(Light, SamplePoint, Origin, PI * HalfSize.x * HalfSize.y);
 	}
 	default:
 		return InvalidRayTracedLightSample();

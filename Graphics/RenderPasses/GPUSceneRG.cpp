@@ -435,9 +435,11 @@ namespace Columbus
 					.VertexCount = Mesh.MeshResource->VertexCount,
 					.IndexCount = Mesh.MeshResource->IndicesCount,
 					.MaterialId = GetMaterialDenseIndex(Mesh.MaterialId),
-					.LightmapId = Mesh.LightmapId,
+					.LightmapId = Graph.Scene->GetLightmapTextureIndex(Mesh.LightmapId), // bindless atlas texture
 					.PrevVertexBufferAddress = bUseDeform ? Deform->PrevVertices->GetDeviceAddress() : 0,
 					.MotionHistoryValid = (u32)Mesh.MotionHistoryValid,
+					.LightmapAtlasSize = (u32)Mesh.LightmapAtlasSize,
+					.LightmapScaleOffset = Mesh.LightmapScaleOffset,
 				};
 
 				((GPUSceneMeshCompact*)Ptr)[i] = Compact;

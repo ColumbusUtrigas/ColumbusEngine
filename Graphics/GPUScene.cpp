@@ -15,6 +15,7 @@ DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_SceneBLAS);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Animation/deform", "SceneMemory", MemoryCounter_SceneAnimationDeform);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Irradiance probes", "SceneMemory", MemoryCounter_SceneIrradianceProbes);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Reflection captures", "SceneMemory", MemoryCounter_SceneReflectionCaptures);
+IMPLEMENT_MEMORY_PROFILING_COUNTER("Lightmaps", "SceneMemory", MemoryCounter_SceneLightmaps);
 
 namespace Columbus
 {
@@ -437,6 +438,77 @@ namespace Columbus
 		MeshInstances.Remove(Id);
 	}
 
+	void GPUScene::SetMeshInstanceLightmap(HStableMeshInstanceId Id, int Atlas, int AtlasSize, const Vector4& ScaleOffset)
+	{
+		GPUSceneMeshInstance* Instance = MeshInstances.Get(Id);
+		assert(Instance != nullptr);
+
+		for (HStableMeshId PrimitiveId : Instance->Primitives)
+		{
+			GPUSceneMesh* Mesh = Meshes.Get(PrimitiveId);
+			assert(Mesh != nullptr);
+			Mesh->LightmapId		  = Atlas;
+			Mesh->LightmapAtlasSize   = Atlas >= 0 ? AtlasSize : 0;
+			Mesh->LightmapScaleOffset = Atlas >= 0 ? ScaleOffset : Vector4(0.0f);
+		}
+	}
+
+	void GPUScene::SetLightmapAtlasTexture(int Index, Texture2* Texture, int AtlasSize)
+	{
+		assert(Index >= 0);
+		if ((int)LightmapAtlases.size() <= Index)
+			LightmapAtlases.resize(Index + 1);
+
+		GPULightmapAtlas& Atlas = LightmapAtlases[Index];
+		if (Atlas.Texture != nullptr && Atlas.Texture != Texture)
+		{
+			while (Textures.Remove(Atlas.Texture))
+			{
+			}
+			RemoveProfilingMemory(MemoryCounter_SceneLightmaps, Atlas.Texture->GetSize());
+			Device->DestroyTextureDeferred(Atlas.Texture);
+		}
+
+		if (Texture != nullptr && Atlas.Texture != Texture)
+		{
+			Atlas.TextureId = Textures.Add(Texture);
+			AddProfilingMemory(MemoryCounter_SceneLightmaps, Texture->GetSize());
+			Device->SetDebugName(Texture, "GPUScene.LightmapAtlas");
+		}
+
+		if (Texture == nullptr)
+			Atlas.TextureId = {};
+		Atlas.Texture   = Texture;
+		Atlas.AtlasSize = Texture != nullptr ? AtlasSize : 0;
+	}
+
+	void GPUScene::ClearLightmapAtlases()
+	{
+		for (int Index = 0; Index < (int)LightmapAtlases.size(); Index++)
+			SetLightmapAtlasTexture(Index, nullptr, 0);
+		LightmapAtlases.clear();
+	}
+
+	int GPUScene::GetLightmapTextureIndex(int Atlas) const
+	{
+		if (Atlas < 0 || Atlas >= (int)LightmapAtlases.size() || LightmapAtlases[Atlas].Texture == nullptr)
+			return -1;
+
+		const auto Handle = LightmapAtlases[Atlas].TextureId;
+		return Textures.IsValid(Handle) ? (int)Textures.GetDenseIndex(Handle) : -1;
+	}
+
+	void GPUScene::ClearMeshLightmaps()
+	{
+		for (u32 Index = 0; Index < Meshes.Size(); Index++)
+		{
+			GPUSceneMesh& Mesh = Meshes[Index];
+			Mesh.LightmapId		  = -1;
+			Mesh.LightmapAtlasSize   = 0;
+			Mesh.LightmapScaleOffset = Vector4(0.0f);
+		}
+	}
+
 	void GPUScene::UpdateMeshInstance(HStableMeshInstanceId Id, const GPUSceneMeshInstanceState& State)
 	{
 		GPUSceneMeshInstance* Instance = MeshInstances.Get(Id);
@@ -729,6 +801,8 @@ namespace Columbus
 			.TexturesCount  = (u32)Textures.Size(),
 			.LightsCount    = (u32)Lights.Size(),
 			.DecalsCount    = (u32)Decals.Size(),
+
+			.DebugFlags = View.DeferredSettings.VisualisationMode == EDeferredRenderVisualisationMode::LightmapDensity ? GPUSceneDebugLightmapDensity : 0u,
 
 			.Sky = SkyConverted,
 			.VolumetricFog = FogGPU,

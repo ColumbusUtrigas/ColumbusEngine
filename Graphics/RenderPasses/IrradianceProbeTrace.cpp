@@ -172,50 +172,66 @@ namespace Columbus
 	ConsoleVariable<int> CVar_IrradianceVolumeBakeProbeChunk("r.IrradianceVolume.BakeProbeChunk", "Maximum probes processed by one irradiance volume bake dispatch", 512);
 	ConsoleVariable<int> CVar_IrradianceVolumeBakeSampleChunk("r.IrradianceVolume.BakeSampleChunk", "Maximum rays per probe lobe accumulated by one irradiance volume ambient bake dispatch", 32768);
 
-	void RenderBakeIrradianceVolume(RenderGraph& Graph, const RenderView& View, GPUIrradianceVolume& Volume, int Spp, int Bounces)
+	static constexpr int IrradianceBakeVisibilityRayCount = 128;
+
+	u64 GetIrradianceVolumeBakeScratchSize(const GPUIrradianceVolume& Volume)
+	{
+		return (u64)Volume.GetTotalProbes() * IrradianceBakeVisibilityRayCount * sizeof(float);
+	}
+
+	void RenderBakeIrradianceVolume(RenderGraph& Graph, const RenderView& View, GPUIrradianceVolume& Volume, int Spp, int Bounces, int SampleOffset, int SampleCount, Buffer* Scratch)
 	{
 		if (!Graph.Device->SupportsRayTracing())
 		{
 			return;
 		}
 
-		const int RaysPerProbe = Spp;
+		const int RaysPerProbe = std::max(Spp, 1);
 		const iVector3 ProbesCount = Volume.GetProbesCount();
 		const int TotalProbes = Volume.GetTotalProbes();
+		const bool FirstStep = SampleOffset == 0;
+		const int SampleEnd = std::min(SampleOffset + std::max(SampleCount, 1), RaysPerProbe);
 
-		// initial probe grid positions; relocation moves them during the bake
-		std::vector<GPUIrradianceProbe> IrradianceProbes;
-		IrradianceProbes.reserve((size_t)TotalProbes);
-
-		for (int i = 0; i < ProbesCount.X; i++)
+		if (FirstStep)
 		{
-			for (int j = 0; j < ProbesCount.Y; j++)
+			// initial probe grid positions; relocation moves them during the bake
+			std::vector<GPUIrradianceProbe> IrradianceProbes;
+			IrradianceProbes.reserve((size_t)TotalProbes);
+
+			for (int i = 0; i < ProbesCount.X; i++)
 			{
-				for (int k = 0; k < ProbesCount.Z; k++)
+				for (int j = 0; j < ProbesCount.Y; j++)
 				{
-					Vector3 CellSize = Volume.Extent / Vector3(ProbesCount);
-					Vector3 ProbePosition = Vector3((float)i, (float)j, (float)k) * CellSize + CellSize/2 - Volume.Extent/2 + Volume.Position;
-					GPUIrradianceProbe Probe{};
-					Probe.PositionState = Vector4(ProbePosition, 1.0f);
-					IrradianceProbes.push_back(Probe);
+					for (int k = 0; k < ProbesCount.Z; k++)
+					{
+						Vector3 CellSize = Volume.Extent / Vector3(ProbesCount);
+						Vector3 ProbePosition = Vector3((float)i, (float)j, (float)k) * CellSize + CellSize/2 - Volume.Extent/2 + Volume.Position;
+						GPUIrradianceProbe Probe{};
+						Probe.PositionState = Vector4(ProbePosition, 1.0f);
+						IrradianceProbes.push_back(Probe);
+					}
 				}
 			}
+
+			Graph.Scene->SetIrradianceProbes(Volume, IrradianceProbes.data(), (u64)TotalProbes * sizeof(GPUIrradianceProbe));
 		}
 
-		Graph.Scene->SetIrradianceProbes(Volume, IrradianceProbes.data(), (u64)TotalProbes * sizeof(GPUIrradianceProbe));
+		if (Volume.Probes == nullptr || Scratch == nullptr)
+		{
+			Log::Error("Irradiance volume bake: no probe buffer (the bake must start at sample 0) or no scratch buffer");
+			return;
+		}
 
 		RenderPassParameters Parameters;
 		const int FixedRayCount = 32;
-		const int VisibilityRayCount = 128;
+		const int VisibilityRayCount = IrradianceBakeVisibilityRayCount;
 		const int RelocationIterations = 5;
 		const int ProbeChunkSize = std::max(1, CVar_IrradianceVolumeBakeProbeChunk.GetValue());
 		const int SampleChunkSize = std::max(1, CVar_IrradianceVolumeBakeSampleChunk.GetValue());
 		RenderGraphBufferRef ProbesBuffer = Graph.RegisterExternalBuffer(Volume.Probes, "IrradianceProbes");
 
-		BufferDesc FixedRayBufferDesc;
-		FixedRayBufferDesc.BindFlags = BufferType::UAV;
-		FixedRayBufferDesc.Size = TotalProbes * VisibilityRayCount * sizeof(float);
-		RenderGraphBufferRef FixedRayBuffer = Graph.CreateBuffer(FixedRayBufferDesc, "IrradianceProbeFixedRayData");
+		// Probe placement data, written by the first step and kept by the caller for the rest.
+		RenderGraphBufferRef FixedRayBuffer = Graph.RegisterExternalBuffer(Scratch, "IrradianceProbeFixedRayData");
 
 		auto AddFixedRayTracePass = [&](const char* Name, int ProbeOffset, int ProbeCount)
 		{
@@ -280,7 +296,7 @@ namespace Columbus
 			});
 		};
 
-		for (int Iteration = 0; Iteration < RelocationIterations; Iteration++)
+		for (int Iteration = 0; FirstStep && Iteration < RelocationIterations; Iteration++)
 		{
 			for (int ProbeOffset = 0; ProbeOffset < TotalProbes; ProbeOffset += ProbeChunkSize)
 			{
@@ -323,6 +339,8 @@ namespace Columbus
 			});
 		};
 
+		if (FirstStep)
+		{
 		for (int ProbeOffset = 0; ProbeOffset < TotalProbes; ProbeOffset += ProbeChunkSize)
 		{
 			AddVisibilityTracePass(ProbeOffset, std::min(ProbeChunkSize, TotalProbes - ProbeOffset));
@@ -353,6 +371,7 @@ namespace Columbus
 			Context.BindComputeParameters<IrradianceVolumeRelocateClassifyShader>(Pipeline, VisibilityBlendParams);
 			Context.CommandBuffer->Dispatch((TotalProbes * 64 + 63) / 64, 1, 1);
 		});
+		}
 
 		auto AddAmbientTracePass = [&](int ProbeOffset, int ProbeCount, int SampleOffset, int SamplesThisPass)
 		{
@@ -388,12 +407,12 @@ namespace Columbus
 			});
 		};
 
-		for (int SampleOffset = 0; SampleOffset < RaysPerProbe; SampleOffset += SampleChunkSize)
+		for (int ChunkOffset = SampleOffset; ChunkOffset < SampleEnd; ChunkOffset += SampleChunkSize)
 		{
-			const int SamplesThisPass = std::min(SampleChunkSize, RaysPerProbe - SampleOffset);
+			const int SamplesThisPass = std::min(SampleChunkSize, SampleEnd - ChunkOffset);
 			for (int ProbeOffset = 0; ProbeOffset < TotalProbes; ProbeOffset += ProbeChunkSize)
 			{
-				AddAmbientTracePass(ProbeOffset, std::min(ProbeChunkSize, TotalProbes - ProbeOffset), SampleOffset, SamplesThisPass);
+				AddAmbientTracePass(ProbeOffset, std::min(ProbeChunkSize, TotalProbes - ProbeOffset), ChunkOffset, SamplesThisPass);
 			}
 		}
 	}

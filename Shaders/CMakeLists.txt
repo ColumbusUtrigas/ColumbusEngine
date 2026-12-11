@@ -53,8 +53,8 @@ compile_shader_hlsl(DeformMesh.hlsl main:cs SHADER_BINARIES)
 compile_shader_glsl(FSR1/FSR1CS.glsl main:cs SHADER_BINARIES)
 compile_shader_glsl(FSR1/FSR1PS.glsl main:vs,main:ps SHADER_BINARIES)
 
-compile_shader_glsl(LightmapRasterisation.glsl main:vs,main:ps SHADER_BINARIES)
-compile_shader_hlsl(LightmapPathTracing.hlsl   RayGen:rgen,Miss:rmiss,ClosestHit:rchit SHADER_BINARIES)
+compile_shader_hlsl(Lightmaps/LightmapBakeTrace.hlsl RayGen:rgen,Miss:rmiss,ClosestHit:rchit SHADER_BINARIES)
+compile_shader_hlsl_permutation_ranges(Lightmaps/LightmapBake.hlsl main:cs SHADER_BINARIES MODE 0 5)
 
 compile_shader_hlsl(IrradianceVolume/IrradianceVolumeTrace.hlsl RGS:rgen,Miss:rmiss,ClosestHit:rchit SHADER_BINARIES)
 compile_shader_hlsl(IrradianceVolume/IrradianceVolumeRelocateClassify.hlsl main:cs SHADER_BINARIES)

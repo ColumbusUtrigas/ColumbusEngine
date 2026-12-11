@@ -205,7 +205,8 @@ float3 Atmosphere(
 	in float3 pos,
 	in float3 dir,
 	in float3 lightDir,
-	in SkySettings Settings
+	in SkySettings Settings,
+	in bool IncludeSunDisc = true // false where the sun is lit as a directional light (lightmap bake)
 )
 {
 	float AtmosphereRadius = Settings.PlanetRadius + Settings.AtmosphereHeight;
@@ -274,7 +275,10 @@ float3 Atmosphere(
 		0.0
 	) * Illuminance * Exposure;
 
-	skyColour += SunDisc(dir, lightDir, Settings);
+	if (IncludeSunDisc)
+	{
+		skyColour += SunDisc(dir, lightDir, Settings);
+	}
 
 	if (Settings.StarsBrightness > 0.01f)
 	{

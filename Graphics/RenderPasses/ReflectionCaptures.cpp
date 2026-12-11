@@ -107,7 +107,7 @@ namespace Columbus
 		};
 	}
 
-	void RenderBakeReflectionCapture(RenderGraph& Graph, const RenderView& View, GPUReflectionCapture& Capture, int Spp, int Bounces)
+	void RenderBakeReflectionCapture(RenderGraph& Graph, const RenderView& View, GPUReflectionCapture& Capture, int Spp, int Bounces, int SampleOffset, int SampleCount)
 	{
 		(void)View;
 
@@ -149,9 +149,8 @@ namespace Columbus
 		}
 
 		const int SampleChunk = Math::Max(1, CVar_ReflectionCaptureBakeSampleChunk.GetValue());
-		const int SamplePassCount = (SamplesPerTexel + SampleChunk - 1) / SampleChunk;
-		Log::Message("Reflection capture bake scheduled: %i resolution, %i mips, %i spp, %i sample chunk, %i graph passes",
-			Resolution, MipCount, SamplesPerTexel, SampleChunk, SamplePassCount * MipCount);
+		const int SampleEnd = Math::Min(SampleOffset + Math::Max(SampleCount, 1), SamplesPerTexel);
+		const bool LastStep = SampleEnd >= SamplesPerTexel;
 
 		// bring the (possibly freshly created) cubemap into the layout the graph keeps images in
 		{
@@ -167,7 +166,7 @@ namespace Columbus
 
 		// mip 0: ray traced source radiance, accumulated over sample chunks.
 		// each chunk reads the previous accumulation, so passes declare read+write.
-		for (int SampleOffset = 0; SampleOffset < SamplesPerTexel; SampleOffset += SampleChunk)
+		for (int ChunkOffset = SampleOffset; ChunkOffset < SampleEnd; ChunkOffset += SampleChunk)
 		{
 			ReflectionCaptureBakeShader::Parameters BakeParams;
 			BakeParams.Scene.UseCombinedSampler = false;
@@ -175,8 +174,8 @@ namespace Columbus
 			BakeParams.Constants.Value = {
 				.CapturePosition = Vector4(Capture.Position, 0.0f),
 				.Resolution = Resolution,
-				.SampleOffset = SampleOffset,
-				.SamplesThisPass = Math::Min(SampleChunk, SamplesPerTexel - SampleOffset),
+				.SampleOffset = ChunkOffset,
+				.SamplesThisPass = Math::Min(SampleChunk, SampleEnd - ChunkOffset),
 				.TotalSamples = SamplesPerTexel,
 				.Bounces = BounceCount,
 			};
@@ -200,8 +199,8 @@ namespace Columbus
 			});
 		}
 
-		// mips 1..N-1: GGX convolution of mip 0, accumulated over sample chunks
-		for (int Mip = 1; Mip < MipCount; Mip++)
+		// mips 1..N-1: GGX convolution of mip 0 once it is complete, accumulated over sample chunks
+		for (int Mip = 1; LastStep && Mip < MipCount; Mip++)
 		{
 			const int MipSize = Math::Max(1, Resolution >> Mip);
 

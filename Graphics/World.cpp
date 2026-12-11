@@ -466,6 +466,8 @@ namespace Columbus
 			DeleteThing(AllThings[0]->StableId);
 		}
 
+		LightingBake.Reset(*this);
+
 	}
 
 	void EngineWorld::SaveWorldLevel(const char* Path, AssetRef<HLevelLightingData> LightingData, const HLevel* SourceMetadata)
@@ -473,6 +475,7 @@ namespace Columbus
 		nlohmann::json json;
 		HLevel LevelMetadata;
 		LevelMetadata.LightingData = LightingData;
+		LevelMetadata.Lightmaps = SourceMetadata != nullptr ? SourceMetadata->Lightmaps : HLightmapSettings{};
 		LevelMetadata.InstanceTemplate = SourceMetadata != nullptr ? SourceMetadata->InstanceTemplate : nullptr;
 		Reflection_SerialiseStructJson(LevelMetadata, json);
 		SerialiseLevelInstanceTemplate(LevelMetadata, json);
@@ -550,140 +553,44 @@ namespace Columbus
 		}
 	}
 
-	void EngineWorld::BakeLighting(AssetRef<HLevelLightingData> LightingData)
+	bool EngineWorld::BakeLighting(const HLightingBakeRequest& Request, std::string* OutError)
 	{
-		std::vector<AIrradianceVolume*> IrradianceVolumes;
-		std::vector<AReflectionCaptureBox*> ReflectionCaptures;
+		if (!LightingBake.Start(*this, Request, OutError))
+			return false;
 
-		for (AThing* Thing : AllThings)
+		while (LightingBake.IsActive())
 		{
-			if (AIrradianceVolume* Volume = Reflection::Cast<AIrradianceVolume>(Thing))
-			{
-				IrradianceVolumes.push_back(Volume);
-				continue;
-			}
+			Device->BeginFrame();
+			RenderGraph Graph(Device, SceneGPU);
+			UploadGPUSceneRG(Graph, MainView, nullptr);
+			LightingBake.AddPasses(Graph, *this);
 
-			if (AReflectionCaptureBox* Capture = Reflection::Cast<AReflectionCaptureBox>(Thing))
-			{
-				ReflectionCaptures.push_back(Capture);
-				continue;
-			}
-		}
-
-		HLevelLightingData BakedLightingData;
-		BakedLightingData.IrradianceVolumes.reserve(IrradianceVolumes.size());
-		BakedLightingData.ReflectionCaptures.reserve(ReflectionCaptures.size());
-
-		// one render graph execution per baked entry keeps render graph scratch allocator
-		// use bounded regardless of resolution/spp
-		auto ExecuteBakeGraph = [this](RenderGraph& Graph)
-		{
 			RenderGraphExecuteParameters Parameters{};
 			Parameters.DefaultViewportSize = MainView.RenderSize;
 			Parameters.WaitSemaphore = VK_NULL_HANDLE;
 			Graph.Execute(Parameters);
 			Device->QueueWaitIdle();
-		};
-
-		for (AIrradianceVolume* Volume : IrradianceVolumes)
-		{
-			Volume->OnUpdateRenderState();
-
-			GPUIrradianceVolume* RuntimeVolume = SceneGPU->IrradianceVolumes.Get(Volume->IrradianceVolumeHandle);
-			if (RuntimeVolume == nullptr)
-			{
-				Log::Error("Irradiance volume bake skipped: no runtime entry for thing %llu", (u64)Volume->Guid);
-				continue;
-			}
-
-			HIrradianceVolumeData Data;
-			Data.Owner.Guid = Volume->Guid;
-			Data.FormatVersion = IrradianceVolumeBakeFormatVersion;
-			Data.ProbeCountX = Volume->ProbeCountX;
-			Data.ProbeCountY = Volume->ProbeCountY;
-			Data.ProbeCountZ = Volume->ProbeCountZ;
-			Data.ProbeStride = sizeof(GPUIrradianceProbe);
-			Data.RaysPerProbe = Volume->RaysPerProbe;
-			Data.Bounces = Volume->Bounces;
-			Data.Position = Volume->TransGlobal.Position;
-			Data.Extent = Volume->TransGlobal.Scale;
-
-			{
-				RenderGraph BakeGraph(Device, SceneGPU);
-				RenderBakeIrradianceVolume(BakeGraph, MainView, *RuntimeVolume, Volume->RaysPerProbe, Volume->Bounces);
-				ExecuteBakeGraph(BakeGraph);
-			}
-
-			if (!BakedLighting::ReadbackIrradianceProbes(Device, *RuntimeVolume, Data))
-			{
-				Log::Error("Irradiance volume bake failed: probe readback for thing %llu", (u64)Volume->Guid);
-				continue;
-			}
-
-			BakedLightingData.IrradianceVolumes.push_back(std::move(Data));
+			LightingBake.PostExecute(*this);
+			Device->EndFrame();
 		}
 
-		for (AReflectionCaptureBox* Capture : ReflectionCaptures)
+		if (!LightingBake.GetLastError().empty())
 		{
-			Capture->OnUpdateRenderState();
-
-			GPUReflectionCapture* RuntimeCapture = SceneGPU->ReflectionCaptures.Get(Capture->ReflectionCaptureHandle);
-			if (RuntimeCapture == nullptr)
-			{
-				Log::Error("Reflection capture bake skipped: no runtime entry for thing %llu", (u64)Capture->Guid);
-				continue;
-			}
-
-			{
-				RenderGraph BakeGraph(Device, SceneGPU);
-				RenderBakeReflectionCapture(BakeGraph, MainView, *RuntimeCapture, Capture->SamplesPerTexel, Capture->Bounces);
-				ExecuteBakeGraph(BakeGraph);
-			}
-
-			HReflectionCaptureData Data;
-			Data.Owner.Guid = Capture->Guid;
-			Data.FormatVersion = ReflectionCaptureBakeFormatVersion;
-			Data.Resolution = RuntimeCapture->Resolution;
-			Data.SamplesPerTexel = Capture->SamplesPerTexel;
-			Data.Bounces = Capture->Bounces;
-			Data.Position = Capture->TransGlobal.Position;
-			Data.Extent = Capture->TransGlobal.Scale;
-
-			if (!BakedLighting::ReadbackReflectionRadiance(Device, *RuntimeCapture, Data))
-			{
-				Log::Error("Reflection capture bake failed: radiance readback for thing %llu", (u64)Capture->Guid);
-				continue;
-			}
-
-			BakedLightingData.ReflectionCaptures.push_back(std::move(Data));
+			if (OutError)
+				*OutError = LightingBake.GetLastError();
+			return false;
 		}
+		return true;
+	}
 
-		// commit to the level lighting asset, save, and apply back to runtime resources
-		if (LightingData.IsValid())
-		{
-			*LightingData.Get() = std::move(BakedLightingData);
+	AThing* EngineWorld::FindThingByGuid(u64 Guid)
+	{
+		auto It = ThingGuidToId.find(Guid);
+		if (It == ThingGuidToId.end() || !AllThings.IsValid(It->second))
+			return nullptr;
 
-			if (!LightingData.Path.empty())
-			{
-				const std::string LightingPath = (std::filesystem::path(Assets.DataPath) / LightingData.Path).string();
-				if (SaveLevelLightingDataAssetToFile(*LightingData.Get(), LightingPath.c_str()))
-				{
-					Log::Message("Saved baked lighting: %i irradiance volume(s), %i reflection capture(s), %s",
-						(int)LightingData->IrradianceVolumes.size(), (int)LightingData->ReflectionCaptures.size(), LightingPath.c_str());
-				}
-				else
-				{
-					Log::Error("Failed to save baked lighting: %s", LightingPath.c_str());
-				}
-			}
-
-			BakedLighting::Apply(*this, *LightingData.Get());
-		}
-		else
-		{
-			Log::Warning("BakeLighting: no level lighting asset, baked data is applied but not saved");
-			BakedLighting::Apply(*this, BakedLightingData);
-		}
+		AThing** ppThing = AllThings.Get(It->second);
+		return ppThing ? *ppThing : nullptr;
 	}
 
 	void EngineWorld::RemoveLevel(HLevel* Level)
@@ -1625,6 +1532,14 @@ namespace Columbus
 		{
 			GL.Flags = GL.Flags | ELightFlags::RayTracedShadow;
 		}
+		if (BakeMode == ELightBakeMode::Mixed)
+		{
+			GL.Flags = GL.Flags | ELightFlags::BakeMixed;
+		}
+		if (BakeMode == ELightBakeMode::Baked)
+		{
+			GL.Flags = GL.Flags | ELightFlags::BakeBaked;
+		}
 		GL.ShadowResolution   = (u32)Math::Clamp(ShadowResolution, 32, 4096);
 		GL.ShadowDepthBias    = Math::Clamp(ShadowDepthBias, 0.0f, 0.1f);
 		GL.ShadowNormalBias   = Math::Clamp(ShadowNormalBias, 0.0f, 10.0f);
@@ -1837,6 +1752,10 @@ namespace Columbus
 			.SkinMatrices = SkinMatrices,
 			.MorphWeights = MorphWeights,
 		});
+		if (LightmapAtlas >= 0)
+		{
+			World->SceneGPU->SetMeshInstanceLightmap(MeshInstance, LightmapAtlas, LightmapAtlasSize, LightmapScaleOffset);
+		}
 
 		// collision proxy setup
 		if (World->WorldType == EWorldType::Game)
@@ -1899,6 +1818,18 @@ namespace Columbus
 		}
 	}
 
+	void AMeshInstance::SetLightmapPlacement(int Atlas, int AtlasSize, const Vector4& ScaleOffset)
+	{
+		LightmapAtlas       = Atlas;
+		LightmapAtlasSize   = Atlas >= 0 ? AtlasSize : 0;
+		LightmapScaleOffset = Atlas >= 0 ? ScaleOffset : Vector4(0.0f);
+
+		if (World != nullptr && World->SceneGPU->IsMeshInstanceValid(MeshInstance))
+		{
+			World->SceneGPU->SetMeshInstanceLightmap(MeshInstance, LightmapAtlas, LightmapAtlasSize, LightmapScaleOffset);
+		}
+	}
+
 	void AMeshInstance::OnDestroy()
 	{
 		World->SceneGPU->RemoveMeshInstance(MeshInstance);
@@ -1927,6 +1858,19 @@ namespace Columbus
 		Super::OnLoad();
 
 		LevelAsset.Resolve();
+	}
+
+	// GUID of a thing spawned from a prefab: stable across loads (baked data such as lightmaps
+	// is matched by GUID) and distinct per instance, because it mixes the instance's GUID
+	// with the thing's GUID inside the prefab. Nested prefabs chain: their own GUID is
+	// derived before they instantiate.
+	static u64 DerivePrefabThingGuid(u64 InstanceGuid, u64 SourceGuid)
+	{
+		u64 X = InstanceGuid ^ (SourceGuid * 0x9E3779B97F4A7C15ull + 0x632BE59BD9B4E019ull);
+		X = (X ^ (X >> 30)) * 0xBF58476D1CE4E5B9ull;
+		X = (X ^ (X >> 27)) * 0x94D049BB133111EBull;
+		X ^= X >> 31;
+		return X != 0 ? X : 1;
 	}
 
 	void ALevelThing::OnCreate()
@@ -1963,7 +1907,7 @@ namespace Columbus
 
 			const HGuid SourceGuid = Thing->Guid;
 			LevelCopy->Things.push_back(NewThing);
-			NewThing->Guid = HGuid();
+			NewThing->Guid = Guid.IsValid() && SourceGuid.IsValid() ? HGuid(DerivePrefabThingGuid((u64)Guid, (u64)SourceGuid)) : HGuid();
 
 			HierarchyRewireMap[Thing] = NewThing;
 			if (SourceGuid.IsValid())
@@ -2170,6 +2114,8 @@ CREFLECT_STRUCT_BEGIN(MeshImportSettings, "")
 	CREFLECT_STRUCT_FIELD(bool, GenerateTangents, "")
 	CREFLECT_STRUCT_FIELD(float, ImportScale, "")
 	CREFLECT_STRUCT_FIELD(bool, BuildBLAS, "")
+	CREFLECT_STRUCT_FIELD(bool, GenerateLightmapUVs, "")
+	CREFLECT_STRUCT_FIELD(int, LightmapUVResolution, "")
 CREFLECT_STRUCT_END()
 
 CREFLECT_STRUCT_BEGIN(MeshMorph, "")
@@ -2240,6 +2186,7 @@ CREFLECT_STRUCT_BEGIN(Mesh2, "")
 	CREFLECT_STRUCT_FIELD(MeshImportSettings, ImportSettings, "")
 	CREFLECT_STRUCT_FIELD(HCollisionSettings, DefaultCollisionSettings, "")
 	CREFLECT_STRUCT_FIELD(Box, BoundingBox, "Hidden")
+	CREFLECT_STRUCT_FIELD(float, LightmapScale, "")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshSocket, Sockets, "")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshMorph, Morphs, "Noedit")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshPrimitive, Primitives, "Hidden NoArrayResize")
@@ -2270,6 +2217,7 @@ CREFLECT_STRUCT_END()
 
 CREFLECT_STRUCT_BEGIN(HLevel, "")
 	CREFLECT_STRUCT_FIELD_ASSETREF(HLevelLightingData, LightingData, "")
+	CREFLECT_STRUCT_FIELD(HLightmapSettings, Lightmaps, "")
 CREFLECT_STRUCT_END()
 
 CREFLECT_ENUM_BEGIN(LightType, "")
@@ -2279,6 +2227,12 @@ CREFLECT_ENUM_BEGIN(LightType, "")
 	CREFLECT_ENUM_FIELD(LightType::Rectangle, 3)
 	CREFLECT_ENUM_FIELD(LightType::Disc, 4)
 	CREFLECT_ENUM_FIELD(LightType::Line, 5)
+CREFLECT_ENUM_END()
+
+CREFLECT_ENUM_BEGIN(ELightBakeMode, "")
+	CREFLECT_ENUM_FIELD(ELightBakeMode::Realtime, 0)
+	CREFLECT_ENUM_FIELD(ELightBakeMode::Mixed, 1)
+	CREFLECT_ENUM_FIELD(ELightBakeMode::Baked, 2)
 CREFLECT_ENUM_END()
 
 
@@ -2339,6 +2293,7 @@ CREFLECT_STRUCT_BEGIN(ALight, "")
 	CREFLECT_STRUCT_FIELD(float, Range, "")
 	CREFLECT_STRUCT_FIELD(float, SourceRadius, "")
 	CREFLECT_STRUCT_FIELD(bool, Shadows, "")
+	CREFLECT_STRUCT_FIELD(ELightBakeMode, BakeMode, "")
 
 	CREFLECT_STRUCT_FIELD(bool,  RayTracedShadows,   "")
 	CREFLECT_STRUCT_FIELD(int,   ShadowResolution,   "")
@@ -2375,6 +2330,8 @@ CREFLECT_DEFINE_VIRTUAL(AMeshInstance);
 CREFLECT_STRUCT_BEGIN(AMeshInstance, "")
 	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
 	CREFLECT_STRUCT_FIELD_ASSETREF(Mesh2, Mesh, "");
+	CREFLECT_STRUCT_FIELD(bool, Lightmapped, "")
+	CREFLECT_STRUCT_FIELD(float, LightmapScale, "")
 CREFLECT_STRUCT_END()
 
 CREFLECT_DEFINE_VIRTUAL(ALevelThing);

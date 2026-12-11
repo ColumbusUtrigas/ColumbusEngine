@@ -148,6 +148,12 @@ namespace Columbus
 		return GetDescriptorSetCached<RayTracingPipeline, RayTracingPipelineVulkan>(RenderData, Device, Pipeline, Index);
 	}
 
+	void RenderGraphContext::BindGPUScene(const ComputePipeline* Pipeline, bool UseCombinedSampler)
+	{
+		CommandBuffer->BindDescriptorSetsCompute(Pipeline, 0, 1, UseCombinedSampler ? &RenderData.GPUSceneData.TextureSet : &RenderData.GPUSceneData.TextureSetNonCombined);
+		CommandBuffer->BindDescriptorSetsCompute(Pipeline, 1, 1, &RenderData.GPUSceneData.SceneSet);
+	}
+
 	void RenderGraphContext::BindGPUScene(const GraphicsPipeline* Pipeline, bool UseCombinedSampler)
 	{
 		CommandBuffer->BindDescriptorSetsGraphics(Pipeline, 0, 1, UseCombinedSampler ? &RenderData.GPUSceneData.TextureSet : &RenderData.GPUSceneData.TextureSetNonCombined);

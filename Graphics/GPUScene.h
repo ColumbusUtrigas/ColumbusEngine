@@ -74,7 +74,10 @@ namespace Columbus
 		Matrix Transform;
 		Matrix PrevTransform = Matrix(1);
 		HStableMaterialId MaterialId{};
+		// Lightmap atlas of the owning instance, or -1; see ApplyLightmapLayout.
 		int LightmapId = -1;
+		int LightmapAtlasSize = 0;
+		Vector4 LightmapScaleOffset = Vector4(0.0f); // atlas UV = UV2 * xy + zw
 		bool MotionHistoryValid = false;
 		bool UploadedThisFrame  = false;
 	};
@@ -110,10 +113,11 @@ namespace Columbus
 
 		u64 PrevVertexBufferAddress;
 		u32 MotionHistoryValid;
-		u32 _pad0;
+		u32 LightmapAtlasSize;
+		Vector4 LightmapScaleOffset;
 	};
 
-	static_assert(sizeof(GPUSceneMeshCompact) == 272, "GPUSceneMeshCompact must match shader layout");
+	static_assert(sizeof(GPUSceneMeshCompact) == 288, "GPUSceneMeshCompact must match shader layout");
 
 	struct GPUCamera
 	{
@@ -304,6 +308,18 @@ namespace Columbus
 		Buffer* DataBuffer = nullptr; // GPU packed particles data
 	};
 
+	static constexpr u32 GPUSceneDebugLightmapDensity = 1; // GBuffer writes the texel checker into the lightmap target
+
+	// One lightmap atlas: a texture of 3 x 3 tiles of AtlasSize texels, one tile per SG lobe
+	// (see Shaders/Lightmaps/LightmapSG.hlsli). BC6H once baked; RGBA16F while a bake is
+	// in progress. The texture is registered in GPUScene::Textures for bindless sampling.
+	struct GPULightmapAtlas
+	{
+		Texture2* Texture = nullptr;
+		TStableSparseArray<Texture2*>::Handle TextureId{};
+		int AtlasSize = 0;
+	};
+
 	// to be uploaded to the GPU
 	struct GPUSceneCompact
 	{
@@ -326,7 +342,8 @@ namespace Columbus
 		u32 LightsCount;
 		u32 DecalsCount;
 
-		u32 _pad[3]; // 1136
+		u32 DebugFlags; // GPUSCENE_DEBUG_*
+		u32 _pad[2]; // 1136
 
 		HSkySettings Sky;
 		GPUVolumetricFogSettings VolumetricFog;
@@ -361,6 +378,9 @@ namespace Columbus
 		// static GI
 		TStableSparseArray<GPUIrradianceVolume>  IrradianceVolumes;
 		TStableSparseArray<GPUReflectionCapture> ReflectionCaptures;
+
+		// Indexed by GPUSceneMesh::LightmapId.
+		std::vector<GPULightmapAtlas> LightmapAtlases;
 
 		SPtr<DeviceVulkan> Device;
 
@@ -407,6 +427,16 @@ namespace Columbus
 		HStableMeshInstanceId AddMeshInstance(Mesh2& MeshAsset, const GPUSceneMeshInstanceState& State);
 		void RemoveMeshInstance(HStableMeshInstanceId Id);
 		void UpdateMeshInstance(HStableMeshInstanceId Id, const GPUSceneMeshInstanceState& State);
+		// Atlas -1 removes the instance's lightmap.
+		void SetMeshInstanceLightmap(HStableMeshInstanceId Id, int Atlas, int AtlasSize, const Vector4& ScaleOffset);
+		void ClearMeshLightmaps();
+
+		// Takes ownership of Texture as atlas Index (growing the list as needed); the previous
+		// texture of that atlas is destroyed deferred. nullptr just releases it.
+		void SetLightmapAtlasTexture(int Index, Texture2* Texture, int AtlasSize);
+		void ClearLightmapAtlases();
+		// Bindless texture index of an atlas, or -1 when it has no texture.
+		int GetLightmapTextureIndex(int Atlas) const;
 
 		HStableLightId AddLight(const GPULight& Light);
 		void UpdateLight(HStableLightId Id, const GPULight& Light);

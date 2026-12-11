@@ -1,91 +1,75 @@
 #pragma once
 
 #include "GPUScene.h"
-#include "Core/Buffer.h"
-#include "Core/Texture.h"
-#include "RenderGraph.h"
+#include "Core/Reflection.h"
 
-// vulkan
-#include "Vulkan/DeviceVulkan.h"
+#include <string>
+#include <vector>
 
 namespace Columbus
 {
 
 	struct EngineWorld;
+	struct AMeshInstance;
 
-	// output of lightmap packer
-	struct LightmapMeshVertex
+	// Level-wide lightmap settings, saved in the .clvl.
+	//
+	// Each lightmapped instance gets one square of the atlas. Its side is chosen so its
+	// world-space surface gets TexelsPerMetre texels per metre (times the mesh and instance
+	// scales), accounting for how much of the UV2 square the mesh's charts cover. It is never
+	// smaller than the mesh's LightmapUVResolution, which its chart padding was built for.
+	struct HLightmapSettings
 	{
-		Vector3 Position;
-		Vector3 Normal;
-		Vector2 UV2;
+		float TexelsPerMetre = 8.0f;
+		int   AtlasSize = 1024; // multiple of 4, at most MaxLightmapAtlasSize
+		int   Padding = 2; // texels between instance squares
+
+		// Bake quality.
+		int  SamplesPerTexel = 256; // hemisphere paths per texel
+		int  Bounces = 3;           // indirect bounces after the first hit
+		float IndirectClamp = 0.0f; // firefly clamp: maximum luminance of light arriving at a texel by bouncing off a surface, per sample; 0: off
+		bool Denoise = true;
 	};
 
-	// vertex/index count can be different from the source mesh
-	struct LightmapMesh
+	// Lightmap atlases store 2 x 1 tiles (L1 SH band 0 and band 1), so 2 * AtlasSize must fit a texture.
+	static constexpr int MaxLightmapAtlasSize = 4096;
+	int ClampLightmapAtlasSize(int AtlasSize);
+
+	struct HLightmapInstanceLayout
 	{
-		// CPU data
-		std::vector<LightmapMeshVertex> Vertices;
-		std::vector<u32> Indices;
+		u64 ThingGuid = 0;
+		AMeshInstance* Instance = nullptr; // valid while the world is unchanged
+		HStableMeshInstanceId MeshInstance;
 
-		// GPU data
-		Buffer* VertexBuffer = nullptr; // LightmapMeshVertex
-		Buffer* IndexBuffer = nullptr;  // u32 index format
+		int Atlas = 0;
+		int X = 0, Y = 0; // texel offset of the square in its atlas
+		int Size = 0;     // side of the square in texels
 
-		SPtr<DeviceVulkan> Device; // for freeing up resources
+		float SurfaceArea = 0.0f;    // world-space square metres
+		float TexelsPerMetre = 0.0f; // achieved; above the target when clamped to the minimum size
 
-		~LightmapMesh();
+		// Atlas UV = UV2 * ScaleOffset.xy + ScaleOffset.zw
+		Vector4 ScaleOffset;
 	};
 
-	struct LightmapAtlas
+	struct HLightmapLayout
 	{
-		u32 Width = 0;
-		u32 Height = 0;
+		int AtlasSize = 0;
+		std::vector<float> AtlasOccupancy; // fraction of each atlas's texels inside instance squares
+		std::vector<HLightmapInstanceLayout> Instances;
+		std::vector<std::string> Warnings; // lightmapped instances left out, and why
 
-		Texture2* Lightmap = nullptr;
+		int GetAtlasCount() const { return (int)AtlasOccupancy.size(); }
 	};
 
-	struct LightmapBakingSettings
-	{
-		int RequestedSamples = 100;
-		int Bounces = 3;
-		int SamplesPerFrame = 1;
-	};
+	// Packs every lightmapped mesh instance in the world into square atlases.
+	HLightmapLayout BuildLightmapLayout(EngineWorld& World, const HLightmapSettings& Settings);
 
-	struct LightmapBakingRenderData
-	{
-		// textures used for sampling
-		RenderGraphTextureRef Normal;
-		RenderGraphTextureRef Position;
-		RenderGraphTextureRef Validity;
-
-		int AccumulatedSamples = 0;
-	};
-
-	struct LightmapSystem
-	{
-		// assuming there is only one atlas
-		// TODO: multiple atlases
-		LightmapAtlas Atlas;
-
-		// packed meshes for baking
-		std::vector<LightmapMesh> Meshes;
-
-		bool BakingRequested = false;
-
-		// render data
-		LightmapBakingSettings BakingSettings;
-		LightmapBakingRenderData BakingData;
-
-		void Clear();
-	};
-
-	// responsible for generating UV2 and packing atlases
-	void GenerateAndPackLightmaps(EngineWorld& World);
-
-	// TODO: move that into GenerateAndPackLightmaps?
-	void UploadLightmapMeshesToGPU(EngineWorld& World);
-
-	// TODO: export/saving
+	// Gives each laid-out instance its atlas index and UV2 scale/offset (kept by the instance
+	// and reapplied when its GPU instance is recreated), and clears them from every other
+	// instance.
+	void ApplyLightmapLayout(EngineWorld& World, const HLightmapLayout& Layout);
 
 }
+
+CREFLECT_DECLARE_STRUCT(Columbus::HLightmapSettings, 1, "EE003CF2-9C5C-4BF3-AA79-364E28E63CCE");

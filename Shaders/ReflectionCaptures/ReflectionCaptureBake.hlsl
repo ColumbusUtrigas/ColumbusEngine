@@ -8,6 +8,9 @@ struct RayPayload
 	float2 RoughnessMetallic;
 };
 
+// Shadow rays only need to know that something was hit.
+#define LIGHTWEIGHT_SHADOW_HITS 1
+
 #include "../GPUScene.hlsli"
 #include "../RayTracingShadowVisibility.hlsli"
 #include "../Common.hlsli"

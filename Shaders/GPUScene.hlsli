@@ -57,7 +57,8 @@ struct GPUSceneStruct
 	uint LightsCount;
 	uint DecalsCount;
 	
-    uint _pad[3];
+    uint DebugFlags; // GPUSCENE_DEBUG_*
+    uint _pad[2];
 	
     SkySettings Sky;
 	GPUVolumetricFogSettings VolumetricFog;
@@ -90,9 +91,13 @@ struct GPULight
 	float ShadowConeAngle;
 };
 
+#define GPUSCENE_DEBUG_LIGHTMAP_DENSITY 1
+
 #define GPULIGHT_FLAG_TWOSIDED         1
 #define GPULIGHT_FLAG_SHADOW           2
 #define GPULIGHT_FLAG_RAYTRACED_SHADOW 4
+#define GPULIGHT_FLAG_BAKE_MIXED       8  // indirect lighting is baked into lightmaps
+#define GPULIGHT_FLAG_BAKE_BAKED       16 // direct and indirect lighting are baked into lightmaps
 
 float3x3 AreaLightBasis(GPULight Light)
 {
@@ -130,8 +135,9 @@ struct GPUSceneMeshCompact
 	int LightmapId; // 252
 
 	uint64_t PrevVertexBuffer; // 256
-	uint MotionHistoryValid;
-	uint _pad0; // 272
+	uint MotionHistoryValid; // 264
+	uint LightmapAtlasSize;  // 268, 0 without a lightmap
+	float4 LightmapScaleOffset; // 272, atlas UV = UV2 * xy + zw
 };
 
 struct GPUSceneMaterialCompact
@@ -251,8 +257,7 @@ namespace GPUScene
 
     float2 FetchVertexUV2FromMesh(GPUSceneMeshCompact Mesh, uint Index)
     {
-		// TODO: check if buffer reference is 0 instead
-        if (Mesh.LightmapId != -1)
+        if (Mesh.Uv2Buffer != 0)
         {
 			// 8 is sizeof(float2)
 			return vk::RawBufferLoad<float2>(Mesh.Uv2Buffer + Index*8);

@@ -4,6 +4,7 @@
 #include "Core/Serialisation.h"
 #include "System/Log.h"
 #include "Common/Model/Model.h"
+#include "LightmapUVs.h"
 
 #include <algorithm>
 #include <cctype>
@@ -221,6 +222,25 @@ namespace Columbus
 				ApplyImportScale(Primitive.CPU, Mesh.ImportSettings.ImportScale);
 		}
 
+		// Build step, not run on load: generation splits vertices, so it must happen once.
+		static void BuildLightmapUVs(Mesh2& Mesh)
+		{
+			if (!Mesh.ImportSettings.GenerateLightmapUVs || IsMeshSkinned(Mesh))
+				return;
+
+			if (!GenerateLightmapUVs(Mesh))
+				Log::Warning("Mesh %s has no lightmap UVs; it can't be lightmapped", Mesh.SourcePath.c_str());
+		}
+
+		static Mesh2* ImportMeshAssetFromSourceInternal(const char* SourcePath)
+		{
+			Model MeshModel;
+			if (!MeshModel.Load(SourcePath))
+				return nullptr;
+
+			return CreateMeshAssetFromModel(MeshModel, SourcePath);
+		}
+
 		static Mesh2* LoadMeshAssetBinaryInternal(const char* Path)
 		{
 			DataStream Stream = DataStream::CreateFromFile(Path, "rb");
@@ -249,7 +269,8 @@ namespace Columbus
 		if (Extension == ".cas")
 			return LoadMeshAssetBinaryInternal(Path);
 
-		return ImportMeshAssetFromSource(Path);
+		// Raw source loads are not built assets: no lightmap UV generation on every load.
+		return ImportMeshAssetFromSourceInternal(Path);
 	}
 
 	Mesh2* CreateMeshAssetFromPrimitives(std::span<const CPUMeshResource> MeshPrimitives, std::span<const MeshMorph> Morphs, const char* SourcePath)
@@ -268,16 +289,16 @@ namespace Columbus
 		}
 
 		PostProcessMeshAsset(*Result);
+		BuildLightmapUVs(*Result);
 		return Result;
 	}
 
 	Mesh2* ImportMeshAssetFromSource(const char* SourcePath)
 	{
-		Model MeshModel;
-		if (!MeshModel.Load(SourcePath))
-			return nullptr;
-
-		return CreateMeshAssetFromModel(MeshModel, SourcePath);
+		Mesh2* Result = ImportMeshAssetFromSourceInternal(SourcePath);
+		if (Result != nullptr)
+			BuildLightmapUVs(*Result);
+		return Result;
 	}
 
 	Mesh2* RebuildMeshAssetForEditor(const Mesh2& SourceAsset)
@@ -285,9 +306,10 @@ namespace Columbus
 		const std::string ResolvedSourcePath = ResolveMeshSourcePath(SourceAsset.SourcePath);
 		if (!ResolvedSourcePath.empty() && std::filesystem::exists(ResolvedSourcePath))
 		{
-			if (Mesh2* ReimportedMesh = ImportMeshAssetFromSource(ResolvedSourcePath.c_str()))
+			if (Mesh2* ReimportedMesh = ImportMeshAssetFromSourceInternal(ResolvedSourcePath.c_str()))
 			{
 				ReimportedMesh->ImportSettings = SourceAsset.ImportSettings;
+				ReimportedMesh->LightmapScale = SourceAsset.LightmapScale;
 				ReimportedMesh->DefaultCollisionSettings = SourceAsset.DefaultCollisionSettings;
 				ReimportedMesh->Skeleton = SourceAsset.Skeleton;
 				ReimportedMesh->Sockets = SourceAsset.Sockets;
@@ -301,6 +323,7 @@ namespace Columbus
 				}
 				ApplyMeshImportSettingsToAsset(*ReimportedMesh);
 				PostProcessMeshAsset(*ReimportedMesh);
+				BuildLightmapUVs(*ReimportedMesh);
 				return ReimportedMesh;
 			}
 		}
@@ -309,6 +332,7 @@ namespace Columbus
 		Mesh->SourcePath = SourceAsset.SourcePath;
 		Mesh->Skeleton = SourceAsset.Skeleton;
 		Mesh->ImportSettings = SourceAsset.ImportSettings;
+		Mesh->LightmapScale = SourceAsset.LightmapScale;
 		Mesh->DefaultCollisionSettings = SourceAsset.DefaultCollisionSettings;
 		Mesh->Sockets = SourceAsset.Sockets;
 		Mesh->Morphs = SourceAsset.Morphs;
@@ -322,7 +346,9 @@ namespace Columbus
 			Primitive.CPU = SourcePrimitive.CPU;
 		}
 
+		// Without the source file, a disabled setting keeps the existing UV2.
 		PostProcessMeshAsset(*Mesh);
+		BuildLightmapUVs(*Mesh);
 		return Mesh;
 	}
 

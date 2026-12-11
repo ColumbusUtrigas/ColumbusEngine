@@ -167,7 +167,7 @@ namespace Columbus
 		RenderGraphTextureRef GBufferEmissive;
 		RenderGraphTextureRef GBufferDS; // Depth Stencil
 		RenderGraphTextureRef Velocity;
-		RenderGraphTextureRef Lightmap;
+		RenderGraphTextureRef Lightmap;         // RGBA16F: baked irradiance / pi, alpha 1 on lightmapped pixels
 
 		RenderGraphTextureRef RTReflections;
 		RenderGraphTextureRef RTGI;
@@ -250,14 +250,16 @@ namespace Columbus
 	void RayTracedGlobalIlluminationPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& DeferredContext);
 
 	// Light baking
-	//
-	// this pass renders a meshes in lightmap UV space which gives lightmap_texel-vertex correspondance
-	// which is then used as sampling points for path tracing
-	void PrepareAtlasForLightmapBaking(RenderGraph& Graph, LightmapSystem& System);
-	void BakeLightmapPathTraced(RenderGraph& Graph, LightmapSystem& System);
+	// Bakes run a few samples per frame, so that no submission does more work than the driver
+	// allows before it resets the device. Each call adds samples [SampleOffset, SampleOffset +
+	// SampleCount) of Spp; the call with SampleOffset 0 also sets the bake up, and the one that
+	// reaches Spp finishes it.
 
-	void RenderBakeIrradianceVolume(RenderGraph& Graph, const RenderView& View, GPUIrradianceVolume& Volume, int Spp, int Bounces);
-	void RenderBakeReflectionCapture(RenderGraph& Graph, const RenderView& View, GPUReflectionCapture& Capture, int Spp, int Bounces);
+	// Scratch: a UAV buffer of GetIrradianceVolumeBakeScratchSize bytes, kept by the caller for
+	// all the calls of one volume.
+	u64 GetIrradianceVolumeBakeScratchSize(const GPUIrradianceVolume& Volume);
+	void RenderBakeIrradianceVolume(RenderGraph& Graph, const RenderView& View, GPUIrradianceVolume& Volume, int Spp, int Bounces, int SampleOffset, int SampleCount, Buffer* Scratch);
+	void RenderBakeReflectionCapture(RenderGraph& Graph, const RenderView& View, GPUReflectionCapture& Capture, int Spp, int Bounces, int SampleOffset, int SampleCount);
 
 	// Baked GI runtime
 	//

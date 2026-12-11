@@ -4,6 +4,7 @@
 #include "GPUScene.h"
 #include "Mesh.h"
 #include "Lightmaps.h"
+#include "LightingBake.h"
 #include "Animation/AnimationRuntime.h"
 #include "Audio/AudioSystem.h"
 #include "Graphics/Core/View.h"
@@ -187,6 +188,7 @@ namespace Columbus
 		float Range = 10.0f;
 		float SourceRadius = 0.0f;
 		bool  Shadows = false;
+		ELightBakeMode BakeMode = ELightBakeMode::Mixed;
 
 		// Shadows defaults preserve existing levels' ray-traced rendering.
 		bool  RayTracedShadows   = true;
@@ -249,6 +251,12 @@ namespace Columbus
 
 		Rigidbody* EditorRigidbody; // used for picking objects
 
+		// Runtime lightmap placement from a layout or baked data (not serialised); reapplied
+		// whenever the GPU instance is recreated.
+		int     LightmapAtlas = -1;
+		int     LightmapAtlasSize = 0;
+		Vector4 LightmapScaleOffset = Vector4(0.0f);
+
 	public:
 
 		Rigidbody* PhysicsBody = nullptr;
@@ -256,7 +264,18 @@ namespace Columbus
 		AssetRef<Mesh2> Mesh;
 		std::vector<AssetRef<Material>> Materials;
 
+		// Static geometry that receives a lightmap. Needs lightmap UVs on the mesh.
+		bool  Lightmapped = false;
+		// Texel density multiplier on top of the level's texels per metre and the mesh's scale.
+		float LightmapScale = 1.0f;
+
 	public:
+		HStableMeshInstanceId GetMeshInstanceHandle() const { return MeshInstance; }
+
+		// Atlas -1 removes the lightmap.
+		void SetLightmapPlacement(int Atlas, int AtlasSize, const Vector4& ScaleOffset);
+		int GetLightmapAtlas() const { return LightmapAtlas; }
+
 		void CreatePhysicsState();
 		void SetPose(const SkeletonPose& Pose);
 		void SetMorphs(std::span<const float> Weights);
@@ -295,6 +314,7 @@ namespace Columbus
 		EngineWorld* World = nullptr;
 
 		AssetRef<HLevelLightingData> LightingData;
+		HLightmapSettings Lightmaps;
 		ALevelThing* InstanceTemplate = nullptr;
 		std::vector<AThing*> Things;
 
@@ -346,7 +366,7 @@ namespace Columbus
 
 		// systems
 		AssetSystem& Assets;
-		LightmapSystem Lightmaps;
+		LightingBakeSystem LightingBake; // lightmap layout and the lighting bake in progress
 		AudioSystem Audio;
 		PhysicsWorld Physics;
 		UISystem UI;
@@ -384,16 +404,20 @@ namespace Columbus
 		// Lighting
 		void ApplyLevelLightingData(AssetRef<HLevelLightingData> LightingData);
 
-		// synchronous brute-force bake of all irradiance volumes and reflection captures.
-		// fills LightingData with fresh bakes, saves it if it has a path, then applies it
-		// back to runtime resources. an invalid ref bakes and applies without saving.
-		void BakeLighting(AssetRef<HLevelLightingData> LightingData);
+		// Runs a lighting bake to completion, for tools without a frame loop: each step is a
+		// frame of its own (BeginFrame, a graph with the scene upload and the bake's passes,
+		// EndFrame), as the editor runs it. False (with the reason) if it failed or did not start.
+		bool BakeLighting(const HLightingBakeRequest& Request, std::string* OutError = nullptr);
 
 		AssetRef<Mesh2> LoadMesh(const Model& MeshModel, const std::string& AssetName);
 		AssetRef<Mesh2> LoadMesh(std::span<CPUMeshResource> MeshPrimitives, const std::string& AssetName);
 
 		HStableThingId AddThing(AThing* Thing, bool bResolveReferences = true, bool bCreate = true);
 		void DeleteThing(HStableThingId ThingId);
+
+		AThing* FindThingByGuid(u64 Guid);
+		template <typename T>
+		T* FindThingByGuid(u64 Guid) { return Reflection::Cast<T>(FindThingByGuid(Guid)); }
 
 		// give the first found Thing of the type or nullptr if not found
 		template <typename T>
@@ -432,7 +456,7 @@ namespace Columbus
 
 }
 
-CREFLECT_DECLARE_STRUCT(Columbus::HLevel, 2, "4112562B-4C50-47FD-B6F4-BAAC28FC4CE7");
+CREFLECT_DECLARE_STRUCT(Columbus::HLevel, 3, "4112562B-4C50-47FD-B6F4-BAAC28FC4CE7");
 
 CREFLECT_DECLARE_STRUCT_VIRTUAL(Columbus::AThing, 1, "1DE6D316-4F7F-4392-825A-63C77BFF8A85");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AVolume, Columbus::AThing, 1, "EA5F80A9-684B-4F60-95A9-DBE4949B6268");

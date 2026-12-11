@@ -149,6 +149,8 @@ namespace Columbus
 		RadianceCache,
 		VolumetricFog,
 		TiledLights,
+		LightmapDensity,
+		LightmapDiffuse,  // baked irradiance / pi on lightmapped surfaces
 	};
 
 	enum class EDeferredGlobalIlluminationMode

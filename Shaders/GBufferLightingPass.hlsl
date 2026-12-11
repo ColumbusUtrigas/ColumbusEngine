@@ -14,7 +14,7 @@
 [[vk::binding(2, 0)]] Texture2D<float> GBufferDepth;
 [[vk::binding(3, 0)]] Texture2D GBufferRoughnessMetallic;
 [[vk::binding(4, 0)]] Texture2D GBufferEmissive;
-[[vk::binding(5, 0)]] Texture2D GBufferLightmap; // TODO: unify with GI?
+[[vk::binding(5, 0)]] Texture2D GBufferLightmap; // rgb baked irradiance / pi, a 1 on lightmapped pixels
 [[vk::binding(6, 0)]] Texture2D GBufferReflections;
 [[vk::binding(7, 0)]] Texture2D GBufferGI;
 [[vk::binding(8, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> LightingOutput;
@@ -29,6 +29,7 @@
 #if USE_TILED_LIGHTS
 [[vk::binding(14, 0)]] StructuredBuffer<uint> LightTiles;
 #endif
+
 
 [[vk::binding(0, 1)]] RWTexture2D<float> ShadowTextures[1000];
 
@@ -386,8 +387,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
 	);
 	float3x3 LTC_identity = float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1);
 
-	//float3 Lightmap = GBufferLightmap[Pixel].rgb;
-	//float3 LightingSum = Lightmap * Albedo;
+	// Lightmapped pixels take indirect light from the lightmap instead of GI, and skip the
+	// direct light of Baked lights, which the lightmap already contains.
+	const float4 Lightmap = GBufferLightmap[Pixel];
+	const bool Lightmapped = Lightmap.a > 0.5;
+
 	float3 LightingSum = float3(0, 0, 0);
 
 	const uint  LightsCount = GPUSceneScene[0].LightsCount;
@@ -410,6 +414,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
 			const uint i = WordIndex * LightTileBits + firstbitlow(LightMask);
 			LightMask &= LightMask - 1;
 			GPULight Light = GPUSceneLights[i];
+
+			if (Lightmapped && (Light.Flags & GPULIGHT_FLAG_BAKE_BAKED) != 0)
+			{
+				continue;
+			}
 
 			float Shadow = 1.0f;
 
@@ -545,7 +554,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 		}
 	}
 
-	// apply indirect
+	// apply indirect: the lightmap replaces GI on lightmapped pixels; specular comes from
+	// reflections and captures either way
 	{
 		LightingSum += ApplyReflectionCaptures(
 			GBufferReflections[Pixel].rgb,
@@ -555,11 +565,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 			BRDFF0(BRDF),
 			BRDF.Roughness,
 			ReflectionCapturesRuntimeRTAvailable());
-		LightingSum += BRDF.Albedo * GBufferGI[Pixel].rgb * MetalFactor;
+		LightingSum += BRDF.Albedo * (Lightmapped ? Lightmap.rgb : GBufferGI[Pixel].rgb) * MetalFactor;
 	}
-	
-	// TEST
-	//LightingSum = GBufferLightmap[Pixel].rgb;
 
 	LightingSum += Emissive;
 	

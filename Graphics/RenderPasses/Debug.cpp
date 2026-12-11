@@ -602,6 +602,11 @@ namespace Columbus
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
 			ImagesParams[0].Texture = Textures.RTGI;
 			break;
+		case EDeferredRenderVisualisationMode::LightmapDensity:
+		case EDeferredRenderVisualisationMode::LightmapDiffuse:
+			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
+			ImagesParams[0].Texture = Textures.Lightmap;
+			break;
 		case EDeferredRenderVisualisationMode::VolumetricFog:
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
 			ImagesParams[0].Texture = Textures.VolumetricFog;

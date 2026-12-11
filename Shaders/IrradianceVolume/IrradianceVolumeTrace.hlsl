@@ -10,6 +10,8 @@ struct RayPayload
 };
 
 #define CLOSEST_HIT_REPORT_FACE
+// Shadow rays only need to know that something was hit.
+#define LIGHTWEIGHT_SHADOW_HITS 1
 
 #include "../GPUScene.hlsli"
 #include "../RayTracingShadowVisibility.hlsli"

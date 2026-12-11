@@ -78,7 +78,7 @@ namespace Columbus
 				RenderTargetBlendDesc(),
 				RenderTargetBlendDesc(),
 				RenderTargetBlendDesc(),
-				RenderTargetBlendDesc(),
+				RenderTargetBlendDesc(), // lightmap
 			};
 
 			if (Permutation.GeometricNormals != 0)
@@ -242,6 +242,7 @@ namespace Columbus
 		TextureDesc2 DSDesc       = CommonDesc;
 		TextureDesc2 VelocityDesc = CommonDesc;
 		TextureDesc2 LightmapDesc = CommonDesc;
+
 		AlbedoDesc.Format   = TextureFormat::RGBA8;
 		NormalDesc.Format   = TextureFormat::RG16F;
 		RMDesc.Format       = TextureFormat::RG8;
@@ -249,7 +250,7 @@ namespace Columbus
 		DSDesc.Format       = TextureFormat::Depth32F;
 		DSDesc.Usage        = TextureUsage::RenderTargetDepth;
 		VelocityDesc.Format = TextureFormat::RGBA16F;
-		LightmapDesc.Format = TextureFormat::R11G11B10F;
+		LightmapDesc.Format = TextureFormat::RGBA16F; // alpha marks lightmapped pixels
 		
 		SceneTextures Result { .History = History };
 		Result.GBufferAlbedo   = Graph.CreateTexture(AlbedoDesc, "GBufferAlbedo");
