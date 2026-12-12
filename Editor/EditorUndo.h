@@ -1,0 +1,132 @@
+#pragma once
+
+// Snapshot-based undo. A change stores one object's serialised state before and after an edit, and
+// undoing restores the before state through the same reflection code that saves and loads levels.
+// A missing state means the object did not exist, so creating and deleting are ordinary changes.
+// What is not serialised (bakes, files on disk, runtime-only state) is not part of a step.
+
+#include "Core/Types.h"
+
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace Columbus
+{
+	struct EngineWorld;
+	struct HLevel;
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// History
+
+	struct HUndoChange
+	{
+		u64 Key = 0; // the object within its document: a thing GUID, or a reserved key
+		std::optional<std::string> Before;
+		std::optional<std::string> After;
+	};
+
+	// One user-visible step: everything a single action or edit gesture changed.
+	struct HUndoTransaction
+	{
+		std::string Name;
+		std::vector<HUndoChange> Changes;
+	};
+
+	// Undo and redo lists of one document. Applying a step's states is the document's job.
+	class HUndoHistory
+	{
+	public:
+		static constexpr size_t MaxSteps = 256;
+
+		// Adds a step and discards the redo list. Changes of the same key are merged, and changes that
+		// end where they started are dropped; a step left without changes is not added.
+		bool Push(HUndoTransaction Step);
+
+		// Moves the newest step to the redo list and returns it: apply each change's Before, last first.
+		const HUndoTransaction* Undo();
+		// Moves the newest undone step back and returns it: apply each change's After, in order.
+		const HUndoTransaction* Redo();
+
+		bool CanUndo() const { return !Done.empty(); }
+		bool CanRedo() const { return !Undone.empty(); }
+		const std::string& GetUndoName() const;
+		const std::string& GetRedoName() const;
+		size_t GetUndoCount() const { return Done.size(); }
+		size_t GetRedoCount() const { return Undone.size(); }
+
+		// Forgets every step, for a different document. The empty history counts as saved.
+		void Clear();
+		void MarkSaved();
+		bool HasUnsavedChanges() const;
+
+	private:
+		struct HStep
+		{
+			HUndoTransaction Transaction;
+			u64 Id = 0;
+		};
+
+		u64 GetCurrentId() const { return Done.empty() ? 0 : Done.back().Id; }
+
+		std::vector<HStep> Done;
+		std::vector<HStep> Undone;
+		u64 NextId = 1;
+		u64 SavedId = 0; // newest done step when the document was saved
+	};
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Interactive edits
+
+	// Makes one step of one interactive edit, such as a gizmo drag or typing into a field, however many
+	// frames it changes the object for. Each frame: Begin before the editing UI, MarkChanged when that
+	// UI reports a change, End after it.
+	class HUndoGesture
+	{
+	public:
+		using CaptureFn = std::function<std::optional<std::string>(u64 Key)>;
+
+		// Before the editing UI. While no edit is pending, takes the state the next edit undoes to.
+		// No key (nothing to edit) stops watching, unless an edit is pending.
+		void Begin(std::optional<u64> Key, const CaptureFn& Capture);
+		// The first name given to a pending edit names its step.
+		void MarkChanged(const std::string& StepName);
+		// After the editing UI: once the interaction has ended, outputs the pending edit's step.
+		bool End(bool bInteracting, const CaptureFn& Capture, HUndoTransaction& OutStep);
+		// Outputs the pending edit's step now, as before an unrelated step or an undo.
+		bool Flush(const CaptureFn& Capture, HUndoTransaction& OutStep);
+		// Drops any pending edit, after the object was changed by something else (an undo).
+		void Reset();
+
+		bool IsPending() const { return bPending; }
+
+	private:
+		std::optional<u64> Key;
+		std::optional<std::string> Before;
+		std::string Name;
+		bool bPending = false;
+	};
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Level documents
+
+	// Key of the level's own settings (lightmap settings and prefab instance template). Thing GUIDs are never 0.
+	inline constexpr u64 LevelSettingsUndoKey = 0;
+
+	// A thing's state is what saving the level writes for it (EngineWorld::SerialiseThing); none when
+	// there is no thing with the GUID.
+	std::optional<std::string> CaptureThingState(EngineWorld& World, u64 Guid);
+
+	// Makes the thing with the GUID match a captured state: deletes it for none, recreates it when it is
+	// missing or its type changes, otherwise loads the fields into it and notifies it as the Properties
+	// panel does. Call EngineWorld::RefreshThingReferences once the step is applied.
+	void RestoreThingState(EngineWorld& World, u64 Guid, const std::optional<std::string>& State);
+
+	std::string CaptureLevelSettingsState(const HLevel& Level);
+	void RestoreLevelSettingsState(EngineWorld& World, HLevel& Level, const std::string& State);
+
+	// Applies one step of a level document's history: Before states to undo, After states to redo.
+	void ApplyLevelUndoStep(EngineWorld& World, HLevel& Level, const HUndoTransaction& Step, bool bUndo);
+
+}

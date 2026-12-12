@@ -1,5 +1,7 @@
 #include "TestFramework.h"
 #include "Graphics/Vulkan/InstanceVulkan.h"
+#include "Graphics/World.h"
+#include "Scene/Project.h"
 
 #include <algorithm>
 #include <chrono>
@@ -95,6 +97,43 @@ namespace Columbus::Testing
 				std::filesystem::remove_all(GTempDirectory, Error);
 			}
 		}
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Shared world
+
+	EngineWorld& GetTestWorld()
+	{
+		static EngineProject Project;
+		static EngineWorld*  World = nullptr;
+
+		if (World == nullptr)
+		{
+			const std::filesystem::path ProjectDir = GetTempDirectory() / "WorldProject";
+			std::filesystem::create_directories(ProjectDir / "Data");
+
+			Project.Version     = EngineProject::DataVersion;
+			Project.ProjectName = "EngineTests";
+			Project.BasePath    = ProjectDir.string();
+			Project.DataPath    = (ProjectDir / "Data").string();
+
+			World = new EngineWorld(GetDevice(), false);
+			World->WorldType = EWorldType::Editor;
+			Project.World = World;
+			GCurrentProject = &Project;
+			AssetSystem::Get().DataPath = Project.DataPath;
+
+			AddShutdownCallback([]
+			{
+				CloseCurrentLevelDocument();
+				World->ClearWorld();
+				delete World;
+				World = nullptr;
+				GCurrentProject = nullptr;
+			});
+		}
+
+		return *World;
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////

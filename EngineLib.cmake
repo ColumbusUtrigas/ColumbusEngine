@@ -148,13 +148,14 @@ add_executable(EngineTests EXCLUDE_FROM_ALL
     Tests/WorldTests.cpp
     Tests/RenderingTests.cpp
     Tests/RenderGraphTests.cpp
+    Tests/EditorTests.cpp
 )
-target_link_libraries(EngineTests PRIVATE ColumbusEngine)
+target_link_libraries(EngineTests PRIVATE ColumbusEditor)
 target_include_engine_directories(EngineTests)
 set_target_properties(EngineTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES FOLDER "Engine/Tests")
 
-set(ENGINE_TEST_CPU_SUITES Core Rendering)
-set(ENGINE_TEST_GPU_SUITES World RenderGraph)
+set(ENGINE_TEST_CPU_SUITES Core Rendering Undo)
+set(ENGINE_TEST_GPU_SUITES World RenderGraph UndoWorld)
 foreach(Suite IN LISTS ENGINE_TEST_CPU_SUITES ENGINE_TEST_GPU_SUITES)
     add_test(NAME Engine.${Suite} COMMAND EngineTests --suite ${Suite} WORKING_DIRECTORY $<TARGET_FILE_DIR:EngineTests>)
     if(Suite IN_LIST ENGINE_TEST_GPU_SUITES)

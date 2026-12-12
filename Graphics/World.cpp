@@ -393,6 +393,67 @@ namespace Columbus
 		InstanceTemplate = nullptr;
 	}
 
+	// A level's saved form of one thing. Typed prefab instances save as ALevelThing (placement only).
+	static void SerialiseThingJson(AThing* Thing, nlohmann::json& Json)
+	{
+		if (ALevelThing* LevelThing = Reflection::Cast<ALevelThing>(Thing))
+		{
+			Reflection_SerialiseStructJson((char*)LevelThing, Reflection::FindStruct<ALevelThing>(), Json);
+		}
+		else
+		{
+			Reflection_SerialiseStructJson<AThing>(*Thing, Json);
+		}
+		Json["1_Guid"] = (u64)Thing->Guid;
+	}
+
+	// Inverse of SerialiseThingJson; prefab instances are rebuilt from their asset's template.
+	static AThing* DeserialiseThingJson(EngineWorld* World, nlohmann::json& Json)
+	{
+		AThing* NewThing = Reflection_DeserialiseStructJson_NewInstance<AThing>(Json);
+		if (Json["1_Guid"].is_number_unsigned())
+		{
+			NewThing->Guid = (u64)Json["1_Guid"].get<u64>();
+		}
+		else
+		{
+			Log::Warning("Thing %s doesn't have a valid Guid, generating new one", NewThing->Name.c_str());
+		}
+
+		NewThing->World = World;
+		NewThing = RecreateLevelInstanceFromTemplate(World, NewThing);
+		NewThing->World = World;
+		NewThing->OnLoad();
+		return NewThing;
+	}
+
+	std::string EngineWorld::SerialiseThing(AThing* Thing) const
+	{
+		nlohmann::json Json;
+		SerialiseThingJson(Thing, Json);
+		return Json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+	}
+
+	AThing* EngineWorld::DeserialiseThing(const std::string& Text)
+	{
+		nlohmann::json Json = nlohmann::json::parse(Text, nullptr, false);
+		if (Json.is_discarded() || !Json.is_object() || !Json.contains("0_type_guid") || !Json["0_type_guid"].is_string())
+		{
+			Log::Error("Thing JSON is invalid or has no type GUID");
+			return nullptr;
+		}
+
+		const std::string TypeGuid = Json["0_type_guid"].get<std::string>();
+		const Reflection::Struct* Type = Reflection::FindStructByGuid(TypeGuid.c_str());
+		if (Type == nullptr || Type->Constructor == nullptr || !Reflection::HasParentType(Type, Reflection::FindStruct<AThing>()))
+		{
+			Log::Error("Thing JSON type GUID is not a constructible thing type: %s", TypeGuid.c_str());
+			return nullptr;
+		}
+
+		return DeserialiseThingJson(this, Json);
+	}
+
 	HLevel* EngineWorld::LoadLevelCLVL(const char* Path)
 	{
 		std::filesystem::path LevelPath = Path;
@@ -432,21 +493,7 @@ namespace Columbus
 		// Actual .clvl load path: deserialize saved things, then rebase level instances from their prefab asset templates.
 		for (auto& thing : json["things"])
 		{
-			AThing* NewThing = Reflection_DeserialiseStructJson_NewInstance<AThing>(thing);
-			if (thing["1_Guid"].is_number_unsigned())
-			{
-				NewThing->Guid = (u64)thing["1_Guid"].get<u64>();
-			}
-			else
-			{
-				Log::Warning("Thing %s doesn't have a valid Guid, generating new one", NewThing->Name.c_str());
-			}
-
-			NewThing->World = this;
-			NewThing = RecreateLevelInstanceFromTemplate(this, NewThing);
-			NewThing->World = this;
-			NewThing->OnLoad();
-			Level->Things.push_back(NewThing);
+			Level->Things.push_back(DeserialiseThingJson(this, thing));
 		}
 
 		return Level;
@@ -491,15 +538,7 @@ namespace Columbus
 			}
 
 			auto thing = nlohmann::json();
-			if (ALevelThing* LevelThing = Reflection::Cast<ALevelThing>(Thing))
-			{
-				Reflection_SerialiseStructJson((char*)LevelThing, Reflection::FindStruct<ALevelThing>(), thing);
-			}
-			else
-			{
-				Reflection_SerialiseStructJson<AThing>(*Thing, thing);
-			}
-			thing["1_Guid"] = (u64)Thing->Guid;
+			SerialiseThingJson(Thing, thing);
 			json["things"].push_back(thing);
 		}
 
@@ -721,6 +760,61 @@ namespace Columbus
 		for (const Reflection::Field& Field : Thing->GetTypeVirtual()->Fields)
 		{
 			ResolveThingThingReferencesInField(this, Thing, (char*)Thing + Field.Offset, Field, Field.Name);
+		}
+	}
+
+	// Rebinds by GUID quietly: a missing target is an expected state here, not a load error.
+	static void RebindThingReferencesInField(EngineWorld* World, AThing* OwnerThing, char* FieldData, const Reflection::Field& Field)
+	{
+		if (Field.Type == Reflection::FieldType::ThingRef)
+		{
+			HRuntimeThingRef* Ref = (HRuntimeThingRef*)FieldData;
+			AThing* Target = Ref->Guid.IsValid() ? World->FindThingByGuid(Ref->Guid) : nullptr;
+			const Reflection::Struct* ExpectedType = Reflection::FindStructByGuid(Field.Typeguid);
+			const bool bValidTarget = Target != nullptr && ExpectedType != nullptr
+				&& Reflection::HasParentType(Target->GetTypeVirtual(), ExpectedType)
+				&& IsAllowedToReferenceTransientThing(OwnerThing, Target);
+			Ref->Thing = bValidTarget ? Target : nullptr;
+			return;
+		}
+
+		if (Field.Type == Reflection::FieldType::Struct && Field.Struct != nullptr && !Field.Struct->IsNativeBinary)
+		{
+			for (const Reflection::Field& StructField : Field.Struct->Fields)
+			{
+				RebindThingReferencesInField(World, OwnerThing, FieldData + StructField.Offset, StructField);
+			}
+			return;
+		}
+
+		if (Field.Type == Reflection::FieldType::Array && Field.Array != nullptr)
+		{
+			std::vector<char>* ArrayData = (std::vector<char>*)FieldData;
+			const Reflection::Field& ElementField = Field.Array->ElementField;
+			const int ElementSize = ElementField.Size;
+			if (ElementSize <= 0)
+				return;
+
+			const size_t ElementCount = ArrayData->size() / ElementSize;
+			for (size_t ElementIndex = 0; ElementIndex < ElementCount; ElementIndex++)
+			{
+				RebindThingReferencesInField(World, OwnerThing, ArrayData->data() + ElementIndex * ElementSize, ElementField);
+			}
+		}
+	}
+
+	void EngineWorld::RefreshThingReferences()
+	{
+		for (AThing* Thing : AllThings)
+		{
+			const bool bPrefabOwned = Thing->bTransientThing || Reflection::Cast<ALevelThing>(Thing) != nullptr;
+			if (bPrefabOwned)
+				continue;
+
+			for (const Reflection::Field& Field : Thing->GetTypeVirtual()->Fields)
+			{
+				RebindThingReferencesInField(this, Thing, (char*)Thing + Field.Offset, Field);
+			}
 		}
 	}
 

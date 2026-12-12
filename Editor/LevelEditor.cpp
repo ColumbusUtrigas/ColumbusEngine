@@ -1,6 +1,7 @@
 #include "Editor/LevelEditor.h"
 #include "Editor/EditorPanels.h"
 #include "Editor/EditorViewport.h"
+#include "Editor/EditorUndo.h"
 
 #include "Core/CVar.h"
 #include "Editor/CommonUI.h"
@@ -47,6 +48,12 @@ namespace Columbus
 		bool bPathTracing = false;
 		bool bShowDebug = true;
 		bool bIsViewportFocused = false;
+		ImGuizmo::OPERATION GizmoOperation = ImGuizmo::OPERATION::TRANSLATE;
+
+		// Undo history of the open level document, cleared when another one is opened
+		HUndoHistory History;
+		HUndoGesture ThingEdit;    // the selected thing, through the gizmo and the Properties window
+		HUndoGesture SettingsEdit; // the level's settings, through the Level window
 
 		// Dock layout
 		bool   bLevelDockBuilt = false;
@@ -106,6 +113,9 @@ namespace Columbus
 		}
 	};
 
+	// The workspace's state, for entry points without a workspace callback (asset browser placement).
+	static HLevelEditorState* GLevelState = nullptr;
+
 	int GetLevelWorkspace()
 	{
 		return GLevelWorkspace;
@@ -116,6 +126,135 @@ namespace Columbus
 		std::string Extension = Path.extension().string();
 		std::transform(Extension.begin(), Extension.end(), Extension.begin(), [](unsigned char C) { return (char)tolower(C); });
 		return Extension;
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Undo
+
+	// Every change to the level document is a step of Level.History: discrete actions record the
+	// things they create or delete, and the gestures turn gizmo and Properties/Level window edits into
+	// steps once the interaction ends. Prefab children (transient things) are not saved and not undone.
+
+	static std::optional<std::string> CaptureLevelState(EngineWorld& World, u64 Key)
+	{
+		if (Key == LevelSettingsUndoKey)
+			return CaptureLevelSettingsState(*EnsureCurrentLevelDocument());
+		return CaptureThingState(World, Key);
+	}
+
+	static HUndoGesture::CaptureFn MakeLevelCapture(EngineWorld& World)
+	{
+		return [&World](u64 Key) { return CaptureLevelState(World, Key); };
+	}
+
+	static bool IsLevelInteractionActive()
+	{
+		return ImGui::IsAnyItemActive() || ImGuizmo::IsUsing();
+	}
+
+	// Pending edits become steps first, so that a following step cannot absorb them.
+	static void FlushLevelEdits(HLevelEditorState& Level, EngineWorld& World)
+	{
+		const HUndoGesture::CaptureFn Capture = MakeLevelCapture(World);
+		HUndoTransaction Step;
+		if (Level.ThingEdit.Flush(Capture, Step))
+			Level.History.Push(std::move(Step));
+		if (Level.SettingsEdit.Flush(Capture, Step))
+			Level.History.Push(std::move(Step));
+	}
+
+	// Before the level windows: the states their edits will undo to.
+	static void BeginLevelEdits(HLevelEditorState& Level, EngineWorld& World)
+	{
+		Level.ValidateSelectedThing(World);
+		const bool bEditableThing = Level.SelectedThing != nullptr && !Level.SelectedThing->bTransientThing;
+		const HUndoGesture::CaptureFn Capture = MakeLevelCapture(World);
+		Level.ThingEdit.Begin(bEditableThing ? std::optional<u64>(Level.SelectedThing->Guid) : std::nullopt, Capture);
+		Level.SettingsEdit.Begin(GCurrentLevelPath.empty() ? std::nullopt : std::optional<u64>(LevelSettingsUndoKey), Capture);
+	}
+
+	static void EndLevelEdits(HLevelEditorState& Level, EngineWorld& World)
+	{
+		const bool bInteracting = IsLevelInteractionActive();
+		const HUndoGesture::CaptureFn Capture = MakeLevelCapture(World);
+		HUndoTransaction Step;
+		if (Level.ThingEdit.End(bInteracting, Capture, Step))
+			Level.History.Push(std::move(Step));
+		if (Level.SettingsEdit.End(bInteracting, Capture, Step))
+			Level.History.Push(std::move(Step));
+	}
+
+	static void ResetLevelHistory(HLevelEditorState& Level)
+	{
+		Level.History.Clear();
+		Level.ThingEdit.Reset();
+		Level.SettingsEdit.Reset();
+	}
+
+	// One step for a new thing; call once it is placed and named.
+	static void RecordThingCreated(HLevelEditorState& Level, EngineWorld& World, AThing* Thing, const char* Verb)
+	{
+		if (Thing == nullptr)
+			return;
+
+		FlushLevelEdits(Level, World);
+		Level.History.Push({ std::string(Verb) + " " + Thing->Name, { { (u64)Thing->Guid, std::nullopt, CaptureThingState(World, Thing->Guid) } } });
+	}
+
+	static bool CanDeleteThing(const AThing* Thing)
+	{
+		return Thing != nullptr && !Thing->bTransientThing;
+	}
+
+	static void DeleteSelectedThing(HLevelEditorState& Level, EngineWorld& World)
+	{
+		AThing* Thing = Level.SelectedThing;
+		if (!CanDeleteThing(Thing))
+			return;
+
+		FlushLevelEdits(Level, World);
+		const u64 Guid = Thing->Guid;
+		HUndoTransaction Step{ "Delete " + Thing->Name, { { Guid, CaptureThingState(World, Guid), std::nullopt } } };
+
+		World.DeleteThing(Level.SelectedThingId);
+		World.RefreshThingReferences();
+		Level.ClearSelectedThing();
+		Level.History.Push(std::move(Step));
+	}
+
+	static void UndoLevelStep(HLevelEditorState& Level, EngineWorld& World, bool bUndo)
+	{
+		FlushLevelEdits(Level, World);
+		const HUndoTransaction* Step = bUndo ? Level.History.Undo() : Level.History.Redo();
+		if (Step == nullptr)
+			return;
+
+		ApplyLevelUndoStep(World, *EnsureCurrentLevelDocument(), *Step, bUndo);
+		Level.ThingEdit.Reset();
+		Level.SettingsEdit.Reset();
+
+		// Select what the step changed while it exists; otherwise keep a selection that survived.
+		for (const HUndoChange& Change : Step->Changes)
+		{
+			AThing* Thing = Change.Key != LevelSettingsUndoKey ? World.FindThingByGuid(Change.Key) : nullptr;
+			if (Thing != nullptr)
+			{
+				Level.SetSelectedThing(Thing);
+				return;
+			}
+		}
+		Level.ValidateSelectedThing(World);
+	}
+
+	static const char* GetGizmoStepVerb(ImGuizmo::OPERATION Operation)
+	{
+		switch (Operation)
+		{
+		case ImGuizmo::OPERATION::ROTATE: return "Rotate";
+		case ImGuizmo::OPERATION::SCALE:  return "Scale";
+		case ImGuizmo::OPERATION::BOUNDS: return "Resize";
+		default:                          return "Move";
+		}
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -274,17 +413,17 @@ namespace Columbus
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Level documents
 
-	static bool OpenLevelAssetForEdit(EngineWorld& World, const std::string& RelativePath)
+	// Replaces the world with the level and makes it the document; its history starts empty.
+	static bool OpenLevelForEdit(HLevelEditorState& State, EngineWorld& World, const std::filesystem::path& AbsolutePath)
 	{
-		const std::filesystem::path AbsolutePath = std::filesystem::path(GCurrentProject->DataPath) / RelativePath;
-		const std::string Extension = ToLowerExtension(AbsolutePath);
-
-		if (Extension != ".clvl")
+		if (ToLowerExtension(AbsolutePath) != ".clvl")
 		{
 			Log::Error("Only .clvl files can be opened as levels: %s", AbsolutePath.string().c_str());
 			return false;
 		}
 
+		State.ClearSelectedThing();
+		ResetLevelHistory(State);
 		World.ClearWorld();
 		CloseCurrentLevelDocument();
 		HLevel* Level = World.LoadLevelCLVL(AbsolutePath.string().c_str());
@@ -300,6 +439,49 @@ namespace Columbus
 			World.ResolveThingThingReferences(Level->InstanceTemplate);
 		}
 		return true;
+	}
+
+	static void OpenLevelWithDialog(HLevelEditorState& State, EngineWorld& World)
+	{
+		char* Path = nullptr;
+		if (NFD_OpenDialog("clvl", nullptr, &Path) != NFD_OKAY)
+			return;
+
+		OpenLevelForEdit(State, World, Path);
+		free(Path);
+	}
+
+	static void NewLevel(HLevelEditorState& State, EngineWorld& World)
+	{
+		State.ClearSelectedThing();
+		ResetLevelHistory(State);
+		World.ClearWorld();
+		CloseCurrentLevelDocument();
+	}
+
+	// Asks for a path the first time. The saved point of the history is what counts as unmodified.
+	static void SaveLevel(HLevelEditorState& State, EngineWorld& World)
+	{
+		FlushLevelEdits(State, World);
+
+		if (GCurrentLevelPath.empty())
+		{
+			std::filesystem::path LevelsDefaultPath = std::filesystem::path(GCurrentProject->BasePath + "/Data/Levels/");
+
+			char* Path = nullptr;
+			if (NFD_SaveDialog("clvl", LevelsDefaultPath.make_preferred().string().c_str(), &Path) != NFD_OKAY)
+				return;
+
+			std::string PathStr = Path;
+			free(Path);
+			if (!PathStr.ends_with(".clvl"))
+				PathStr += ".clvl";
+			GCurrentLevelPath = PathStr;
+		}
+
+		HLevel* LevelDocument = EnsureCurrentLevelDocument();
+		World.SaveWorldLevel(GCurrentLevelPath.c_str(), LevelDocument->LightingData, LevelDocument);
+		State.History.MarkSaved();
 	}
 
 	void SpawnLevelInstanceInFrontOfCamera(EngineWorld& World, Camera& Cam, const std::string& AbsolutePath)
@@ -348,10 +530,27 @@ namespace Columbus
 		LevelInstance->Trans.Position = Cam.Pos + Cam.Direction() * 5.0f;
 		LevelInstance->Trans.Update();
 		LevelInstance->OnUpdateRenderState();
+
+		if (GLevelState != nullptr)
+			RecordThingCreated(*GLevelState, World, LevelInstance, "Place");
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Things, viewport and level properties
+
+	static void CreateThingInFrontOfCamera(EngineWorld& World, HLevelEditorState& Level, const Reflection::Struct* Type)
+	{
+		AThing* NewThing = (AThing*)Type->Constructor();
+		NewThing->World = &World;
+
+		const Camera& Cam = World.MainView.CameraCur;
+		NewThing->Trans.Position = Cam.Pos + Cam.Direction() * 5.0f;
+
+		NewThing->OnLoad();
+		World.AddThing(NewThing);
+		Level.SetSelectedThing(NewThing);
+		RecordThingCreated(Level, World, NewThing, "Create");
+	}
 
 	static void DrawCreateThingPopup(EngineWorld& World, HLevelEditorState& Level)
 	{
@@ -377,17 +576,7 @@ namespace Columbus
 					{
 						// Make the type itself clickable
 						if (ImGui::MenuItem(Type->Name))
-						{
-							AThing* NewThing = (AThing*)Type->Constructor();
-							NewThing->World = &World;
-
-							const Camera& Cam = World.MainView.CameraCur;
-							NewThing->Trans.Position = Cam.Pos + Cam.Direction() * 5.0f;
-
-							NewThing->OnLoad();
-							World.AddThing(NewThing);
-							Level.SetSelectedThing(NewThing);
-						}
+							CreateThingInFrontOfCamera(World, Level, Type);
 
 						// Add submenu for children
 						ImGui::Indent();
@@ -400,19 +589,7 @@ namespace Columbus
 					else // Otherwise create a clickable item
 					{
 						if (ImGui::MenuItem(Type->Name))
-						{
-							// Create new instance using reflection
-							AThing* NewThing = (AThing*)Type->Constructor();
-							NewThing->World = &World;
-
-							// Position in front of camera
-							const Camera& Cam = World.MainView.CameraCur;
-							NewThing->Trans.Position = Cam.Pos + Cam.Direction() * 5.0f;
-
-							NewThing->OnLoad();
-							World.AddThing(NewThing);
-							Level.SetSelectedThing(NewThing);
-						}
+							CreateThingInFrontOfCamera(World, Level, Type);
 					}
 				}
 			};
@@ -523,6 +700,12 @@ namespace Columbus
 
 		// Select the duplicated thing
 		Level.SetSelectedThing(DuplicatedThing);
+		RecordThingCreated(Level, World, DuplicatedThing, "Duplicate");
+	}
+
+	static bool CanDuplicateThing(AThing* Thing)
+	{
+		return Thing != nullptr && !Thing->bTransientThing && Reflection::Cast<ALevelThing>(Thing) != nullptr;
 	}
 
 	static float LerpAngle(float a, float b, float t)
@@ -576,8 +759,6 @@ namespace Columbus
 		OutRelativeMousePosition = {};
 		bool bBlockViewportSelectionByGizmo = false;
 
-		static ImGuizmo::OPERATION OperationMode = ImGuizmo::OPERATION::TRANSLATE;
-
 		if (ImGui::Begin(EditorUI::ViewportWindow))
 		{
 			if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
@@ -585,7 +766,7 @@ namespace Columbus
 
 			// Helper macro for spacing
 			#define ICON_RADIO(icon, mode) \
-				if (ImGui::Button(icon, OperationMode == mode)) OperationMode = mode; \
+				if (ImGui::Button(icon, Level.GizmoOperation == mode)) Level.GizmoOperation = mode; \
 				ImGui::SameLine()
 
 			const float ToolbarTop = ImGui::GetCursorPosY();
@@ -619,9 +800,7 @@ namespace Columbus
 			#undef ICON_RADIO
 
 			if (ImGui::Button(ICON_FA_SAVE " Save"))
-			{
-				DEBUGBREAK(); // not implemented
-			}
+				SaveLevel(Level, World);
 
 			ImGui::SameLine();
 			if (ImGui::Button(ICON_FA_PLUS " Create Thing"))
@@ -640,8 +819,9 @@ namespace Columbus
 				if (result == NFD_OKAY)
 				{
 					std::string PathStr = AssetSystem::Get().MakePathRelativeToBakedFolder(Path);
+					free(Path);
 
-					World.AddLevelInstance(AssetRef<HLevel>(PathStr));
+					RecordThingCreated(Level, World, World.AddLevelInstance(AssetRef<HLevel>(PathStr)), "Place");
 				}
 			}
 
@@ -704,14 +884,14 @@ namespace Columbus
 					};
 					float* BoundsPtr = nullptr;
 
-					if (Reflection::HasParentType<AVolume>(Level.SelectedThing->GetTypeVirtual()) || OperationMode == ImGuizmo::OPERATION::BOUNDS)
+					if (Reflection::HasParentType<AVolume>(Level.SelectedThing->GetTypeVirtual()) || Level.GizmoOperation == ImGuizmo::OPERATION::BOUNDS)
 					{
 						// If it's a volume, we enable the volume bounds editor
 						BoundsPtr = (float*)&Bounds;
 					}
 
 					Matrix Mat = CurrentWorldTransform.GetMatrix().GetTransposed();
-					bool Changed = ImGuizmo::Manipulate(&ViewMatrix.M[0][0], &ProjectionMatrix.M[0][0], OperationMode, ImGuizmo::MODE::LOCAL, &Mat.M[0][0],
+					bool Changed = ImGuizmo::Manipulate(&ViewMatrix.M[0][0], &ProjectionMatrix.M[0][0], Level.GizmoOperation, ImGuizmo::MODE::LOCAL, &Mat.M[0][0],
 						nullptr, nullptr, BoundsPtr, nullptr);
 
 					const bool bUsingGizmo = ImGuizmo::IsUsing();
@@ -726,6 +906,7 @@ namespace Columbus
 						UpdatedWorldTransform.SetFromMatrix(Mat);
 						Level.SelectedThing->SetWorldTransform(UpdatedWorldTransform);
 						Level.SelectedThing->OnUiPropertyChange();
+						Level.ThingEdit.MarkChanged(std::string(GetGizmoStepVerb(Level.GizmoOperation)) + " " + Level.SelectedThing->Name);
 					}
 				}
 			}
@@ -758,27 +939,6 @@ namespace Columbus
 				camera.Rot.X = LerpAngle(camera.Rot.X, Level.CameraTargetRot.X, 0.5f);
 				camera.Rot.Y = LerpAngle(camera.Rot.Y, Level.CameraTargetRot.Y, 0.5f);
 				camera.Rot.Z = LerpAngle(camera.Rot.Z, Level.CameraTargetRot.Z, 0.5f);
-			}
-			else
-			{
-				if (keyboard[SDL_SCANCODE_Q]) OperationMode = ImGuizmo::OPERATION::TRANSLATE;
-				if (keyboard[SDL_SCANCODE_W]) OperationMode = ImGuizmo::OPERATION::ROTATE;
-				if (keyboard[SDL_SCANCODE_E]) OperationMode = ImGuizmo::OPERATION::SCALE;
-				if (keyboard[SDL_SCANCODE_R]) OperationMode = ImGuizmo::OPERATION::BOUNDS;
-
-				if (keyboard[SDL_SCANCODE_DELETE])
-				{
-					if (Level.SelectedThing)
-					{
-						World.DeleteThing(Level.SelectedThingId);
-						Level.ClearSelectedThing();
-					}
-				}
-			}
-
-			if (keyboard[SDL_SCANCODE_F] && Level.SelectedThing)
-			{
-				Level.FocusOnThing(camera, Level.SelectedThing);
 			}
 
 			if (Editor.LeftReleased && Editor.LeftMouseDragPixels < 4.0f && !bBlockViewportSelectionByGizmo)
@@ -877,14 +1037,15 @@ namespace Columbus
 				ImGui::OpenPopup("CreateThingPopup");
 			DrawCreateThingPopup(World, Level);
 			ImGui::SameLine();
-			if (ImGui::Button(ICON_FA_PROJECT_DIAGRAM " Duplicate") && Level.SelectedThing)
+			ImGui::BeginDisabled(!CanDuplicateThing(Level.SelectedThing));
+			if (ImGui::Button(ICON_FA_PROJECT_DIAGRAM " Duplicate"))
 				DuplicateThingChild(World, Level, Level.SelectedThing);
+			ImGui::EndDisabled();
 			ImGui::SameLine();
-			if (ImGui::Button(ICON_FA_TRASH " Delete") && Level.SelectedThing)
-			{
-				World.DeleteThing(Level.SelectedThingId);
-				Level.ClearSelectedThing();
-			}
+			ImGui::BeginDisabled(!CanDeleteThing(Level.SelectedThing));
+			if (ImGui::Button(ICON_FA_TRASH " Delete"))
+				DeleteSelectedThing(Level, World);
+			ImGui::EndDisabled();
 			ImGui::PopStyleVar();
 
 			ImGui::Separator();
@@ -934,7 +1095,10 @@ namespace Columbus
 				const bool bTypedPrefabInstance = ThingType != LevelThingType && Reflection::HasParentType(ThingType, LevelThingType);
 				if (bTypedPrefabInstance)
 					ImGui::TextDisabled(ICON_FA_LOCK " Fields of %s come from the prefab template", ThingType->Name);
-				Editor::Reflection_EditStruct((char*)Level.SelectedThing, ThingType, bTypedPrefabInstance ? LevelThingType : nullptr);
+				if (Level.SelectedThing->bTransientThing)
+					ImGui::TextDisabled(ICON_FA_LINK " Part of a prefab instance: edits are not saved or undoable");
+				if (Editor::Reflection_EditStruct((char*)Level.SelectedThing, ThingType, bTypedPrefabInstance ? LevelThingType : nullptr))
+					Level.ThingEdit.MarkChanged("Edit " + Level.SelectedThing->Name);
 				if (AIrradianceVolume* Volume = Reflection::Cast<AIrradianceVolume>(Level.SelectedThing))
 				{
 					ImGui::Separator();
@@ -1024,10 +1188,11 @@ namespace Columbus
 
 	// Lightmap settings are saved in the .clvl. The layout only feeds the density view until
 	// lightmaps are baked; it is rebuilt from the current scene on demand.
-	static void DrawLevelLightmapSettings(EngineWorld& World, HLevel& LevelDocument)
+	static void DrawLevelLightmapSettings(EngineWorld& World, HLevelEditorState& Level, HLevel& LevelDocument)
 	{
 		ImGui::SeparatorText("Lightmaps");
-		Editor::Reflection_EditStructContents((char*)&LevelDocument.Lightmaps, Reflection::FindStruct<HLightmapSettings>());
+		if (Editor::Reflection_EditStructContents((char*)&LevelDocument.Lightmaps, Reflection::FindStruct<HLightmapSettings>()))
+			Level.SettingsEdit.MarkChanged("Edit Lightmap Settings");
 
 		LightingBakeSystem& Bake = World.LightingBake;
 		if (Bake.IsActive())
@@ -1080,7 +1245,7 @@ namespace Columbus
 			ImGui::EndChild();
 		}
 	}
-	static void DrawLevelProperties(EngineWorld& World, HEditorState& EditorState)
+	static void DrawLevelProperties(EngineWorld& World, HEditorState& EditorState, HLevelEditorState& Level)
 	{
 		if (ImGui::Begin(EditorUI::LevelPropertiesWindow))
 		{
@@ -1122,6 +1287,7 @@ namespace Columbus
 				{
 					delete LevelDocument->InstanceTemplate;
 					LevelDocument->InstanceTemplate = nullptr;
+					Level.SettingsEdit.MarkChanged("Change Prefab Root Type");
 				}
 
 				ImGui::Separator();
@@ -1131,6 +1297,7 @@ namespace Columbus
 					if (ImGui::Selectable(Type->Name, bSelected))
 					{
 						ChangeLevelInstanceTemplateType(*LevelDocument, Type);
+						Level.SettingsEdit.MarkChanged("Change Prefab Root Type");
 					}
 				}
 				ImGui::EndCombo();
@@ -1142,6 +1309,7 @@ namespace Columbus
 				if (ImGui::Button(ICON_FA_PLUS " Create Explicit ALevelThing Template"))
 				{
 					ChangeLevelInstanceTemplateType(*LevelDocument, Reflection::FindStruct<ALevelThing>());
+					Level.SettingsEdit.MarkChanged("Create Prefab Root Template");
 				}
 			}
 			else
@@ -1150,10 +1318,11 @@ namespace Columbus
 				if (Editor::Reflection_EditStruct((char*)LevelDocument->InstanceTemplate, CurrentType))
 				{
 					World.Assets.ResolveStructAssetReferences(CurrentType, LevelDocument->InstanceTemplate);
+					Level.SettingsEdit.MarkChanged("Edit Prefab Root Template");
 				}
 			}
 
-			DrawLevelLightmapSettings(World, *LevelDocument);
+			DrawLevelLightmapSettings(World, Level, *LevelDocument);
 		}
 		ImGui::End();
 	}
@@ -1406,27 +1575,11 @@ namespace Columbus
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Workspace callbacks
 
-	// Shortcuts and camera speed; only while the viewport has focus.
-	static void ProcessLevelEvent(HLevelEditorState& Level, EngineWorld& World, const SDL_Event& Event)
+	// Camera speed from the mouse wheel, while the viewport has focus. Keys are actions (MakeLevelActions).
+	static void ProcessLevelEvent(HLevelEditorState& Level, const SDL_Event& Event)
 	{
 		if (!Level.bIsViewportFocused)
 			return;
-
-		Level.ValidateSelectedThing(World);
-
-		if (Event.type == SDL_KEYDOWN && !Event.key.repeat)
-		{
-			if (Event.key.keysym.sym == SDLK_g) Level.bShowDebug = !Level.bShowDebug;
-			if (Event.key.keysym.sym == SDLK_ESCAPE) Level.ClearSelectedThing();
-
-			if (Event.key.keysym.sym == SDLK_d && (Event.key.keysym.mod & KMOD_CTRL))
-			{
-				if (Level.SelectedThing)
-				{
-					DuplicateThingChild(World, Level, Level.SelectedThing);
-				}
-			}
-		}
 
 		if (Event.type == SDL_MOUSEWHEEL)
 		{
@@ -1494,6 +1647,7 @@ namespace Columbus
 	static void DrawLevelWindows(HEditorState& Editor, HLevelEditorState& Level, EngineWorld& World)
 	{
 		Camera& camera = Level.ViewportCamera;
+		BeginLevelEdits(Level, World);
 
 		if (Level.RenderTexture)
 		{
@@ -1505,16 +1659,120 @@ namespace Columbus
 		DrawThingsOutliner(World, Editor, Level);
 		DrawThingProperties(World, Editor, Level);
 		SeedLevelPropertiesDock(Level);
-		DrawLevelProperties(World, Editor);
+		DrawLevelProperties(World, Editor, Level);
 		DrawAssetBrowser(World, Editor, camera);
 		DrawLogWindow(Editor);
+
+		EndLevelEdits(Level, World);
+		Editor.bViewportFocused = Level.bIsViewportFocused;
 	}
 
 	static std::string GetLevelStatusText(const HLevelEditorState& Level)
 	{
 		char Speed[64];
 		snprintf(Speed, sizeof(Speed), ICON_FA_MOUSE_POINTER " %.1f speed  |  ", Level.CameraSpeed);
-		return std::string(Speed) + (Level.SelectedThing ? Level.SelectedThing->Name : std::string("Nothing selected"));
+		std::string Status = std::string(Speed) + (Level.SelectedThing ? Level.SelectedThing->Name : std::string("Nothing selected"));
+		if (Level.History.HasUnsavedChanges())
+			Status += "  |  " ICON_FA_PEN " Modified";
+		return Status;
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Actions
+
+	using LevelStateRef = std::shared_ptr<HLevelEditorState>;
+
+	static HEditorAction MakeLevelAction(const LevelStateRef& State, const char* Menu, const char* Name, std::vector<HEditorShortcut> Shortcuts, std::function<void(HLevelEditorState&, EngineWorld&)> Execute)
+	{
+		HEditorAction Action;
+		Action.Menu = Menu;
+		Action.Name = Name;
+		Action.Shortcuts = std::move(Shortcuts);
+		Action.Execute = [State, Execute = std::move(Execute)](HEditorState&, EngineWorld& World) { Execute(*State, World); };
+		return Action;
+	}
+
+	// New, Open and Save Level: in the File menu whichever workspace is active.
+	static void RegisterLevelFileActions(const LevelStateRef& State)
+	{
+		HEditorAction New = MakeLevelAction(State, "File", "New Level", {}, NewLevel);
+		New.bSeparatorBefore = true;
+		HEditorAction Open = MakeLevelAction(State, "File", "Open Level...", {}, OpenLevelWithDialog);
+		HEditorAction Save = MakeLevelAction(State, "File", "Save Level", { { SDLK_s, ShortcutCtrl } }, SaveLevel);
+
+		// Opening a level shows it.
+		for (HEditorAction* Action : { &New, &Open })
+		{
+			Action->Execute = [Execute = Action->Execute](HEditorState& Editor, EngineWorld& World)
+			{
+				Execute(Editor, World);
+				QueueWorkspaceFocus(Editor, GLevelWorkspace);
+			};
+		}
+
+		RegisterEditorAction(std::move(New));
+		RegisterEditorAction(std::move(Open));
+		RegisterEditorAction(std::move(Save));
+	}
+
+	// Edit and View menus and the viewport keys, while the level workspace is active.
+	static std::vector<HEditorAction> MakeLevelActions(const LevelStateRef& State)
+	{
+		std::vector<HEditorAction> Actions;
+
+		HEditorAction Undo = MakeLevelAction(State, "Edit", "Undo", { { SDLK_z, ShortcutCtrl } }, [](HLevelEditorState& Level, EngineWorld& World) { UndoLevelStep(Level, World, true); });
+		Undo.bRepeat = true;
+		Undo.CanExecute = [State](HEditorState&, EngineWorld&) { return State->History.CanUndo() && !IsLevelInteractionActive(); };
+		Undo.Label = [State](HEditorState&, EngineWorld&) { return State->History.CanUndo() ? "Undo " + State->History.GetUndoName() : std::string("Undo"); };
+		Actions.push_back(std::move(Undo));
+
+		HEditorAction Redo = MakeLevelAction(State, "Edit", "Redo", { { SDLK_y, ShortcutCtrl }, { SDLK_z, ShortcutCtrl | ShortcutShift } }, [](HLevelEditorState& Level, EngineWorld& World) { UndoLevelStep(Level, World, false); });
+		Redo.bRepeat = true;
+		Redo.CanExecute = [State](HEditorState&, EngineWorld&) { return State->History.CanRedo() && !IsLevelInteractionActive(); };
+		Redo.Label = [State](HEditorState&, EngineWorld&) { return State->History.CanRedo() ? "Redo " + State->History.GetRedoName() : std::string("Redo"); };
+		Actions.push_back(std::move(Redo));
+
+		HEditorAction Duplicate = MakeLevelAction(State, "Edit", "Duplicate", { { SDLK_d, ShortcutCtrl } }, [](HLevelEditorState& Level, EngineWorld& World) { DuplicateThingChild(World, Level, Level.SelectedThing); });
+		Duplicate.bSeparatorBefore = true;
+		Duplicate.CanExecute = [State](HEditorState&, EngineWorld&) { return CanDuplicateThing(State->SelectedThing); };
+		Actions.push_back(std::move(Duplicate));
+
+		HEditorAction Delete = MakeLevelAction(State, "Edit", "Delete", { { SDLK_DELETE, 0 } }, DeleteSelectedThing);
+		Delete.Scope = EEditorShortcutScope::Viewport;
+		Delete.CanExecute = [State](HEditorState&, EngineWorld&) { return CanDeleteThing(State->SelectedThing); };
+		Actions.push_back(std::move(Delete));
+
+		HEditorAction Focus = MakeLevelAction(State, "Edit", "Focus Selection", { { SDLK_f, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.FocusOnThing(Level.ViewportCamera, Level.SelectedThing); });
+		Focus.Scope = EEditorShortcutScope::Viewport;
+		Focus.CanExecute = [State](HEditorState&, EngineWorld&) { return State->SelectedThing != nullptr; };
+		Actions.push_back(std::move(Focus));
+
+		HEditorAction Deselect = MakeLevelAction(State, "Edit", "Deselect", { { SDLK_ESCAPE, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.ClearSelectedThing(); });
+		Deselect.Scope = EEditorShortcutScope::Viewport;
+		Deselect.CanExecute = [State](HEditorState&, EngineWorld&) { return State->SelectedThing != nullptr; };
+		Actions.push_back(std::move(Deselect));
+
+		HEditorAction Debug = MakeLevelAction(State, "View", "Toggle Debug Drawing", { { SDLK_g, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.bShowDebug = !Level.bShowDebug; });
+		Debug.Scope = EEditorShortcutScope::Viewport;
+		Actions.push_back(std::move(Debug));
+
+		// Gizmo modes, shortcut only (the viewport toolbar shows them). Not while flying with the right mouse button.
+		const std::pair<i32, ImGuizmo::OPERATION> GizmoKeys[] =
+		{
+			{ SDLK_q, ImGuizmo::OPERATION::TRANSLATE },
+			{ SDLK_w, ImGuizmo::OPERATION::ROTATE },
+			{ SDLK_e, ImGuizmo::OPERATION::SCALE },
+			{ SDLK_r, ImGuizmo::OPERATION::BOUNDS },
+		};
+		for (const auto& [Key, Operation] : GizmoKeys)
+		{
+			HEditorAction Gizmo = MakeLevelAction(State, "", GetGizmoStepVerb(Operation), { { Key, 0 } }, [Operation](HLevelEditorState& Level, EngineWorld&) { Level.GizmoOperation = Operation; });
+			Gizmo.Scope = EEditorShortcutScope::Viewport;
+			Gizmo.CanExecute = [](HEditorState&, EngineWorld&) { return (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON(SDL_BUTTON_RIGHT)) == 0; };
+			Actions.push_back(std::move(Gizmo));
+		}
+
+		return Actions;
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1523,6 +1781,7 @@ namespace Columbus
 	void RegisterLevelEditor()
 	{
 		auto State = std::make_shared<HLevelEditorState>();
+		GLevelState = State.get();
 		State->ViewportCamera.Pos = Vector3(5, 1, 0);
 		State->ViewportCamera.Rot = Vector3(0, 0, 0);
 		State->ViewportCamera.Update();
@@ -1535,16 +1794,16 @@ namespace Columbus
 		Level.BuildDockLayout  = [State](HEditorState&, ImGuiID DockspaceId, const ImVec2& DockspaceSize) { BuildLevelDockLayout(*State, DockspaceId, DockspaceSize); };
 		Level.UpdateAlways     = [State](HEditorState&, EngineWorld& World) { State->ValidateSelectedThing(World); };
 		Level.Update           = [State](HEditorState&, EngineWorld& World) { UpdateLevelCamera(*State, World); };
-		Level.ProcessEvent     = [State](HEditorState&, EngineWorld& World, const SDL_Event& Event) { ProcessLevelEvent(*State, World, Event); };
+		Level.ProcessEvent     = [State](HEditorState&, EngineWorld&, const SDL_Event& Event) { ProcessLevelEvent(*State, Event); };
 		Level.AddRenderPasses  = [State](HEditorState&, EngineWorld& World, RenderGraph& Graph) { AddLevelRenderPasses(*State, World, Graph); };
 		Level.AfterRenderGraph = [State](HEditorState&, EngineWorld&, RenderGraph& Graph) { FetchLevelRenderTexture(*State, Graph); };
 		Level.DrawWindows      = [State](HEditorState& Editor, EngineWorld& World) { DrawLevelWindows(Editor, *State, World); };
 		Level.StatusText       = [State](HEditorState&, EngineWorld&) { return GetLevelStatusText(*State); };
 		Level.OpenAsset        = [State](HEditorState&, EngineWorld& World, const std::string& RelativePath)
 		{
-			State->ClearSelectedThing();
-			return OpenLevelAssetForEdit(World, RelativePath);
+			return OpenLevelForEdit(*State, World, std::filesystem::path(GCurrentProject->DataPath) / RelativePath);
 		};
+		Level.Actions = MakeLevelActions(State);
 		Level.Destroy = [State](HEditorState&, EngineWorld&)
 		{
 			State->RenderTexture = nullptr;
@@ -1552,6 +1811,7 @@ namespace Columbus
 			State->PathTracingContext.reset();
 		};
 		GLevelWorkspace = RegisterEditorWorkspace(std::move(Level));
+		RegisterLevelFileActions(State);
 
 		RegisterEditorDebugDrawer<AVolume>("volumes", DrawVolumeDebug);
 		RegisterEditorDebugDrawer<AMeshInstance>("collision", DrawMeshCollisionDebug);

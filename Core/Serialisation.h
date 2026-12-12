@@ -159,6 +159,8 @@ static void Reflection_DeserialiseFieldInternalJson(char* FieldData, const Refle
 		u32 ElementSize = Field.Array->ElementField.Size;
 		u32 Offset = 0;
 
+		// Replace the contents, as the binary loader does: the object may already hold elements.
+		Field.Array->Clear(FieldData);
 		for (auto& elementJson : sjson)
 		{
 			Field.Array->NewElement(FieldData);

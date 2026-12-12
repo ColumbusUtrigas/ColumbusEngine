@@ -22,6 +22,7 @@ namespace Columbus
 {
 	class DeviceVulkan;
 	class InstanceVulkan;
+	struct EngineWorld;
 }
 
 namespace Columbus::Testing
@@ -61,6 +62,10 @@ namespace Columbus::Testing
 
 	// Runs at the end of the run in reverse order, before the device is destroyed.
 	void AddShutdownCallback(std::function<void()> Callback);
+
+	// One editor world, with a project whose data folder is in the temporary directory. Created on
+	// first use and shared by every case that needs a world; cases clear it as they need.
+	EngineWorld& GetTestWorld();
 
 }
 

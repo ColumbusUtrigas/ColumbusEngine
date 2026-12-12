@@ -195,6 +195,24 @@ TEST_CASE(Core, SerialisationJsonRoundTrip)
 	CHECK_MSG(Json == Resaved, "re-serialised JSON must match the original");
 }
 
+// Loading into an object that already holds data replaces its arrays (editor undo restores live objects).
+TEST_CASE(Core, SerialisationJsonLoadReplacesArrays)
+{
+	const TestStruct Source = MakeSerialisationFixture();
+
+	nlohmann::json Json;
+	Reflection_SerialiseStructJson(Source, Json);
+
+	TestStruct Loaded = MakeSerialisationFixture();
+	Loaded.NativeInts = { 1, 2, 3, 4, 5, 6, 7 };
+	Loaded.NativeVectors.clear();
+	Loaded.NestedArray.push_back(Loaded.NestedArray.front());
+	Loaded.Nested.NativePath = { { 9.0f, 9.0f, 9.0f } };
+
+	Reflection_DeserialiseStructJson(Loaded, Json);
+	CheckSame(Source, Loaded, "JSON load into a populated object");
+}
+
 TEST_CASE(Core, ReflectionLookupIgnoresConst)
 {
 	// FindStruct is only specialised for bare types; a const object must still resolve to its struct,

@@ -70,9 +70,60 @@ namespace Columbus
 		bool bUiThemeApplied = false;
 		bool bMainDockBuilt = false;
 
+		// Set by the active workspace while its viewport window has keyboard focus (as of the last
+		// frame); viewport-scoped shortcuts need it.
+		bool bViewportFocused = false;
+
 		int ActiveWorkspace = 0;
 		std::string PendingFocusWindow;
 	};
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Actions
+
+	enum EEditorShortcutModifier : u8
+	{
+		ShortcutCtrl  = 1 << 0,
+		ShortcutShift = 1 << 1,
+		ShortcutAlt   = 1 << 2,
+	};
+
+	// A key (SDL_Keycode, such as SDLK_z) with exactly these modifiers.
+	struct HEditorShortcut
+	{
+		i32 Key = 0;
+		u8 Modifiers = 0; // EEditorShortcutModifier bits
+	};
+
+	enum class EEditorShortcutScope
+	{
+		Workspace, // while the workspace is active and no text field is being edited
+		Viewport,  // also only while the workspace's viewport has focus
+	};
+
+	// A command with optional menu entry and keyboard shortcuts. Workspace actions apply while their
+	// workspace is active and take precedence; global ones (RegisterEditorAction) always apply.
+	struct HEditorAction
+	{
+		using Predicate = std::function<bool(HEditorState&, EngineWorld&)>;
+		using Callback = std::function<void(HEditorState&, EngineWorld&)>;
+
+		std::string Menu; // menu bar menu, such as "Edit"; empty for a shortcut-only action
+		std::string Name; // menu item text
+		std::vector<HEditorShortcut> Shortcuts; // the first one is shown in the menu
+		EEditorShortcutScope Scope = EEditorShortcutScope::Workspace;
+		bool bRepeat = false;          // also runs on key auto-repeat
+		bool bSeparatorBefore = false; // in its menu
+
+		Callback Execute;
+		Predicate CanExecute; // greyed out, and its shortcuts ignored, when false
+		std::function<std::string(HEditorState&, EngineWorld&)> Label; // menu text instead of Name, such as "Undo Move Lamp"
+	};
+
+	void RegisterEditorAction(HEditorAction Action);
+
+	// "Ctrl+Shift+Z"
+	std::string GetShortcutText(const HEditorShortcut& Shortcut);
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Workspaces
@@ -113,6 +164,9 @@ namespace Columbus
 
 		// Text at the end of the workspace bar while active, after FPS and memory.
 		std::function<std::string(HEditorState&, EngineWorld&)> StatusText;
+
+		// Menu entries and shortcuts while active.
+		std::vector<HEditorAction> Actions;
 	};
 
 	// Workspaces appear in registration order. Returns the workspace's index.

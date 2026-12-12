@@ -401,6 +401,19 @@ namespace Columbus
 
 		void ResolveThingThingReferences(AThing* Thing);
 
+		// Re-points every saved thing's references at the things now registered under their GUIDs,
+		// null when the target is gone (after deleting or recreating things). Prefab instances and
+		// their children keep the references remapped when they were instantiated.
+		void RefreshThingReferences();
+
+		// One thing as a level saves it, as JSON text: a prefab instance only saves its ALevelThing
+		// part (placement), the rest comes from the prefab's template when it is loaded.
+		std::string SerialiseThing(AThing* Thing) const;
+
+		// Creates a thing from SerialiseThing output the way level loading does, prefab instances
+		// rebuilt from their template. Not added to the world. Null, with an error, for invalid text.
+		AThing* DeserialiseThing(const std::string& Text);
+
 		// Lighting
 		void ApplyLevelLightingData(AssetRef<HLevelLightingData> LightingData);
 

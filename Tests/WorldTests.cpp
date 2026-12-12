@@ -9,6 +9,7 @@
 #include <fstream>
 
 using namespace Columbus;
+using Testing::GetTestWorld;
 
 // Levels, prefab instances and ThingRefs through a real editor world: save, reload, typed
 // instance templates, promotion of generic roots and prefab-local GUID remapping.
@@ -153,41 +154,6 @@ CREFLECT_STRUCT_END()
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Fixtures
-
-// One editor world and project for the suite, in the run's temporary directory.
-static EngineWorld& GetTestWorld()
-{
-	static EngineProject Project;
-	static EngineWorld*  World = nullptr;
-
-	if (World == nullptr)
-	{
-		const std::filesystem::path ProjectDir = Testing::GetTempDirectory() / "WorldProject";
-		std::filesystem::create_directories(ProjectDir / "Data");
-
-		Project.Version     = EngineProject::DataVersion;
-		Project.ProjectName = "EngineTests";
-		Project.BasePath    = ProjectDir.string();
-		Project.DataPath    = (ProjectDir / "Data").string();
-
-		World = new EngineWorld(Testing::GetDevice(), false);
-		World->WorldType = EWorldType::Editor;
-		Project.World = World;
-		GCurrentProject = &Project;
-		AssetSystem::Get().DataPath = Project.DataPath;
-
-		Testing::AddShutdownCallback([]
-		{
-			CloseCurrentLevelDocument();
-			World->ClearWorld();
-			delete World;
-			World = nullptr;
-			GCurrentProject = nullptr;
-		});
-	}
-
-	return *World;
-}
 
 static std::filesystem::path GetPrefabTestDirectory()
 {

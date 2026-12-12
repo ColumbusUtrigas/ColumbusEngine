@@ -77,11 +77,17 @@ namespace Columbus
 	// Workspace registry
 
 	static std::vector<HEditorWorkspace> GWorkspaces;
+	static std::vector<HEditorAction> GGlobalActions;
 
 	int RegisterEditorWorkspace(HEditorWorkspace Workspace)
 	{
 		GWorkspaces.push_back(std::move(Workspace));
 		return (int)GWorkspaces.size() - 1;
+	}
+
+	void RegisterEditorAction(HEditorAction Action)
+	{
+		GGlobalActions.push_back(std::move(Action));
 	}
 
 	void QueueWorkspaceFocus(HEditorState& Editor, int Workspace)
@@ -137,6 +143,63 @@ namespace Columbus
 		Types.Label = ICON_FA_LIST " Types";
 		Types.Draw  = [](HEditorState&, EngineWorld&) { DrawTypesWorkspace(); };
 		RegisterEditorWorkspace(std::move(Types));
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Actions and shortcuts
+
+	std::string GetShortcutText(const HEditorShortcut& Shortcut)
+	{
+		std::string Text;
+		if (Shortcut.Modifiers & ShortcutCtrl)  Text += "Ctrl+";
+		if (Shortcut.Modifiers & ShortcutShift) Text += "Shift+";
+		if (Shortcut.Modifiers & ShortcutAlt)   Text += "Alt+";
+
+		const char* KeyName = SDL_GetKeyName((SDL_Keycode)Shortcut.Key);
+		Text += (KeyName && KeyName[0]) ? KeyName : "?";
+		return Text;
+	}
+
+	static bool CanExecuteAction(HEditorAction& Action, HEditorState& Editor, EngineWorld& World)
+	{
+		return Action.Execute && (!Action.CanExecute || Action.CanExecute(Editor, World));
+	}
+
+	// Runs the action bound to a key press. Returns whether an action took the key, which it does even
+	// when it cannot run now, so that the key does not reach a lower-priority action.
+	static bool RunActionShortcut(std::vector<HEditorAction>& Actions, HEditorState& Editor, EngineWorld& World, const SDL_KeyboardEvent& Key)
+	{
+		const u16 Mods = Key.keysym.mod;
+		const u8 Pressed = ((Mods & KMOD_CTRL) ? ShortcutCtrl : 0) | ((Mods & KMOD_SHIFT) ? ShortcutShift : 0) | ((Mods & KMOD_ALT) ? ShortcutAlt : 0);
+
+		for (HEditorAction& Action : Actions)
+		{
+			const bool bBound = std::any_of(Action.Shortcuts.begin(), Action.Shortcuts.end(), [&](const HEditorShortcut& Shortcut)
+			{
+				return Shortcut.Key == (i32)Key.keysym.sym && Shortcut.Modifiers == Pressed;
+			});
+			if (!bBound)
+				continue;
+
+			if (Action.Scope == EEditorShortcutScope::Viewport && !Editor.bViewportFocused)
+				continue;
+
+			if ((!Key.repeat || Action.bRepeat) && CanExecuteAction(Action, Editor, World))
+				Action.Execute(Editor, World);
+			return true;
+		}
+
+		return false;
+	}
+
+	// The active workspace's actions first, then global ones. Text fields keep their own keys.
+	static bool RunEditorShortcut(HEditorState& Editor, EngineWorld& World, const SDL_Event& Event)
+	{
+		if (Event.type != SDL_KEYDOWN || ImGui::GetIO().WantTextInput)
+			return false;
+
+		return RunActionShortcut(GWorkspaces[Editor.ActiveWorkspace].Actions, Editor, World, Event.key)
+			|| RunActionShortcut(GGlobalActions, Editor, World, Event.key);
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -357,7 +420,7 @@ namespace Columbus
 			ImGui::EndMainMenuBar();
 		}
 
-		// Project and level files. Level items act on GCurrentProject's world directly.
+		// Projects and level import. The level editor appends its New/Open/Save Level actions.
 		static void DrawFileMenu()
 		{
 			if (ImGui::BeginMainMenuBar())
@@ -460,72 +523,6 @@ namespace Columbus
 								return false;
 							});
 						}
-
-						ImGui::Spacing();
-						if (ImGui::MenuItem("New Level"))
-						{
-							GCurrentProject->World->ClearWorld();
-							CloseCurrentLevelDocument();
-						}
-
-						ImGui::Spacing();
-						if (ImGui::MenuItem("Open Level..."))
-						{
-							char* path = nullptr;
-							if (NFD_OpenDialog("clvl", NULL, &path) == NFD_OKAY)
-							{
-								GCurrentProject->World->ClearWorld();
-								CloseCurrentLevelDocument();
-								HLevel* level = GCurrentProject->World->LoadLevelCLVL(path);
-								if (level != nullptr)
-								{
-									SetCurrentLevelDocument(level, path);
-									GCurrentProject->World->AddLevel(level);
-									if (level->InstanceTemplate != nullptr)
-									{
-										level->InstanceTemplate->World = GCurrentProject->World;
-										GCurrentProject->World->ResolveThingThingReferences(level->InstanceTemplate);
-									}
-								}
-							}
-						}
-
-						ImGui::Spacing();
-						if (ImGui::MenuItem("Save Level"))
-						{
-							if (!GCurrentProject || !GCurrentProject->World)
-							{
-								Log::Error("Can't save the level, no project is loaded or world doesn't exist");
-							}
-
-							if (GCurrentProject && GCurrentProject->World)
-							{
-								if (GCurrentLevelPath.empty())
-								{
-									std::filesystem::path LevelsDefaultPath = std::filesystem::path(GCurrentProject->BasePath + "/Data/Levels/");
-
-									char* Path = NULL;
-									nfdresult_t result = NFD_SaveDialog("clvl", LevelsDefaultPath.make_preferred().string().c_str(), (char**)&Path);
-									if (result == NFD_OKAY)
-									{
-										std::string PathStr = Path;
-										if (!PathStr.ends_with(".clvl"))
-										{
-											PathStr += ".clvl";
-										}
-
-										GCurrentLevelPath = PathStr;
-										HLevel* LevelDocument = EnsureCurrentLevelDocument();
-										GCurrentProject->World->SaveWorldLevel(PathStr.c_str(), LevelDocument->LightingData, LevelDocument);
-									}
-								}
-								else
-								{
-									HLevel* LevelDocument = EnsureCurrentLevelDocument();
-									GCurrentProject->World->SaveWorldLevel(GCurrentLevelPath.c_str(), LevelDocument->LightingData, LevelDocument);
-								}
-							}
-						}
 					}
 
 					ImGui::Spacing();
@@ -567,6 +564,37 @@ namespace Columbus
 			ImGui::End();
 
 			ImGui::PopStyleVar(3);
+		}
+
+		// Global actions, then the active workspace's, appended to their menus in registration order.
+		static void DrawActionMenus(HEditorState& Editor, EngineWorld& World)
+		{
+			if (!ImGui::BeginMainMenuBar())
+				return;
+
+			auto DrawActions = [&](std::vector<HEditorAction>& Actions)
+			{
+				for (HEditorAction& Action : Actions)
+				{
+					if (Action.Menu.empty() || !ImGui::BeginMenu(Action.Menu.c_str()))
+						continue;
+
+					if (Action.bSeparatorBefore)
+						ImGui::Separator();
+
+					const std::string Label = Action.Label ? Action.Label(Editor, World) : Action.Name;
+					const std::string Shortcut = Action.Shortcuts.empty() ? std::string() : GetShortcutText(Action.Shortcuts.front());
+					const bool bEnabled = CanExecuteAction(Action, Editor, World);
+					if (ImGui::MenuItem(Label.c_str(), Shortcut.empty() ? nullptr : Shortcut.c_str(), false, bEnabled))
+						Action.Execute(Editor, World);
+
+					ImGui::EndMenu();
+				}
+			};
+
+			DrawActions(GGlobalActions);
+			DrawActions(GWorkspaces[Editor.ActiveWorkspace].Actions);
+			ImGui::EndMainMenuBar();
 		}
 
 		static void DrawToolsMenu(HEditorState& Editor)
@@ -1107,7 +1135,8 @@ namespace Columbus
 							bWindowSizeChanged = true;
 					}
 
-					if (HEditorWorkspace& Active = GWorkspaces[Editor.ActiveWorkspace]; Active.ProcessEvent)
+					const bool bShortcutTaken = RunEditorShortcut(Editor, World, event);
+					if (HEditorWorkspace& Active = GWorkspaces[Editor.ActiveWorkspace]; Active.ProcessEvent && !bShortcutTaken)
 						Active.ProcessEvent(Editor, World, event);
 
 					if (event.type == SDL_MOUSEMOTION) {
@@ -1202,8 +1231,10 @@ namespace Columbus
 					EditorUI::DrawToolbarIcon(WindowFrame);
 					EditorUI::UpdateWorkspaceBarLayout();
 					EditorUI::DrawMainLayout();
+					EditorUI::DrawActionMenus(Editor, World);
 					EditorUI::DrawToolsMenu(Editor);
 					EditorUI::DrawWindowFrame(Window.Window, WindowFrame);
+					Editor.bViewportFocused = false; // the active workspace sets it while drawing
 					DrawEditorUI(World, Editor);
 					if (Editor.bShowLoadedAssets)
 						ShowLoadedAssets(&Editor.bShowLoadedAssets);

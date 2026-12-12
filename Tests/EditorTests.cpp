@@ -1,0 +1,347 @@
+#include "TestFramework.h"
+
+#include "Core/Reflection.h"
+#include "Editor/EditorUndo.h"
+#include "Graphics/World.h"
+#include "Scene/Project.h"
+
+#include <filesystem>
+
+using namespace Columbus;
+using Testing::GetTestWorld;
+
+// Editor undo: the history's bookkeeping and edit grouping (Undo, no GPU), and restoring things and
+// level settings through a real editor world (UndoWorld).
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Test types
+
+class AUndoTestThing : public AThing
+{
+	CREFLECT_BODY_STRUCT_VIRTUAL(AThing);
+	using Super = AThing;
+public:
+	int Value = 0;
+	std::vector<int> Values;
+	ThingRef<ALight> Target;
+};
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(AUndoTestThing, AThing, 1, "D46D92E3-9565-425B-9643-E827763E64D3");
+
+CREFLECT_DEFINE_VIRTUAL(AUndoTestThing);
+CREFLECT_STRUCT_BEGIN(AUndoTestThing, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD(int, Value, "")
+	CREFLECT_STRUCT_FIELD_ARRAY(int, Values, "")
+	CREFLECT_STRUCT_FIELD_THINGREF(ALight, Target, "")
+CREFLECT_STRUCT_END()
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// History
+
+static HUndoTransaction MakeStep(const char* Name, u64 Key, std::optional<std::string> Before, std::optional<std::string> After)
+{
+	return HUndoTransaction{ Name, { HUndoChange{ Key, std::move(Before), std::move(After) } } };
+}
+
+TEST_CASE(Undo, HistoryUndoRedo)
+{
+	HUndoHistory History;
+	CHECK(!History.CanUndo() && !History.CanRedo());
+
+	REQUIRE(History.Push(MakeStep("A", 1, "a0", "a1")));
+	REQUIRE(History.Push(MakeStep("B", 2, std::nullopt, "b1")));
+	CHECK(History.GetUndoName() == "B");
+
+	const HUndoTransaction* Undone = History.Undo();
+	REQUIRE(Undone != nullptr);
+	CHECK(Undone->Name == "B" && Undone->Changes.size() == 1 && !Undone->Changes[0].Before);
+	CHECK(History.GetUndoName() == "A" && History.GetRedoName() == "B");
+
+	const HUndoTransaction* Redone = History.Redo();
+	REQUIRE(Redone != nullptr);
+	CHECK(Redone->Name == "B" && !History.CanRedo());
+
+	History.Undo();
+	REQUIRE(History.Push(MakeStep("C", 3, "c0", "c1")));
+	CHECK_MSG(!History.CanRedo(), "a new step discards the redo list");
+	CHECK(History.GetUndoCount() == 2 && History.GetUndoName() == "C");
+	CHECK(History.Redo() == nullptr);
+}
+
+TEST_CASE(Undo, HistoryMergesAndDropsNoOps)
+{
+	HUndoHistory History;
+	CHECK_MSG(!History.Push(MakeStep("Nothing", 1, "same", "same")), "a change that ends where it started is not a step");
+	CHECK_MSG(!History.Push(MakeStep("Missing", 1, std::nullopt, std::nullopt)), "nothing to nothing is not a step");
+
+	HUndoTransaction Step{ "Merged", { { 1, "x0", "x1" }, { 2, "y0", "y1" }, { 1, "x1", "x2" }, { 2, "y1", "y0" } } };
+	REQUIRE(History.Push(std::move(Step)));
+
+	const HUndoTransaction* Merged = History.Undo();
+	REQUIRE(Merged != nullptr);
+	REQUIRE_MSG(Merged->Changes.size() == 1, "key 2 returned to its start and was dropped");
+	CHECK(Merged->Changes[0].Key == 1 && Merged->Changes[0].Before == "x0" && Merged->Changes[0].After == "x2");
+}
+
+TEST_CASE(Undo, HistorySavedPointAndLimit)
+{
+	HUndoHistory History;
+	CHECK(!History.HasUnsavedChanges());
+
+	History.Push(MakeStep("A", 1, "0", "1"));
+	CHECK(History.HasUnsavedChanges());
+	History.MarkSaved();
+	CHECK(!History.HasUnsavedChanges());
+
+	History.Undo();
+	CHECK_MSG(History.HasUnsavedChanges(), "undoing past the save modifies the document");
+	History.Redo();
+	CHECK_MSG(!History.HasUnsavedChanges(), "redoing back to the save is unmodified");
+
+	History.Undo();
+	History.Push(MakeStep("B", 1, "0", "2"));
+	CHECK_MSG(History.HasUnsavedChanges(), "the saved step can no longer be reached");
+
+	History.Clear();
+	CHECK(!History.HasUnsavedChanges() && !History.CanUndo());
+
+	for (int i = 0; i < (int)HUndoHistory::MaxSteps + 10; i++)
+		History.Push(MakeStep("Step", 1, std::to_string(i), std::to_string(i + 1)));
+	CHECK(History.GetUndoCount() == HUndoHistory::MaxSteps);
+}
+
+TEST_CASE(Undo, GestureOneStepPerInteraction)
+{
+	std::string State = "start";
+	const HUndoGesture::CaptureFn Capture = [&State](u64) { return std::optional<std::string>(State); };
+	HUndoGesture Gesture;
+	HUndoTransaction Step;
+
+	Gesture.Begin(7, Capture);
+	State = "dragging";
+	Gesture.MarkChanged("Move");
+	CHECK_MSG(!Gesture.End(true, Capture, Step), "no step while the interaction lasts");
+
+	Gesture.Begin(7, Capture); // pending: keeps the state from before the drag
+	State = "dropped";
+	Gesture.MarkChanged("Rotate");
+	REQUIRE(Gesture.End(false, Capture, Step));
+	CHECK_MSG(Step.Name == "Move", "the first name of the interaction names the step");
+	REQUIRE(Step.Changes.size() == 1);
+	CHECK(Step.Changes[0].Key == 7 && Step.Changes[0].Before == "start" && Step.Changes[0].After == "dropped");
+
+	Gesture.Begin(7, Capture);
+	Gesture.MarkChanged("Edit");
+	CHECK_MSG(!Gesture.End(false, Capture, Step), "an edit that changed nothing is not a step");
+
+	Gesture.Begin(std::nullopt, Capture);
+	Gesture.MarkChanged("Edit");
+	CHECK_MSG(!Gesture.IsPending(), "nothing to edit, nothing pending");
+
+	Gesture.Begin(7, Capture);
+	State = "typed";
+	Gesture.MarkChanged("Edit");
+	REQUIRE_MSG(Gesture.Flush(Capture, Step), "flushing outputs a pending edit during the interaction");
+	CHECK(Step.Changes[0].Before == "dropped" && Step.Changes[0].After == "typed");
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Level documents
+
+static ALight* AddTestLight(EngineWorld& World, const char* Name, float Energy)
+{
+	ALight* Light = new ALight();
+	Light->World = &World;
+	Light->Name = Name;
+	Light->Energy = Energy;
+	World.AddThing(Light);
+	return Light;
+}
+
+// Applies the newest step (undo) or the newest undone step (redo) to the world, as the level editor does.
+static bool ApplyNextStep(HUndoHistory& History, EngineWorld& World, HLevel& Level, bool bUndo)
+{
+	const HUndoTransaction* Step = bUndo ? History.Undo() : History.Redo();
+	if (Step == nullptr)
+		return false;
+
+	ApplyLevelUndoStep(World, Level, *Step, bUndo);
+	return true;
+}
+
+static int CountTransientThings(EngineWorld& World)
+{
+	int Count = 0;
+	for (AThing* Thing : World.AllThings)
+	{
+		if (Thing->bTransientThing)
+			Count++;
+	}
+	return Count;
+}
+
+TEST_CASE(UndoWorld, EditRestoresInPlace)
+{
+	EngineWorld& World = GetTestWorld();
+	World.ClearWorld();
+	HLevel Level;
+	Level.World = &World;
+	HUndoHistory History;
+
+	AUndoTestThing* Thing = new AUndoTestThing();
+	Thing->World = &World;
+	Thing->Name = "Undoable";
+	Thing->Value = 1;
+	Thing->Values = { 1, 2, 3 };
+	Thing->Trans.Position = Vector3(1.0f, 2.0f, 3.0f);
+	World.AddThing(Thing);
+	const u64 Guid = Thing->Guid;
+
+	const std::optional<std::string> Before = CaptureThingState(World, Guid);
+	Thing->Name = "Renamed";
+	Thing->Value = 2;
+	Thing->Values = { 4 };
+	Thing->Trans.Position = Vector3(5.0f, 6.0f, 7.0f);
+	REQUIRE(History.Push({ "Edit Undoable", { { Guid, Before, CaptureThingState(World, Guid) } } }));
+
+	Thing->bRenderStateDirty = false;
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	CHECK_MSG(World.FindThingByGuid(Guid) == Thing, "an edit is undone in place, keeping the object");
+	CHECK(Thing->Name == "Undoable" && Thing->Value == 1);
+	CHECK_MSG(Thing->Values == std::vector<int>({ 1, 2, 3 }), "arrays are replaced, not appended to");
+	CHECK(Thing->Trans.Position.X == 1.0f && Thing->Trans.Position.Y == 2.0f && Thing->Trans.Position.Z == 3.0f);
+	CHECK_MSG(Thing->bRenderStateDirty, "the thing is notified as after a Properties edit");
+
+	REQUIRE(ApplyNextStep(History, World, Level, false));
+	CHECK(Thing->Name == "Renamed" && Thing->Value == 2 && Thing->Values == std::vector<int>({ 4 }));
+	CHECK(Thing->Trans.Position.X == 5.0f && Thing->Trans.Position.Z == 7.0f);
+
+	World.ClearWorld();
+}
+
+TEST_CASE(UndoWorld, DeleteRecreatesAndRebindsReferences)
+{
+	EngineWorld& World = GetTestWorld();
+	World.ClearWorld();
+	HLevel Level;
+	Level.World = &World;
+	HUndoHistory History;
+
+	ALight* Light = AddTestLight(World, "UndoTarget", 7.0f);
+	const u64 LightGuid = Light->Guid;
+
+	AUndoTestThing* Owner = new AUndoTestThing();
+	Owner->World = &World;
+	Owner->Name = "UndoOwner";
+	Owner->Target.Guid = Light->Guid;
+	World.AddThing(Owner);
+	REQUIRE_MSG(Owner->Target.Thing == Light, "the reference resolves when its owner is added");
+
+	const std::optional<std::string> Before = CaptureThingState(World, LightGuid);
+	World.DeleteThing(Light->StableId);
+	World.RefreshThingReferences();
+	CHECK_MSG(Owner->Target.Thing == nullptr, "references to a deleted thing are cleared");
+	REQUIRE(History.Push({ "Delete UndoTarget", { { LightGuid, Before, std::nullopt } } }));
+
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	ALight* Restored = World.FindThingByGuid<ALight>(LightGuid);
+	REQUIRE_MSG(Restored != nullptr, "undoing a delete recreates the thing under its GUID");
+	CHECK(Restored->Name == "UndoTarget" && Restored->Energy == 7.0f);
+	CHECK_MSG(Owner->Target.Thing == Restored, "references follow the recreated thing");
+
+	REQUIRE(ApplyNextStep(History, World, Level, false));
+	CHECK(World.FindThingByGuid(LightGuid) == nullptr);
+	CHECK(Owner->Target.Thing == nullptr);
+
+	World.ClearWorld();
+}
+
+TEST_CASE(UndoWorld, CreateUndoRedo)
+{
+	EngineWorld& World = GetTestWorld();
+	World.ClearWorld();
+	HLevel Level;
+	Level.World = &World;
+	HUndoHistory History;
+
+	ALight* Light = AddTestLight(World, "UndoCreated", 3.0f);
+	const u64 Guid = Light->Guid;
+	REQUIRE(History.Push({ "Create UndoCreated", { { Guid, std::nullopt, CaptureThingState(World, Guid) } } }));
+
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	CHECK(World.FindThingByGuid(Guid) == nullptr && World.AllThings.Size() == 0);
+
+	REQUIRE(ApplyNextStep(History, World, Level, false));
+	ALight* Recreated = World.FindThingByGuid<ALight>(Guid);
+	REQUIRE(Recreated != nullptr);
+	CHECK(Recreated->Name == "UndoCreated" && Recreated->Energy == 3.0f);
+
+	World.ClearWorld();
+}
+
+TEST_CASE(UndoWorld, PrefabInstanceDeleteUndo)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+	HLevel Level;
+	Level.World = &World;
+	HUndoHistory History;
+
+	const std::filesystem::path Directory = std::filesystem::path(GCurrentProject->DataPath) / "UndoTests";
+	std::filesystem::create_directories(Directory);
+	AddTestLight(World, "UndoPrefabLight", 5.0f);
+	World.SaveWorldLevel((Directory / "undo_prefab.clvl").string().c_str());
+	World.ClearWorld();
+
+	ALevelThing* Instance = World.AddLevelInstance(AssetRef<HLevel>("UndoTests/undo_prefab.clvl"));
+	REQUIRE(Instance != nullptr);
+	Instance->Name = "UndoPrefab";
+	Instance->Trans.Position = Vector3(4.0f, 0.0f, 0.0f);
+	Instance->Trans.Update();
+	Instance->OnUpdateRenderState();
+	REQUIRE_MSG(World.AllThings.Size() == 2 && CountTransientThings(World) == 1, "a placed prefab is its root and one transient child");
+	const u64 Guid = Instance->Guid;
+
+	const std::optional<std::string> Before = CaptureThingState(World, Guid);
+	World.DeleteThing(Instance->StableId);
+	REQUIRE_MSG(World.AllThings.Size() == 0, "deleting the root deletes its children");
+	REQUIRE(History.Push({ "Delete UndoPrefab", { { Guid, Before, std::nullopt } } }));
+
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	ALevelThing* Restored = World.FindThingByGuid<ALevelThing>(Guid);
+	REQUIRE_MSG(Restored != nullptr, "undo recreates the prefab instance under its GUID");
+	CHECK(Restored->Name == "UndoPrefab" && Restored->Trans.Position.X == 4.0f);
+	CHECK(Restored->LevelAsset.Path == "UndoTests/undo_prefab.clvl");
+	CHECK_MSG(World.AllThings.Size() == 2 && CountTransientThings(World) == 1, "the prefab's children are instantiated again");
+
+	REQUIRE(ApplyNextStep(History, World, Level, false));
+	CHECK(World.AllThings.Size() == 0);
+
+	World.ClearWorld();
+}
+
+TEST_CASE(UndoWorld, LevelSettingsUndoRedo)
+{
+	EngineWorld& World = GetTestWorld();
+	HLevel Level;
+	Level.World = &World;
+	HUndoHistory History;
+	Level.Lightmaps.TexelsPerMetre = 8.0f;
+
+	const std::string Before = CaptureLevelSettingsState(Level);
+	Level.Lightmaps.TexelsPerMetre = 32.0f;
+	Level.InstanceTemplate = new ALevelThing();
+	Level.InstanceTemplate->World = &World;
+	Level.InstanceTemplate->Name = "UndoRoot";
+	REQUIRE(History.Push({ "Edit Level Settings", { { LevelSettingsUndoKey, Before, CaptureLevelSettingsState(Level) } } }));
+
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	CHECK(Level.Lightmaps.TexelsPerMetre == 8.0f);
+	CHECK_MSG(Level.InstanceTemplate == nullptr, "undo removes a template the edit created");
+
+	REQUIRE(ApplyNextStep(History, World, Level, false));
+	CHECK(Level.Lightmaps.TexelsPerMetre == 32.0f);
+	REQUIRE(Level.InstanceTemplate != nullptr);
+	CHECK(Level.InstanceTemplate->Name == "UndoRoot" && Level.InstanceTemplate->GetTypeVirtual() == Reflection::FindStruct<ALevelThing>());
+}
