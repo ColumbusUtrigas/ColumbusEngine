@@ -62,7 +62,6 @@ if(LINUX)
 elseif(WIN32)
 	add_dir_to_target(${TARGET} Core/Windows)
 endif()
-add_dir_to_target_recurse(${TARGET} Editor)
 
 add_dir_to_target(${TARGET} Graphics)
 add_dir_to_target(${TARGET} Graphics/Vulkan)
@@ -120,6 +119,24 @@ add_subdirectory(Shaders)
 add_dependencies(Shaders ShaderCompiler)
 # Deploy shaders for the active configuration whenever an engine consumer is built.
 add_dependencies(ColumbusEngine Shaders)
+
+########## COLUMBUS EDITOR ############
+# The editor application as a library: shell and main loop, level and asset editors, panels and the
+# --cli commands. A game's editor executable links it, registers its own workspaces and debug
+# drawers, then calls RunEditorCLI / RunEditor (see Editor/EditorShell.h).
+add_library(ColumbusEditor STATIC)
+set_target_properties(ColumbusEditor PROPERTIES
+	CXX_STANDARD 20
+	CXX_STANDARD_REQUIRED YES
+	CXX_EXTENSIONS NO
+	FOLDER "Engine"
+)
+add_dir_to_target(ColumbusEditor Editor)
+target_link_libraries(ColumbusEditor PUBLIC ColumbusEngine)
+if (WIN32)
+	target_link_libraries(ColumbusEditor PUBLIC dwmapi) # editor window frame
+endif()
+target_include_engine_directories(ColumbusEditor)
 
 # Engine regression tests: one executable, one CTest test per suite (see Tests/TestFramework.h).
 # Build and run everything with the RunEngineTests target, or build EngineTests and run

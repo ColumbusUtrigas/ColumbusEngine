@@ -1,0 +1,145 @@
+#pragma once
+
+// ColumbusEditor: the editor application as a library (target ColumbusEditor, folder Editor).
+// A game's editor executable registers extensions, then hands over to the CLI or the editor:
+//
+//   RegisterDefaultEditorExtensions();   // level editor, asset editors, Types, built-in debug drawers
+//   RegisterEditorWorkspace(...);        // game workspaces (tabs)
+//   RegisterEditorDebugDrawer<T>(...);   // game debug drawers (LevelEditor.h)
+//   if (auto Code = RunEditorCLI(argc, argv)) return *Code;
+//   return RunEditor(argc, argv, Config);
+
+#include "Core/Core.h"
+#include "Core/Reflection.h"
+#include "Lib/FontAwesome/FontAwesome.h"
+#include "Graphics/World.h"
+
+#include "Lib/imgui/imgui.h"
+
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+union SDL_Event;
+
+namespace Columbus
+{
+	class RenderGraph;
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Window names
+
+	// Stable ImGui identifiers: saved layouts and focus requests refer to these.
+	namespace EditorUI
+	{
+		inline constexpr const char* WorkspaceWindow       = ICON_FA_TH_LARGE " Workspace##EditorWorkspace";
+		inline constexpr const char* ContentWindow         = "EditorContent##EditorContent";
+
+		inline constexpr const char* ViewportWindow        = ICON_FA_EYE " Viewport##EditorViewport";
+		inline constexpr const char* ThingsWindow          = ICON_FA_SITEMAP " Things##EditorThings";
+		inline constexpr const char* PropertiesWindow      = ICON_FA_SLIDERS_H " Properties##EditorProperties";
+		inline constexpr const char* LevelPropertiesWindow = ICON_FA_LAYER_GROUP " Level##EditorLevelProperties";
+		inline constexpr const char* AssetsWindow          = ICON_FA_FOLDER_OPEN " Assets##EditorAssets";
+		inline constexpr const char* LogWindow             = ICON_FA_LIST " Log##EditorLog";
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Editor state
+
+	// Frame, input and window state owned by the shell and passed to every workspace callback.
+	// Workspaces keep their own state (the level editor's camera and selection included).
+	struct HEditorState
+	{
+		float DeltaTime = 0.0f;
+		float EditorTime = 0.0f;
+		u64 VramUsageBytes = 0;
+
+		// Mouse input of the current frame
+		Vector2 MouseMotion;
+		bool LeftClicked = false;
+		bool LeftReleased = false;
+		bool bLeftMouseDown = false;
+		float LeftMouseDragPixels = 0.0f;
+
+		// Tools menu windows
+		bool bShowLoadedAssets = false;
+		bool bShowStats = false;
+		bool bShowRenderGraphViz = false;
+
+		bool bUiThemeApplied = false;
+		bool bMainDockBuilt = false;
+
+		int ActiveWorkspace = 0;
+		std::string PendingFocusWindow;
+	};
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Workspaces
+
+	// A tab of the workspace bar. Every callback is optional.
+	struct HEditorWorkspace
+	{
+		using Callback = std::function<void(HEditorState&, EngineWorld&)>;
+		using RenderGraphCallback = std::function<void(HEditorState&, EngineWorld&, RenderGraph&)>;
+
+		const char* Label       = "";                     // tab label, including its icon
+		const char* FocusWindow = EditorUI::ContentWindow; // focused when the workspace is opened
+
+		std::vector<const Reflection::Struct*> AssetTypes; // asset types opened by OpenAsset
+
+		Callback Update;       // every frame while active, before rendering
+		Callback UpdateAlways; // every frame
+		Callback Draw;         // body of the content window
+		Callback DrawWindows;  // windows docked into the workspace's dockspace, after the content window
+		Callback Destroy;      // at shutdown, while the device is alive
+
+		// Every polled event while active, after ImGui has seen it.
+		std::function<void(HEditorState&, EngineWorld&, const SDL_Event&)> ProcessEvent;
+
+		// While active: passes added to the main graph before it executes, and the graph after it has
+		// executed (to fetch its output textures). The level editor renders the world here.
+		RenderGraphCallback AddRenderPasses;
+		RenderGraphCallback AfterRenderGraph;
+
+		// While active, after the main graph, for workspaces with their own graphs. Returns the semaphore to wait on next.
+		std::function<VkSemaphore(HEditorState&, EngineWorld&, VkSemaphore)> Render;
+
+		// Set to give the workspace a dockspace in the content window instead of Draw.
+		std::function<void(HEditorState&, ImGuiID DockspaceId, const ImVec2& DockspaceSize)> BuildDockLayout;
+
+		// Opens an asset of one of AssetTypes. Returns whether to switch to the workspace.
+		std::function<bool(HEditorState&, EngineWorld&, const std::string& RelativePath)> OpenAsset;
+
+		// Text at the end of the workspace bar while active, after FPS and memory.
+		std::function<std::string(HEditorState&, EngineWorld&)> StatusText;
+	};
+
+	// Workspaces appear in registration order. Returns the workspace's index.
+	int RegisterEditorWorkspace(HEditorWorkspace Workspace);
+
+	void QueueWorkspaceFocus(HEditorState& Editor, int Workspace);
+	void FocusAssetBrowser(HEditorState& Editor);
+
+	// Routes an asset to the workspace that registered its type. AssetType is detected from the file when null.
+	bool OpenAssetInEditor(HEditorState& Editor, EngineWorld& World, const std::string& RelativePath, const Reflection::Struct* AssetType = nullptr);
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Application
+
+	struct HEditorConfig
+	{
+		std::function<void(EngineWorld&)> OnStartup; // after the project is loaded, before the first frame
+	};
+
+	// The level editor, asset editors, Types workspace and built-in debug drawers.
+	void RegisterDefaultEditorExtensions();
+
+	// Opens the editor window and runs until it closes. Register extensions first.
+	int RunEditor(int argc, char** argv, const HEditorConfig& Config = {});
+
+	// Runs the --cli command in argv and returns its exit code; nullopt when there is no --cli.
+	// Register extensions first: render --overlay accepts the registered debug drawer categories.
+	std::optional<int> RunEditorCLI(int argc, char** argv);
+
+}

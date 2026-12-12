@@ -58,12 +58,8 @@ namespace Columbus::DebugUI
 
 	// Widgets and UI helpers
 
-	void DrawMainLayout();
-
-	void ShowProjectSettingsWindow();
-
-	// mutates View
-	void ShowScreenshotSaveWindow(RenderView& View);
+	// Base ImGui style, applied by Create; the editor layers its own colours on top.
+	void ApplyDarkTheme();
 
 	// TODO: find a way without external force invalidation
 	void ReleaseTextureWidget(Texture2* Texture);

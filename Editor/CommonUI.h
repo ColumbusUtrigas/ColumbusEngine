@@ -18,7 +18,6 @@ namespace Columbus::Editor
 	extern std::function<void(const std::string& Path, const Reflection::Struct* Type)> OnOpenAssetRequested;
 	extern std::function<void(const std::string& Path)> OnRevealAssetRequested;
 
-	void ApplyDarkTheme();
 	void FlagButton(const char* name, bool& enabled, const char* tooltip = NULL);
 	bool ToolButton(const char* label, int* v, int v_button, const ImVec2& size = {0,0}, const char* tooltip = NULL);
 	void ToggleButton(const char* label, bool* v, const char* tooltip = NULL);
@@ -43,8 +42,10 @@ namespace Columbus::Editor
 	// Editing of reflected objects
 
 	bool Reflection_EditObjectField(char* Object, const Reflection::Field& Field, int Depth = 0);
-	bool Reflection_EditStructContents(char* Object, const Reflection::Struct* Struct, int Depth = 0);
-	bool Reflection_EditStruct(char* Object, const Reflection::Struct* Struct);
+	// EditableFieldsFrom: when set, only fields that also exist in this (base) struct are editable;
+	// the rest are shown read-only. Used for prefab instances, whose own fields come from the template.
+	bool Reflection_EditStructContents(char* Object, const Reflection::Struct* Struct, int Depth = 0, const Reflection::Struct* EditableFieldsFrom = nullptr);
+	bool Reflection_EditStruct(char* Object, const Reflection::Struct* Struct, const Reflection::Struct* EditableFieldsFrom = nullptr);
 	template <typename T>
 	static bool Reflection_EditStruct(T& Object)
 	{
