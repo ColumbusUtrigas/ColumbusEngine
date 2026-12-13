@@ -82,8 +82,14 @@ compile_shader_hlsl(PathTrace.hlsl   RayGen:rgen,Miss:rmiss,ClosestHit:rchit SHA
 add_custom_target(Shaders DEPENDS ${SHADER_BINARIES} SOURCES ${SHADER_SOURCES})
 set_target_properties(Shaders PROPERTIES FOLDER "Engine")
 
+# Binaries of shaders that were renamed or deleted are pruned, and the target directory is mirrored
+# rather than copied over, so stale shaders never ship or load.
+string(REPLACE ";" "\n" SHADER_BINARIES_LINES "${SHADER_BINARIES}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ShaderBinaries.txt" "${SHADER_BINARIES_LINES}\n")
+
 add_custom_command(TARGET Shaders POST_BUILD
+	COMMAND ${CMAKE_COMMAND} "-DDIR=${SPIRV_OUTPUT_DIR}" "-DLIST_FILE=${CMAKE_CURRENT_BINARY_DIR}/ShaderBinaries.txt" -P "${CMAKE_CURRENT_SOURCE_DIR}/../Tools/PruneFiles.cmake"
 	COMMAND ${CMAKE_COMMAND} -E echo "Copying compiled shaders into target directory"
-	COMMAND ${CMAKE_COMMAND} -E make_directory "${BINARIES_DIR}/$<CONFIG>/PrecompiledShaders/"
+	COMMAND ${CMAKE_COMMAND} -E remove_directory "${BINARIES_DIR}/$<CONFIG>/PrecompiledShaders/"
 	COMMAND ${CMAKE_COMMAND} -E copy_directory "${BINARIES_DIR}/PrecompiledShaders/" "${BINARIES_DIR}/$<CONFIG>/PrecompiledShaders/"
 )
