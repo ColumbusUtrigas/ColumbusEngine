@@ -39,6 +39,54 @@ namespace Columbus::Editor
 	void ShowMessageBox(const char* Name, const char* Text, MessageBoxCallbacks Callbacks);
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Styled widgets (colours from DebugUI::GetTheme)
+
+	// Menu item: a slot for an icon, or a tick (bChecked) or radio dot (bRadio), the label and a
+	// right-aligned shortcut in the mono font. In a menu bar it falls back to ImGui::MenuItem.
+	bool MenuItem(const char* Icon, const char* Label, const char* Shortcut = nullptr, bool bChecked = false, bool bEnabled = true, bool bRadio = false);
+	bool BeginMenu(const char* Icon, const char* Label, bool bEnabled = true);
+	// Small uppercase heading between groups of a menu or popup.
+	void MenuSection(const char* Label);
+
+	// Two-column properties: the label in the left column (dimmed, ellipsised, aligned for the whole
+	// window); the next item fills the right column. Call before a widget with a hidden ("##") label.
+	void PropertyLabel(const char* Label, const char* Tooltip = nullptr);
+	// Collapsible section of a properties panel (Transform, Light...).
+	bool SectionHeader(const char* Label, bool bDefaultOpen = true);
+
+	// Pill toggle of a filter row: an optional coloured dot and count.
+	bool Chip(const char* Label, bool bActive, const ImVec4* DotColour = nullptr, int Count = -1);
+	// Text field with a search icon and hint. Width 0 fills the line.
+	bool SearchField(const char* Id, std::string& Text, const char* Hint = "Search", float Width = 0.0f);
+	// Square icon button (Size 0: frame height). bActive fills it with the accent.
+	bool IconButton(const char* Id, const char* Icon, const char* Tooltip = nullptr, bool bActive = false, float Size = 0.0f);
+	// Icon buttons in one rounded group; Value is the selected index.
+	bool Segmented(const char* Id, int& Value, const char* const* Icons, const char* const* Tooltips, int Count);
+	// Flat button with an icon, label and chevron that opens a popup under it. Returns whether the
+	// popup is open: then draw its contents (menu items) and call EndDropdown.
+	bool BeginDropdown(const char* Id, const char* Icon, const char* Label, const char* Tooltip = nullptr);
+	void EndDropdown();
+	// Small dimmed text (counts, hints).
+	void TextFaint(const char* Fmt, ...);
+
+	// Bold, dim title over a thin rule, for the sections of a properties panel that do not fold.
+	void SectionTitle(const char* Label);
+	// Read-only property row: the label column, then formatted text.
+	void PropertyText(const char* Label, const char* Fmt, ...);
+	// Head of an asset editor's properties column: the type icon in Colour, the file name in bold and the
+	// path faint under it. Path empty: the asset is not saved yet and UnsavedName is shown.
+	void AssetHeader(const char* Icon, const ImVec4& Colour, const std::string& Path, const char* UnsavedName);
+	// Title and hint centred in the space left in the window, for panels with nothing to show.
+	void EmptyState(const char* Title, const char* Hint = nullptr);
+
+	// Panel floating over a viewport, sized to its contents: Anchor is a screen position and Pivot the
+	// point of the panel placed there ((1, 0): its top right corner). Call EndOverlayPanel either way.
+	bool BeginOverlayPanel(const char* Id, const ImVec2& Anchor, const ImVec2& Pivot = ImVec2(0, 0));
+	void EndOverlayPanel();
+	// A thin vertical divider between groups of an overlay or toolbar row.
+	void ToolbarDivider();
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Editing of reflected objects
 
 	// Draws one field. Right-clicking it copies its value, or pastes a copied value of the same type.

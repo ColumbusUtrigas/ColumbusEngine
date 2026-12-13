@@ -1,5 +1,5 @@
 #include <Editor/CommonUI.h>
-#include "Lib/FontAwesome/FontAwesome.h"
+#include "Graphics/UIIcons.h"
 #include <Core/Reflection.h>
 #include <Core/Serialisation.h>
 #include <Core/Util.h>
@@ -17,6 +17,8 @@
 #include <Lib/nativefiledialog/src/include/nfd.h>
 
 #include <cfloat>
+#include <cstdarg>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -86,6 +88,52 @@ namespace Columbus::Editor
 		return Result;
 	}
 
+	// "ShadowDepthBias" -> "Shadow Depth Bias", "RTGIDenoise" -> "RTGI Denoise": words split at case changes.
+	static const char* GetDisplayName(const char* Name)
+	{
+		static std::unordered_map<const char*, std::string> Cache;
+		auto Found = Cache.find(Name);
+		if (Found != Cache.end())
+			return Found->second.c_str();
+
+		std::string Display;
+		const size_t Length = strlen(Name);
+		size_t First = 0;
+		// Boolean prefix: "bEmit" -> "Emit"
+		if (Length > 1 && Name[0] == 'b' && isupper((unsigned char)Name[1]))
+			First = 1;
+		for (size_t Index = First; Index < Length; Index++)
+		{
+			const char C = Name[Index];
+			if (C == '_')
+			{
+				if (!Display.empty() && Display.back() != ' ')
+					Display += ' ';
+				continue;
+			}
+			if (Index > First && isupper((unsigned char)C))
+			{
+				const char Previous = Name[Index - 1];
+				const char Next = Index + 1 < Length ? Name[Index + 1] : '\0';
+				const char AfterNext = Index + 2 < Length ? Name[Index + 2] : '\0';
+				// A plural acronym stays whole: "LightmapUVs" -> "Lightmap UVs"
+				const bool bPluralAcronym = Next == 's' && !islower((unsigned char)AfterNext);
+				if (islower((unsigned char)Previous) || isdigit((unsigned char)Previous)
+					|| (isupper((unsigned char)Previous) && islower((unsigned char)Next) && !bPluralAcronym))
+					Display += ' ';
+			}
+			Display += C;
+		}
+		return Cache.emplace(Name, std::move(Display)).first->second.c_str();
+	}
+
+	// "LightType::Point" -> "Point"
+	static const char* GetEnumValueDisplayName(const char* Name)
+	{
+		const char* Separator = strrchr(Name, ':');
+		return Separator != nullptr ? Separator + 1 : Name;
+	}
+
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Custom UI specialisations for reflected types
@@ -111,25 +159,24 @@ namespace Columbus::Editor
 	static constexpr const char* GVectorChannelLabels[] = { "X", "Y", "Z", "W" };
 	static constexpr const char* GColorChannelLabels[] = { "R", "G", "B", "A" };
 
+	static ImPlotSpec MakeCurveLineSpec(const ImVec4& Colour, float Weight, ImPlotItemFlags Flags = 0)
+	{
+		ImPlotSpec Spec;
+		Spec.LineColor = Colour;
+		Spec.LineWeight = Weight;
+		Spec.Flags = Flags;
+		return Spec;
+	}
+
 	static ImVec4 GetCurveChannelColor(int Component, bool bIsColorCurve)
 	{
-		if (bIsColorCurve)
-		{
-			switch (Component)
-			{
-				case 0: return ImVec4(0.95f, 0.35f, 0.35f, 1.0f);
-				case 1: return ImVec4(0.35f, 0.90f, 0.45f, 1.0f);
-				case 2: return ImVec4(0.35f, 0.65f, 1.0f, 1.0f);
-				default: return ImVec4(0.92f, 0.92f, 0.92f, 1.0f);
-			}
-		}
-
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
 		switch (Component)
 		{
-			case 0: return ImVec4(0.95f, 0.42f, 0.42f, 1.0f);
-			case 1: return ImVec4(0.45f, 0.88f, 0.48f, 1.0f);
-			case 2: return ImVec4(0.42f, 0.68f, 1.0f, 1.0f);
-			default: return ImVec4(0.88f, 0.82f, 0.42f, 1.0f);
+			case 0: return Theme.AxisX;
+			case 1: return Theme.AxisY;
+			case 2: return Theme.AxisZ;
+			default: return bIsColorCurve ? Theme.Text : Theme.AxisW;
 		}
 	}
 
@@ -143,53 +190,63 @@ namespace Columbus::Editor
 		return ImVec4(Value.X, Value.Y, Value.Z, Value.W);
 	}
 
+	static ImVec4 GetAxisColour(int Component)
+	{
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		switch (Component)
+		{
+			case 0: return Theme.AxisX;
+			case 1: return Theme.AxisY;
+			case 2: return Theme.AxisZ;
+			default: return Theme.AxisW;
+		}
+	}
+
+	// A float field; Color draws an axis bar on its left edge.
 	static bool DrawStyledFloatField(const char* Label, float& Value, const ImVec4* Color, bool bDragEdit)
 	{
-		if (Color)
-		{
-			const ImVec4& Tint = *Color;
-			ImGui::PushStyleColor(ImGuiCol_Text, Tint);
-			ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(Tint.x * 0.22f, Tint.y * 0.22f, Tint.z * 0.22f, 1.0f));
-			ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(Tint.x * 0.33f, Tint.y * 0.33f, Tint.z * 0.33f, 1.0f));
-			ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(Tint.x * 0.44f, Tint.y * 0.44f, Tint.z * 0.44f, 1.0f));
-		}
-
 		const bool Changed = bDragEdit
 			? ImGui::DragFloat(Label, &Value, 0.01f, 0.0f, 0.0f, "%.3f")
 			: ImGui::InputFloat(Label, &Value, 0.0f, 0.0f, "%.3f");
 
 		if (Color)
-			ImGui::PopStyleColor(4);
+		{
+			const ImVec2 Min = ImGui::GetItemRectMin();
+			const ImVec2 Max = ImGui::GetItemRectMax();
+			ImGui::GetWindowDrawList()->AddRectFilled(Min, ImVec2(Min.x + 3.0f, Max.y), ImGui::GetColorU32(*Color),
+				ImGui::GetStyle().FrameRounding, ImDrawFlags_RoundCornersLeft);
+		}
 
 		return Changed;
 	}
 
+	// The components side by side in the value column of a property row labelled Label (none when empty).
 	static bool DrawInlineFloatComponents(const char* Label, float* Values, int ComponentCount, const char* const* ComponentLabels, bool bUseChannelColours, bool bDragEdit, bool bIsColorSemantic = false)
 	{
 		bool Changed = false;
+		if (Label && Label[0] != '\0')
+			PropertyLabel(GetDisplayName(Label));
 		ImGui::PushID(Label ? Label : "InlineFloatComponents");
 
-		ImGui::PushMultiItemsWidths(ComponentCount, ImGui::CalcItemWidth());
+		const float Spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+		const float TotalWidth = ImGui::CalcItemWidth();
+		GImGui->NextItemData.HasFlags &= ~ImGuiNextItemDataFlags_HasWidth;
+		const float ComponentWidth = IM_TRUNC((TotalWidth - Spacing * (ComponentCount - 1)) / ComponentCount);
 		for (int Component = 0; Component < ComponentCount; Component++)
 		{
 			ImGui::PushID(Component);
 			if (Component > 0)
-				ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+				ImGui::SameLine(0.0f, Spacing);
 
-			ImGui::SetNextItemWidth(ImGui::CalcItemWidth());
-			const ImVec4 Color = GetCurveChannelColor(Component, bIsColorSemantic);
+			const bool bLast = Component == ComponentCount - 1;
+			ImGui::SetNextItemWidth(bLast ? TotalWidth - (ComponentWidth + Spacing) * (ComponentCount - 1) : ComponentWidth);
+			const ImVec4 Color = bIsColorSemantic ? GetCurveChannelColor(Component, true) : GetAxisColour(Component);
 			const ImVec4* ColorPtr = bUseChannelColours ? &Color : nullptr;
 			std::string ComponentId = std::string("##") + ComponentLabels[Component];
 			Changed |= DrawStyledFloatField(ComponentId.c_str(), Values[Component], ColorPtr, bDragEdit);
-			ImGui::PopItemWidth();
+			if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+				ImGui::SetTooltip("%s", ComponentLabels[Component]);
 			ImGui::PopID();
-		}
-
-		if (Label && Label[0] != '\0')
-		{
-			ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
-			ImGui::AlignTextToFramePadding();
-			ImGui::TextUnformatted(Label);
 		}
 
 		ImGui::PopID();
@@ -474,7 +531,7 @@ namespace Columbus::Editor
 
 		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
 
-		if (ImGui::Button(ICON_FA_PLUS " Add Point"))
+		if (ImGui::Button(ICON_PLUS " Add Point"))
 		{
 			GActiveCurveEditorId = EditorId;
 			State.SelectedIndex = AddCurvePoint(Curve, State.SelectedIndex);
@@ -509,7 +566,7 @@ namespace Columbus::Editor
 		ImGui::SameLine();
 		ImGui::TextDisabled("%s", GetCurveInterpolationModeLabel(Curve.Mode));
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_EXPAND " Fit"))
+		if (ImGui::Button(ICON_MAXIMIZE " Fit"))
 		{
 			GActiveCurveEditorId = EditorId;
 			FitCurvePlotView(Curve, State);
@@ -547,7 +604,7 @@ namespace Columbus::Editor
 		const ImVec2 SquareMax(HandleX + 6.0f, BarRect.Max.y + 30.0f);
 
 		const ImU32 FillColor = ImGui::ColorConvertFloat4ToU32(Color);
-		const ImU32 BorderColor = ImGui::GetColorU32(bSelected ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f) : ImVec4(0.08f, 0.08f, 0.08f, 1.0f));
+		const ImU32 BorderColor = ImGui::GetColorU32(bSelected ? DebugUI::Srgb(0xFFFFFF) : DebugUI::Srgb(0x141414));
 		const float Thickness = bSelected ? 2.0f : 1.0f;
 
 		DrawList->AddTriangleFilled(Tip, Left, Right, FillColor);
@@ -584,7 +641,7 @@ namespace Columbus::Editor
 
 		bool Changed = false;
 		ImGui::SeparatorText(Field.Name);
-		Changed |= DrawCurveEditorToolbar(ICON_FA_TRASH " Remove Point", ICON_FA_STREAM " Flat 1", Curve, State, EditorId);
+		Changed |= DrawCurveEditorToolbar(ICON_TRASH " Remove Point", ICON_MINUS " Flat 1", Curve, State, EditorId);
 		Changed |= HandleCurveDeleteShortcut(Curve, State, EditorId);
 
 		if (State.SelectedIndex >= (int)Curve.Points.size())
@@ -609,8 +666,7 @@ namespace Columbus::Editor
 			{
 				const double HighlightXs[2] = { Curve.Points[State.SelectedIndex].Key, Curve.Points[State.SelectedIndex].Key };
 				const double HighlightYs[2] = { State.PlotView.MinValue, State.PlotView.MaxValue };
-				ImPlot::SetNextLineStyle(ImVec4(1.0f, 1.0f, 1.0f, 0.18f), 1.0f);
-				ImPlot::PlotLine("##SelectedKeyLine", HighlightXs, HighlightYs, 2, ImPlotLineFlags_NoClip);
+				ImPlot::PlotLine("##SelectedKeyLine", HighlightXs, HighlightYs, 2, MakeCurveLineSpec(DebugUI::Srgb(0xFFFFFF, 0.18f), 1.0f, ImPlotLineFlags_NoClip));
 			}
 
 			for (int Component = 0; Component < ComponentCount; Component++)
@@ -625,8 +681,7 @@ namespace Columbus::Editor
 				{
 					if (Curve.Mode == EInterpolationCurveMode::Linear)
 					{
-						ImPlot::SetNextLineStyle(GetCurveChannelColor(Component, false), 2.0f);
-						ImPlot::PlotLine(GetCurveNumericChannelLabel<CurveValueType>(Component), Xs.data(), Ys.data(), (int)Curve.Points.size());
+						ImPlot::PlotLine(GetCurveNumericChannelLabel<CurveValueType>(Component), Xs.data(), Ys.data(), (int)Curve.Points.size(), MakeCurveLineSpec(GetCurveChannelColor(Component, false), 2.0f));
 					}
 					else if (Curve.Mode == EInterpolationCurveMode::Constant)
 					{
@@ -645,8 +700,7 @@ namespace Columbus::Editor
 							StepYs.push_back(Ys[PointIndex]);
 						}
 
-						ImPlot::SetNextLineStyle(GetCurveChannelColor(Component, false), 2.0f);
-						ImPlot::PlotLine(GetCurveNumericChannelLabel<CurveValueType>(Component), StepXs.data(), StepYs.data(), (int)StepXs.size());
+						ImPlot::PlotLine(GetCurveNumericChannelLabel<CurveValueType>(Component), StepXs.data(), StepYs.data(), (int)StepXs.size(), MakeCurveLineSpec(GetCurveChannelColor(Component, false), 2.0f));
 					}
 					else
 					{
@@ -660,8 +714,7 @@ namespace Columbus::Editor
 							SampleYs[SampleIndex] = GetCurveValueComponent(Curve.Interpolate(T), Component);
 						}
 
-						ImPlot::SetNextLineStyle(GetCurveChannelColor(Component, false), 2.0f);
-						ImPlot::PlotLine(GetCurveNumericChannelLabel<CurveValueType>(Component), SampleXs.data(), SampleYs.data(), SampleCount);
+						ImPlot::PlotLine(GetCurveNumericChannelLabel<CurveValueType>(Component), SampleXs.data(), SampleYs.data(), SampleCount, MakeCurveLineSpec(GetCurveChannelColor(Component, false), 2.0f));
 					}
 				}
 
@@ -778,7 +831,7 @@ namespace Columbus::Editor
 
 		bool Changed = false;
 		ImGui::SeparatorText(Field.Name);
-		Changed |= DrawCurveEditorToolbar(ICON_FA_TRASH " Remove Stop", ICON_FA_STREAM " Flat 1", Curve, State, EditorId);
+		Changed |= DrawCurveEditorToolbar(ICON_TRASH " Remove Stop", ICON_MINUS " Flat 1", Curve, State, EditorId);
 		Changed |= HandleCurveDeleteShortcut(Curve, State, EditorId);
 
 		const float Width = ImGui::GetContentRegionAvail().x;
@@ -806,7 +859,7 @@ namespace Columbus::Editor
 				ImGui::ColorConvertFloat4ToU32(C0));
 		}
 
-		DrawList->AddRect(BarRect.Min, BarRect.Max, ImGui::GetColorU32(ImVec4(0.25f, 0.25f, 0.25f, 1.0f)), 6.0f, 0, 1.5f);
+		DrawList->AddRect(BarRect.Min, BarRect.Max, ImGui::GetColorU32(DebugUI::Srgb(0x404040)), 6.0f, 0, 1.5f);
 
 		const bool bCanvasHovered = ImGui::IsItemHovered();
 		if (bCanvasHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
@@ -929,12 +982,7 @@ namespace Columbus::Editor
 
 	bool ImGui_EditVector2(char* Object, const Reflection::Field& Field, int Depth)
 	{
-		auto Meta = ParseFieldMetadata(Field.Meta);
-
-		if (Meta.UseChannelColours)
-			return DrawInlineFloatComponents(Field.Name, (float*)Object, 2, GVectorChannelLabels, true, true);
-
-		return DrawInlineFloatComponents(Field.Name, (float*)Object, 2, GVectorChannelLabels, false, true);
+		return DrawInlineFloatComponents(Field.Name, (float*)Object, 2, GVectorChannelLabels, true, true);
 	}
 
 	bool ImGui_EditVector3(char* Object, const Reflection::Field& Field, int Depth)
@@ -947,13 +995,11 @@ namespace Columbus::Editor
 			if (Meta.IsHDR)
 				Flags |= ImGuiColorEditFlags_HDR;
 
-			return ImGui::ColorEdit3(Field.Name, (float*)Object, Flags);
+			PropertyLabel(GetDisplayName(Field.Name));
+			return ImGui::ColorEdit3("##value", (float*)Object, Flags);
 		}
 
-		if (Meta.UseChannelColours)
-			return DrawInlineFloatComponents(Field.Name, (float*)Object, 3, GVectorChannelLabels, true, true);
-
-		return DrawInlineFloatComponents(Field.Name, (float*)Object, 3, GVectorChannelLabels, false, true);
+		return DrawInlineFloatComponents(Field.Name, (float*)Object, 3, GVectorChannelLabels, true, true);
 	}
 
 	bool ImGui_EditVector4(char* Object, const Reflection::Field& Field, int Depth)
@@ -966,13 +1012,11 @@ namespace Columbus::Editor
 			if (Meta.IsHDR)
 				Flags |= ImGuiColorEditFlags_HDR;
 
-			return ImGui::ColorEdit4(Field.Name, (float*)Object, Flags);
+			PropertyLabel(GetDisplayName(Field.Name));
+			return ImGui::ColorEdit4("##value", (float*)Object, Flags);
 		}
 
-		if (Meta.UseChannelColours)
-			return DrawInlineFloatComponents(Field.Name, (float*)Object, 4, GVectorChannelLabels, true, true);
-
-		return DrawInlineFloatComponents(Field.Name, (float*)Object, 4, GVectorChannelLabels, false, true);
+		return DrawInlineFloatComponents(Field.Name, (float*)Object, 4, GVectorChannelLabels, true, true);
 	}
 
 	bool ImGui_EditQuaternion(char* Object, const Reflection::Field& Field, int Depth)
@@ -1049,9 +1093,9 @@ namespace Columbus::Editor
 
 		ImU32 col_bg;
 		if (ImGui::IsItemHovered())
-			col_bg = ImGui::GetColorU32(ImLerp(ImVec4(0.78f, 0.78f, 0.78f, 1.0f), ImVec4(0.64f, 0.83f, 0.34f, 1.0f), t));
+			col_bg = ImGui::GetColorU32(ImLerp(DebugUI::Srgb(0xC7C7C7), DebugUI::Srgb(0xA3D457), t));
 		else
-			col_bg = ImGui::GetColorU32(ImLerp(ImVec4(0.85f, 0.85f, 0.85f, 1.0f), ImVec4(0.56f, 0.83f, 0.26f, 1.0f), t));
+			col_bg = ImGui::GetColorU32(ImLerp(DebugUI::Srgb(0xD9D9D9), DebugUI::Srgb(0x8FD442), t));
 
 		draw_list->AddRectFilled(p, ImVec2(p.x + width, p.y + height), col_bg, height * 0.5f);
 		draw_list->AddCircleFilled(ImVec2(p.x + radius + t * (width - radius * 2.0f), p.y + radius), radius - 1.5f, IM_COL32(255, 255, 255, 255));
@@ -1074,18 +1118,18 @@ namespace Columbus::Editor
 	{
 		std::string e = str_tolower(ext);
 
-		if (e == "bmp" || e == "jpg" || e == "jpeg" || e == "png" || e == "tga" || e == "tif" || e == "tiff") return ICON_FA_FILE_IMAGE;
-		if (e == "wav" || e == "mp3" || e == "ogg") return ICON_FA_MUSIC;
-		if (e == "json" || e == "glsl" || e == "hlsl" || e == "csl") return ICON_FA_CODE;
-		if (e == "hdr" || e == "exr") return ICON_FA_FILE_IMAGE;
-		if (e == "scene") return ICON_FA_STRIKETHROUGH;
-		if (e == "lig") return ICON_FA_LIGHTBULB;
-		if (e == "mat") return ICON_FA_CIRCLE;
-		if (e == "par") return ICON_FA_CERTIFICATE;
-		if (e == "cmf" || e == "obj" || e == "dae" || e == "fbx") return ICON_FA_CUBE;
-		if (e == "ttf") return ICON_FA_FONT;
+		if (e == "bmp" || e == "jpg" || e == "jpeg" || e == "png" || e == "tga" || e == "tif" || e == "tiff") return ICON_IMAGE;
+		if (e == "wav" || e == "mp3" || e == "ogg") return ICON_MUSIC;
+		if (e == "json" || e == "glsl" || e == "hlsl" || e == "csl") return ICON_BRACES;
+		if (e == "hdr" || e == "exr") return ICON_IMAGE;
+		if (e == "scene") return ICON_FILE_TEXT;
+		if (e == "lig") return ICON_LIGHTBULB;
+		if (e == "mat") return ICON_CIRCLE;
+		if (e == "par") return ICON_SPARKLES;
+		if (e == "cmf" || e == "obj" || e == "dae" || e == "fbx") return ICON_BOX;
+		if (e == "ttf") return ICON_TYPE;
 
-		return ICON_FA_FILE;
+		return ICON_FILE;
 	}
 
 	struct InternalModalWindow
@@ -1182,19 +1226,500 @@ namespace Columbus::Editor
 
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
-	// Editing of reflected objects
+	// Styled widgets
 
-	static bool DrawSquareIconButton(const char* Id, const char* Icon, const char* Tooltip, float Size)
+	static ImU32 ThemeU32(const ImVec4& Colour, float AlphaScale = 1.0f)
 	{
-		bool Pressed = ImGui::Button(Id, ImVec2(Size, 0.0f));
-		ImRect Rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
-		ImGui::RenderTextClipped(Rect.Min, Rect.Max, Icon, nullptr, nullptr, ImVec2(0.5f, 0.5f));
-		if (Tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-		{
-			ImGui::SetTooltip("%s", Tooltip);
-		}
-		return Pressed;
+		return ImGui::GetColorU32(ImVec4(Colour.x, Colour.y, Colour.z, Colour.w * AlphaScale));
 	}
+
+	static float GetIconSlotWidth()
+	{
+		return IM_TRUNC(ImGui::GetFontSize() * 1.35f);
+	}
+
+	bool MenuItem(const char* Icon, const char* Label, const char* Shortcut, bool bChecked, bool bEnabled, bool bRadio)
+	{
+		ImGuiWindow* Window = ImGui::GetCurrentWindow();
+		if (Window->SkipItems)
+			return false;
+		if (Window->DC.LayoutType == ImGuiLayoutType_Horizontal)
+			return ImGui::MenuItem(Label, Shortcut, bChecked, bEnabled);
+
+		ImGuiContext& G = *GImGui;
+		ImGuiStyle& Style = G.Style;
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		const char* LabelEnd = ImGui::FindRenderedTextEnd(Label);
+		const ImVec2 LabelSize = ImGui::CalcTextSize(Label, LabelEnd, false);
+
+		ImFont* Mono = DebugUI::GetFont(DebugUI::EFont::Mono);
+		float ShortcutWidth = 0.0f;
+		if (Shortcut && Shortcut[0])
+		{
+			ImGui::PushFont(Mono, 0.0f);
+			ShortcutWidth = ImGui::CalcTextSize(Shortcut).x;
+			ImGui::PopFont();
+		}
+
+		const float SlotWidth = GetIconSlotWidth();
+		ImGuiMenuColumns* Columns = &Window->DC.MenuColumns;
+		const float MinWidth = Columns->DeclColumns(SlotWidth, LabelSize.x, ShortcutWidth, 0.0f);
+		const float StretchWidth = ImMax(0.0f, ImGui::GetContentRegionAvail().x - MinWidth);
+		const ImVec2 TextPos(Window->DC.CursorPos.x, Window->DC.CursorPos.y + Window->DC.CurrLineTextBaseOffset);
+
+		ImGui::PushID(Label);
+		if (!bEnabled)
+			ImGui::BeginDisabled();
+		const float BackupRounding = Style.SelectableRounding;
+		Style.SelectableRounding = Style.MenuItemRounding;
+		const ImGuiSelectableFlags Flags = (ImGuiSelectableFlags)ImGuiSelectableFlags_SelectOnRelease
+			| (ImGuiSelectableFlags)ImGuiSelectableFlags_SetNavIdOnHover | ImGuiSelectableFlags_SpanAvailWidth;
+		const bool bPressed = ImGui::Selectable("", false, Flags, ImVec2(MinWidth, LabelSize.y));
+		Style.SelectableRounding = BackupRounding;
+
+		if (G.LastItemData.StatusFlags & ImGuiItemStatusFlags_Visible)
+		{
+			ImDrawList* Draw = Window->DrawList;
+			const float FontSize = G.FontSize;
+			const ImVec2 SlotCentre(TextPos.x + Columns->OffsetIcon + SlotWidth * 0.5f, TextPos.y + FontSize * 0.5f);
+			if (Icon && Icon[0])
+			{
+				const ImVec2 IconSize = ImGui::CalcTextSize(Icon);
+				ImGui::PushStyleColor(ImGuiCol_Text, bChecked ? Theme.Accent : Theme.TextDim);
+				ImGui::RenderText(ImVec2(IM_TRUNC(SlotCentre.x - IconSize.x * 0.5f), TextPos.y), Icon);
+				ImGui::PopStyleColor();
+			}
+			else if (bChecked && bRadio)
+			{
+				Draw->AddCircleFilled(SlotCentre, FontSize * 0.2f, ThemeU32(Theme.Accent));
+			}
+			else if (bChecked)
+			{
+				const float MarkSize = FontSize * 0.8f;
+				ImGui::RenderCheckMark(Draw, ImVec2(SlotCentre.x - MarkSize * 0.5f, SlotCentre.y - MarkSize * 0.5f), ThemeU32(Theme.Accent), MarkSize);
+			}
+			else if (bRadio)
+			{
+				Draw->AddCircle(SlotCentre, FontSize * 0.22f, ThemeU32(Theme.TextFaint), 0, 1.0f);
+			}
+
+			ImGui::RenderText(ImVec2(TextPos.x + Columns->OffsetLabel, TextPos.y), Label, LabelEnd, false);
+
+			if (ShortcutWidth > 0.0f)
+			{
+				ImGui::PushFont(Mono, 0.0f);
+				ImGui::PushStyleColor(ImGuiCol_Text, Theme.TextFaint);
+				ImGui::RenderText(ImVec2(TextPos.x + Columns->OffsetShortcut + StretchWidth, TextPos.y), Shortcut, nullptr, false);
+				ImGui::PopStyleColor();
+				ImGui::PopFont();
+			}
+		}
+
+		if (!bEnabled)
+			ImGui::EndDisabled();
+		ImGui::PopID();
+		return bPressed;
+	}
+
+	bool BeginMenu(const char* Icon, const char* Label, bool bEnabled)
+	{
+		return ImGui::BeginMenuEx(Label, Icon, bEnabled);
+	}
+
+	void MenuSection(const char* Label)
+	{
+		char Upper[128];
+		size_t Length = 0;
+		for (; Label[Length] != '\0' && Length < sizeof(Upper) - 1; Length++)
+			Upper[Length] = (char)toupper((unsigned char)Label[Length]);
+		Upper[Length] = '\0';
+
+		if (ImGui::GetCursorPosY() > ImGui::GetStyle().WindowPadding.y + 1.0f)
+			ImGui::Spacing();
+		ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Bold), ImGui::GetStyle().FontSizeBase * 0.82f);
+		ImGui::PushStyleColor(ImGuiCol_Text, DebugUI::GetTheme().TextFaint);
+		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 4.0f);
+		ImGui::TextUnformatted(Upper);
+		ImGui::PopStyleColor();
+		ImGui::PopFont();
+	}
+
+	// Width kept free at the end of property rows, for buttons after the value.
+	static float GPropertyTrailingWidth = 0.0f;
+
+	void PropertyLabel(const char* Label, const char* Tooltip)
+	{
+		ImGuiWindow* Window = ImGui::GetCurrentWindow();
+		if (Window->SkipItems)
+			return;
+
+		const ImGuiStyle& Style = ImGui::GetStyle();
+		const float ContentWidth = Window->WorkRect.Max.x - Window->WorkRect.Min.x;
+		const float ValueX = Window->WorkRect.Min.x + IM_TRUNC(ImClamp(ContentWidth * 0.36f, 72.0f, 180.0f));
+		const ImVec2 Min = Window->DC.CursorPos;
+		const float LabelWidth = ImMax(24.0f, ValueX - Min.x - Style.ItemSpacing.x);
+		const float Height = ImGui::GetFrameHeight();
+
+		const char* LabelEnd = ImGui::FindRenderedTextEnd(Label);
+		const ImVec2 TextSize = ImGui::CalcTextSize(Label, LabelEnd);
+		ImGui::AlignTextToFramePadding(); // values drawn as text line up with the label
+		ImGui::Dummy(ImVec2(LabelWidth, Height));
+		const bool bTruncated = TextSize.x > LabelWidth;
+		if ((bTruncated || Tooltip) && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+		{
+			if (Tooltip)
+				ImGui::SetTooltip("%s", Tooltip);
+			else
+				ImGui::SetTooltip("%.*s", (int)(LabelEnd - Label), Label);
+		}
+
+		const ImVec2 TextMin(Min.x, Min.y + Style.FramePadding.y);
+		const ImVec2 TextMax(Min.x + LabelWidth, Min.y + Height);
+		ImGui::PushStyleColor(ImGuiCol_Text, DebugUI::GetTheme().TextDim);
+		ImGui::RenderTextEllipsis(Window->DrawList, TextMin, TextMax, TextMax.x, Label, LabelEnd, &TextSize);
+		ImGui::PopStyleColor();
+
+		ImGui::SameLine(0.0f, Style.ItemSpacing.x);
+		ImGui::SetNextItemWidth(GPropertyTrailingWidth > 0.0f ? -GPropertyTrailingWidth : -FLT_MIN);
+	}
+
+	bool SectionHeader(const char* Label, bool bDefaultOpen)
+	{
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		ImGui::PushStyleColor(ImGuiCol_Header, Theme.Header);
+		ImGui::PushStyleColor(ImGuiCol_HeaderHovered, Theme.Hover);
+		ImGui::PushStyleColor(ImGuiCol_HeaderActive, Theme.Hover);
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 5.0f));
+		ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Bold), 0.0f);
+		ImGuiTreeNodeFlags Flags = ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth;
+		if (bDefaultOpen)
+			Flags |= ImGuiTreeNodeFlags_DefaultOpen;
+		const bool bOpen = ImGui::TreeNodeEx(Label, Flags);
+		ImGui::PopFont();
+		ImGui::PopStyleVar();
+		ImGui::PopStyleColor(3);
+		return bOpen;
+	}
+
+	bool Chip(const char* Label, bool bActive, const ImVec4* DotColour, int Count)
+	{
+		ImGuiWindow* Window = ImGui::GetCurrentWindow();
+		if (Window->SkipItems)
+			return false;
+
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		const ImGuiID Id = Window->GetID(Label);
+		const char* LabelEnd = ImGui::FindRenderedTextEnd(Label);
+		const ImVec2 LabelSize = ImGui::CalcTextSize(Label, LabelEnd);
+		char CountText[16] = "";
+		if (Count >= 0)
+			ImFormatString(CountText, sizeof(CountText), "%d", Count);
+		const float CountWidth = Count >= 0 ? ImGui::CalcTextSize(CountText).x : 0.0f;
+
+		const float Padding = 9.0f;
+		const float DotSpace = DotColour ? 11.0f : 0.0f;
+		const float Height = ImGui::GetFrameHeight() - 2.0f;
+		const ImVec2 Size(Padding * 2.0f + DotSpace + LabelSize.x + (Count >= 0 ? CountWidth + 6.0f : 0.0f), Height);
+		const ImVec2 Pos = Window->DC.CursorPos;
+		const ImRect Rect(Pos, ImVec2(Pos.x + Size.x, Pos.y + Size.y));
+		ImGui::ItemSize(Size, 0.0f);
+		if (!ImGui::ItemAdd(Rect, Id))
+			return false;
+
+		bool bHovered = false, bHeld = false;
+		const bool bPressed = ImGui::ButtonBehavior(Rect, Id, &bHovered, &bHeld);
+		const ImVec4 Fill = bActive ? Theme.AccentSoft : bHovered ? Theme.Hover : Theme.Field;
+		Window->DrawList->AddRectFilled(Rect.Min, Rect.Max, ThemeU32(Fill), Height * 0.5f);
+		if (bActive)
+			Window->DrawList->AddRect(Rect.Min, Rect.Max, ThemeU32(Theme.Accent, 0.55f), Height * 0.5f);
+
+		float X = Rect.Min.x + Padding;
+		const float CentreY = (Rect.Min.y + Rect.Max.y) * 0.5f;
+		if (DotColour)
+		{
+			Window->DrawList->AddCircleFilled(ImVec2(X + 3.5f, CentreY), 3.5f, ThemeU32(*DotColour));
+			X += DotSpace;
+		}
+		const float TextY = IM_TRUNC(CentreY - LabelSize.y * 0.5f);
+		Window->DrawList->AddText(ImVec2(X, TextY), ThemeU32(bActive || bHovered ? Theme.Text : Theme.TextDim), Label, LabelEnd);
+		X += LabelSize.x + 6.0f;
+		if (Count >= 0)
+			Window->DrawList->AddText(ImVec2(X, TextY), ThemeU32(bActive ? Theme.TextDim : Theme.TextFaint), CountText);
+		ImGui::RenderNavCursor(Rect, Id);
+		return bPressed;
+	}
+
+	bool SearchField(const char* Id, std::string& Text, const char* Hint, float Width)
+	{
+		const ImGuiStyle& Style = ImGui::GetStyle();
+		const float IconWidth = ImGui::CalcTextSize(ICON_SEARCH).x;
+		ImGui::SetNextItemWidth(Width == 0.0f ? -FLT_MIN : Width);
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(Style.FramePadding.x + IconWidth + 6.0f, Style.FramePadding.y));
+		const bool bChanged = ImGui::InputTextWithHint(Id, Hint, &Text);
+		ImGui::PopStyleVar();
+
+		const ImVec2 Min = ImGui::GetItemRectMin();
+		ImGui::GetWindowDrawList()->AddText(ImVec2(Min.x + Style.FramePadding.x, Min.y + Style.FramePadding.y),
+			ThemeU32(DebugUI::GetTheme().TextFaint), ICON_SEARCH);
+		if (ImGui::IsItemActive() && ImGui::IsKeyPressed(ImGuiKey_Escape) && !Text.empty())
+		{
+			Text.clear();
+			return true;
+		}
+		return bChanged;
+	}
+
+	bool IconButton(const char* Id, const char* Icon, const char* Tooltip, bool bActive, float Size)
+	{
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		const float Side = Size > 0.0f ? Size : ImGui::GetFrameHeight();
+		ImGui::PushStyleColor(ImGuiCol_Button, bActive ? Theme.Accent : ImVec4(0, 0, 0, 0));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, bActive ? Theme.AccentHover : Theme.Hover);
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, bActive ? Theme.AccentHover : Theme.AccentSoft);
+		const bool bPressed = ImGui::Button(Id, ImVec2(Side, Side));
+		ImGui::PopStyleColor(3);
+
+		const bool bHovered = ImGui::IsItemHovered();
+		const ImVec2 Min = ImGui::GetItemRectMin();
+		const ImVec2 Max = ImGui::GetItemRectMax();
+		const ImVec2 IconSize = ImGui::CalcTextSize(Icon);
+		const ImVec4 Colour = bActive ? ImVec4(1, 1, 1, 1) : bHovered ? Theme.Text : Theme.TextDim;
+		ImGui::GetWindowDrawList()->AddText(ImVec2(IM_TRUNC((Min.x + Max.x - IconSize.x) * 0.5f), IM_TRUNC((Min.y + Max.y - IconSize.y) * 0.5f)),
+			ThemeU32(Colour), Icon);
+		if (Tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled))
+			ImGui::SetTooltip("%s", Tooltip);
+		return bPressed;
+	}
+
+	bool Segmented(const char* Id, int& Value, const char* const* Icons, const char* const* Tooltips, int Count)
+	{
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		const float Inset = 2.0f;
+		const float Side = ImGui::GetFrameHeight() - Inset * 2.0f;
+		const ImVec2 Start = ImGui::GetCursorScreenPos();
+		const ImVec2 End(Start.x + Count * Side + Inset * 2.0f, Start.y + Side + Inset * 2.0f);
+		ImGui::GetWindowDrawList()->AddRectFilled(Start, End, ThemeU32(Theme.Field), ImGui::GetStyle().FrameRounding + Inset);
+
+		bool bChanged = false;
+		ImGui::PushID(Id);
+		ImGui::BeginGroup();
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+		ImGui::SetCursorScreenPos(ImVec2(Start.x + Inset, Start.y + Inset));
+		for (int Index = 0; Index < Count; Index++)
+		{
+			if (Index > 0)
+				ImGui::SameLine();
+			ImGui::PushID(Index);
+			if (IconButton("##Segment", Icons[Index], Tooltips ? Tooltips[Index] : nullptr, Value == Index, Side) && Value != Index)
+			{
+				Value = Index;
+				bChanged = true;
+			}
+			ImGui::PopID();
+		}
+		ImGui::PopStyleVar();
+		ImGui::SetCursorScreenPos(Start);
+		ImGui::Dummy(ImVec2(End.x - Start.x, End.y - Start.y));
+		ImGui::EndGroup();
+		ImGui::PopID();
+		return bChanged;
+	}
+
+	bool BeginDropdown(const char* Id, const char* Icon, const char* Label, const char* Tooltip)
+	{
+		ImGuiWindow* Window = ImGui::GetCurrentWindow();
+		if (Window->SkipItems)
+			return false;
+
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		const ImGuiStyle& Style = ImGui::GetStyle();
+		ImGui::PushID(Id);
+		const ImGuiID ButtonId = Window->GetID("##Button");
+		const ImGuiID PopupId = Window->GetID("##Dropdown");
+
+		const float IconWidth = Icon && Icon[0] ? ImGui::CalcTextSize(Icon).x + 5.0f : 0.0f;
+		const float LabelWidth = Label && Label[0] ? ImGui::CalcTextSize(Label).x : 0.0f;
+		const float ChevronWidth = ImGui::CalcTextSize(ICON_CHEVRON_DOWN).x;
+		const float Height = ImGui::GetFrameHeight();
+		const float Width = Style.FramePadding.x * 2.0f + IconWidth + LabelWidth + (LabelWidth > 0.0f ? 4.0f : 0.0f) + ChevronWidth * 0.8f;
+		const ImVec2 Pos = Window->DC.CursorPos;
+		const ImRect Rect(Pos, ImVec2(Pos.x + Width, Pos.y + Height));
+		ImGui::ItemSize(Rect.GetSize(), Style.FramePadding.y);
+		const bool bButtonVisible = ImGui::ItemAdd(Rect, ButtonId);
+		if (bButtonVisible)
+		{
+			bool bHovered = false, bHeld = false;
+			const bool bPopupOpen = ImGui::IsPopupOpen(PopupId, ImGuiPopupFlags_None);
+			if (ImGui::ButtonBehavior(Rect, ButtonId, &bHovered, &bHeld) && !bPopupOpen)
+				ImGui::OpenPopupEx(PopupId);
+
+			if (bHovered || bHeld || bPopupOpen)
+				Window->DrawList->AddRectFilled(Rect.Min, Rect.Max, ThemeU32(bPopupOpen ? Theme.Field : Theme.Hover), Style.FrameRounding);
+
+			float X = Rect.Min.x + Style.FramePadding.x;
+			const float TextY = Rect.Min.y + Style.FramePadding.y;
+			if (IconWidth > 0.0f)
+			{
+				Window->DrawList->AddText(ImVec2(X, TextY), ThemeU32(Theme.TextDim), Icon);
+				X += IconWidth;
+			}
+			if (LabelWidth > 0.0f)
+			{
+				Window->DrawList->AddText(ImVec2(X, TextY), ThemeU32(Theme.Text), Label);
+				X += LabelWidth + 4.0f;
+			}
+			ImGui::PushFont(nullptr, Style.FontSizeBase * 0.8f);
+			Window->DrawList->AddText(ImVec2(X, TextY + Style.FontSizeBase * 0.12f), ThemeU32(Theme.TextFaint), ICON_CHEVRON_DOWN);
+			ImGui::PopFont();
+			if (Tooltip && !bPopupOpen && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+				ImGui::SetTooltip("%s", Tooltip);
+		}
+		// The popup is a window of its own: leave the button's ID scope first.
+		ImGui::PopID();
+		if (!bButtonVisible)
+			return false;
+
+		ImGui::SetNextWindowPos(ImVec2(Rect.Min.x, Rect.Max.y + 4.0f), ImGuiCond_Appearing);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
+		ImGui::PushStyleColor(ImGuiCol_Border, Theme.PopupBorder);
+		const bool bOpen = ImGui::BeginPopupEx(PopupId, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings);
+		ImGui::PopStyleColor();
+		ImGui::PopStyleVar();
+		if (bOpen)
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 7.0f));
+		return bOpen;
+	}
+
+	void EndDropdown()
+	{
+		ImGui::PopStyleVar();
+		ImGui::EndPopup();
+	}
+
+	void TextFaint(const char* Fmt, ...)
+	{
+		va_list Args;
+		va_start(Args, Fmt);
+		ImGui::PushStyleColor(ImGuiCol_Text, DebugUI::GetTheme().TextFaint);
+		ImGui::TextV(Fmt, Args);
+		ImGui::PopStyleColor();
+		va_end(Args);
+	}
+
+	void SectionTitle(const char* Label)
+	{
+		ImGui::Spacing();
+		ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Bold), 0.0f);
+		ImGui::PushStyleColor(ImGuiCol_Text, DebugUI::GetTheme().TextDim);
+		ImGui::PushStyleColor(ImGuiCol_Separator, DebugUI::GetTheme().Border);
+		ImGui::SeparatorText(Label);
+		ImGui::PopStyleColor(2);
+		ImGui::PopFont();
+	}
+
+	void PropertyText(const char* Label, const char* Fmt, ...)
+	{
+		PropertyLabel(Label);
+		va_list Args;
+		va_start(Args, Fmt);
+		ImGui::TextV(Fmt, Args);
+		va_end(Args);
+	}
+
+	void AssetHeader(const char* Icon, const ImVec4& Colour, const std::string& Path, const char* UnsavedName)
+	{
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		const float IconSize = ImGui::GetFontSize() * 1.3f;
+		const bool bSaved = !Path.empty();
+		const std::string Name = bSaved ? std::filesystem::path(Path).stem().string() : UnsavedName;
+
+		ImGui::BeginGroup();
+		ImGui::PushFont(nullptr, IconSize);
+		ImGui::TextColored(Colour, "%s", Icon);
+		ImGui::PopFont();
+		ImGui::SameLine(0.0f, 8.0f);
+		ImGui::BeginGroup();
+		ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Bold), 0.0f);
+		ImGui::TextUnformatted(Name.c_str());
+		ImGui::PopFont();
+		if (bSaved)
+			TextFaint("%s", Path.c_str());
+		else
+			TextFaint("Not saved yet");
+		ImGui::EndGroup();
+		ImGui::EndGroup();
+		if (bSaved && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+			ImGui::SetTooltip("%s", Path.c_str());
+
+		ImGui::Spacing();
+		ImGui::PushStyleColor(ImGuiCol_Separator, Theme.Border);
+		ImGui::Separator();
+		ImGui::PopStyleColor();
+	}
+
+	void EmptyState(const char* Title, const char* Hint)
+	{
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		const ImVec2 Avail = ImGui::GetContentRegionAvail();
+		const ImVec2 Start = ImGui::GetCursorScreenPos();
+		const float LineHeight = ImGui::GetTextLineHeightWithSpacing();
+		const float TotalHeight = Hint ? LineHeight * 2.0f : LineHeight;
+		const float Top = Start.y + Math::Max(0.0f, (Math::Min(Avail.y, 320.0f) - TotalHeight) * 0.5f);
+
+		ImDrawList* DrawList = ImGui::GetWindowDrawList();
+		const ImVec2 TitleSize = ImGui::CalcTextSize(Title);
+		DrawList->AddText(ImVec2(Start.x + (Avail.x - TitleSize.x) * 0.5f, Top), ImGui::GetColorU32(Theme.TextDim), Title);
+		if (Hint)
+		{
+			const ImVec2 HintSize = ImGui::CalcTextSize(Hint);
+			DrawList->AddText(ImVec2(Start.x + (Avail.x - HintSize.x) * 0.5f, Top + LineHeight), ImGui::GetColorU32(Theme.TextFaint), Hint);
+		}
+		ImGui::Dummy(ImVec2(Avail.x, Top - Start.y + TotalHeight));
+	}
+
+	static std::unordered_map<ImGuiID, ImVec2> GOverlayPanelSizes;
+
+	bool BeginOverlayPanel(const char* Id, const ImVec2& Anchor, const ImVec2& Pivot)
+	{
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		const ImGuiID PanelId = ImGui::GetID(Id);
+		const auto Found = GOverlayPanelSizes.find(PanelId);
+		const ImVec2 LastSize = Found != GOverlayPanelSizes.end() ? Found->second : ImVec2(0, 0);
+		ImGui::SetCursorScreenPos(ImVec2(IM_TRUNC(Anchor.x - LastSize.x * Pivot.x), IM_TRUNC(Anchor.y - LastSize.y * Pivot.y)));
+
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(Theme.Panel.x, Theme.Panel.y, Theme.Panel.z, 0.94f));
+		ImGui::PushStyleColor(ImGuiCol_Border, Theme.PopupBorder);
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 4.0f));
+		const bool bVisible = ImGui::BeginChild(Id, ImVec2(0, 0),
+			ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding,
+			ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings);
+		ImGui::PopStyleVar(3);
+		ImGui::PopStyleColor(2);
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(2.0f, 2.0f));
+		GOverlayPanelSizes[PanelId] = ImGui::GetWindowSize();
+		return bVisible;
+	}
+
+	void EndOverlayPanel()
+	{
+		ImGui::PopStyleVar();
+		ImGui::EndChild();
+	}
+
+	void ToolbarDivider()
+	{
+		ImGui::SameLine(0.0f, 6.0f);
+		const ImVec2 Pos = ImGui::GetCursorScreenPos();
+		const float Height = ImGui::GetFrameHeight();
+		ImGui::GetWindowDrawList()->AddLine(ImVec2(Pos.x, Pos.y + 5.0f), ImVec2(Pos.x, Pos.y + Height - 5.0f), ThemeU32(DebugUI::GetTheme().Border));
+		ImGui::Dummy(ImVec2(1.0f, Height));
+		ImGui::SameLine(0.0f, 6.0f);
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Editing of reflected objects
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Field clipboard
@@ -1410,13 +1935,13 @@ namespace Columbus::Editor
 			ImGui::Separator();
 
 			const bool bCopyable = IsFieldCopyable(Field);
-			if (ImGui::MenuItem(ICON_FA_COPY " Copy", nullptr, false, bCopyable))
+			if (ImGui::MenuItem(ICON_COPY " Copy", nullptr, false, bCopyable))
 				ImGui::SetClipboardText(Reflection_CopyFieldText(Object, Field).c_str());
 
 			const char* Clipboard = ImGui::GetClipboardText();
 			const bool bEditable = !ParseFieldMetadata(Field.Meta).NoEdit;
 			const bool bCanPaste = bCopyable && bEditable && Clipboard != nullptr && Reflection_CanPasteFieldText(Field, Clipboard);
-			if (ImGui::MenuItem(ICON_FA_PASTE " Paste", nullptr, false, bCanPaste))
+			if (ImGui::MenuItem(ICON_PASTE " Paste", nullptr, false, bCanPaste))
 				bPasted = Reflection_PasteFieldText(Object, Field, Clipboard);
 
 			ImGui::EndPopup();
@@ -1436,7 +1961,9 @@ namespace Columbus::Editor
 		const int PopupsBeforeField = ImGui::GetCurrentContext()->OpenPopupStack.Size;
 
 		ImGui::BeginGroup();
+		ImGui::PushID(Field.Name);
 		bool bChanged = EditObjectFieldWidget(Object, Field, Depth);
+		ImGui::PopID();
 		ImGui::EndGroup();
 
 		bChanged |= DrawFieldClipboardMenu(Object, Field, PopupsBeforeField);
@@ -1452,81 +1979,83 @@ namespace Columbus::Editor
 		switch (Field.Type)
 		{
 		case Reflection::FieldType::Bool:
+			PropertyLabel(GetDisplayName(Field.Name));
 			if (Metadata.NoEdit)
 			{
-				ImGui::LabelText(Field.Name, "%s", *(bool*)FieldData ? "true" : "false");
+				bool bValue = *(bool*)FieldData;
+				ImGui::BeginDisabled();
+				ImGui::Checkbox("##value", &bValue);
+				ImGui::EndDisabled();
 				return false;
 			}
-			return ImGui::Checkbox(Field.Name, (bool*)FieldData);
-			break;
+			return ImGui::Checkbox("##value", (bool*)FieldData);
 		case Reflection::FieldType::Int:
+			PropertyLabel(GetDisplayName(Field.Name));
 			if (Metadata.NoEdit)
 			{
-				ImGui::LabelText(Field.Name, "%i", *(int*)FieldData);
+				ImGui::Text("%i", *(int*)FieldData);
 				return false;
 			}
 			if (Metadata.CommitOnEnter)
 			{
-				ImGui::InputInt(Field.Name, (int*)FieldData, 1, 100, ImGuiInputTextFlags_EnterReturnsTrue);
+				ImGui::InputInt("##value", (int*)FieldData, 1, 100, ImGuiInputTextFlags_EnterReturnsTrue);
 				return ImGui::IsItemDeactivatedAfterEdit();
 			}
-			return ImGui::DragInt(Field.Name, (int*)FieldData, 1.0f);
-			break;
+			return ImGui::DragInt("##value", (int*)FieldData, 1.0f);
 		case Reflection::FieldType::Float:
 		{
+			PropertyLabel(GetDisplayName(Field.Name));
 			if (Metadata.NoEdit)
 			{
-				ImGui::LabelText(Field.Name, "%.3f", *(float*)FieldData);
+				ImGui::Text("%.3f", *(float*)FieldData);
 				return false;
 			}
 
 			if (Metadata.HasSliderLimits)
-			{
-				return ImGui::SliderFloat(Field.Name, (float*)FieldData, Metadata.SliderMin, Metadata.SliderMax);
-			}
+				return ImGui::SliderFloat("##value", (float*)FieldData, Metadata.SliderMin, Metadata.SliderMax);
 
-			return ImGui::DragFloat(Field.Name, (float*)FieldData, 0.01f, 0.0f, 0.0f, "%.3f");
-
-			break;
+			return ImGui::DragFloat("##value", (float*)FieldData, 0.01f, 0.0f, 0.0f, "%.3f");
 		}
 		case Reflection::FieldType::String:
 		{
+			std::string* Value = (std::string*)FieldData;
+			PropertyLabel(GetDisplayName(Field.Name));
 			if (strstr(Field.Meta, "Picker"))
 			{
-				ImGui::LabelText(Field.Name, "%s", ((std::string*)FieldData)->c_str());
+				ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x);
+				ImGui::InputText("##value", Value, ImGuiInputTextFlags_ReadOnly);
 				ImGui::SameLine();
-				if (ImGui::Button("..."))
+				if (IconButton("##pick", ICON_ELLIPSIS, "Choose a level"))
 				{
 					char* path = nullptr;
 					if (NFD_OpenDialog("clvl", nullptr, &path) == NFD_OKAY)
 					{
-						((std::string*)FieldData)->assign(path);
+						Value->assign(path);
+						free(path);
 						return true;
 					}
-
-					return false;
 				}
+				return false;
 			}
-			else if (Metadata.NoEdit)
+			if (Metadata.NoEdit)
 			{
-				ImGui::LabelText(Field.Name, "%s", ((std::string*)FieldData)->c_str());
+				ImGui::TextUnformatted(Value->c_str());
+				return false;
 			}
-			else
-			{
-				return ImGui::InputText(Field.Name, (std::string*)FieldData);
-			}
+			return ImGui::InputText("##value", Value);
 		}
-		break;
 
 		case Reflection::FieldType::Blob:
 		{
 			Blob* DataBlob = reinterpret_cast<Blob*>(FieldData);
 			double HumanisedSize = 0.0;
 			const char* Units = HumanizeBytes(DataBlob->Size(), HumanisedSize);
-			ImGui::LabelText(Field.Name, "%.2f %s (%llu bytes)", HumanisedSize, Units, (unsigned long long)DataBlob->Size());
+			PropertyLabel(GetDisplayName(Field.Name));
+			ImGui::Text("%.2f %s", HumanisedSize, Units);
+			ImGui::SameLine();
+			TextFaint("%llu bytes", (unsigned long long)DataBlob->Size());
 			return false;
 		}
-		break;
 
 		case Reflection::FieldType::Array:
 		{
@@ -1568,11 +2097,9 @@ namespace Columbus::Editor
 						bool bOpen = ImGui::TreeNodeEx(HeaderLabel.c_str(), ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_FramePadding);
 						if (bAllowArrayResize)
 						{
-							ImGui::SameLine();
-							if (ImGui::Button(ICON_FA_TRASH_ALT " Remove"))
-							{
+							ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::GetFrameHeight());
+							if (IconButton("##remove", ICON_TRASH, "Remove element"))
 								ElementToRemove = i;
-							}
 						}
 
 						if (bOpen)
@@ -1590,14 +2117,15 @@ namespace Columbus::Editor
 					}
 					else
 					{
+						if (bAllowArrayResize)
+							GPropertyTrailingWidth = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x;
 						bElementChanged |= Reflection_EditObjectField(ElementData, ElementField, Depth + 1);
+						GPropertyTrailingWidth = 0.0f;
 						if (bAllowArrayResize)
 						{
 							ImGui::SameLine();
-							if (ImGui::Button(ICON_FA_TRASH_ALT " Remove"))
-							{
+							if (IconButton("##remove", ICON_TRASH, "Remove element"))
 								ElementToRemove = i;
-							}
 						}
 					}
 					Result |= bElementChanged;
@@ -1606,7 +2134,7 @@ namespace Columbus::Editor
 
 					Offset += ElementSize;
 				}
-				if (bAllowArrayResize && ImGui::Button(ICON_FA_PLUS " Add Element"))
+				if (bAllowArrayResize && ImGui::SmallButton(ICON_PLUS " Add Element"))
 				{
 					Array->NewElement(FieldData);
 					Result = true;
@@ -1645,11 +2173,11 @@ namespace Columbus::Editor
 			const Reflection::EnumField* EnumField = Enum->FindFieldByValue(EnumValue);
 			int Idx = EnumField->Index;
 
-			bool Result = ImGui::Combo(Field.Name, &Idx, [](void* data, int idx, const char** out_text) -> bool
+			PropertyLabel(GetDisplayName(Field.Name));
+			bool Result = ImGui::Combo("##value", &Idx, [](void* data, int idx) -> const char*
 				{
-					*out_text = ((Reflection::Enum*)data)->Fields[idx].Name;
-					return true;
-				}, (void*)Enum, Enum->Fields.size());
+					return GetEnumValueDisplayName(((Reflection::Enum*)data)->Fields[idx].Name);
+				}, (void*)Enum, (int)Enum->Fields.size());
 
 			*((int*)(FieldData)) = Enum->Fields[Idx].Value;
 
@@ -1670,7 +2198,7 @@ namespace Columbus::Editor
 			}
 			else
 			{
-				if (ImGui::CollapsingHeader(Field.Name))
+				if (SectionHeader(GetDisplayName(Field.Name), Depth == 0))
 				{
 					for (const auto& SField : Struct->Fields)
 					{
@@ -1709,29 +2237,19 @@ namespace Columbus::Editor
 			const bool bCanReveal = !AssetRef->Path.empty() && OnRevealAssetRequested;
 			bool bChanged = false;
 
-			ImGuiWindow* window = ImGui::GetCurrentWindow();
 			const ImGuiStyle& Style = ImGui::GetStyle();
-			const float Spacing = Style.ItemSpacing.x;
-			const float LabelWidth = std::clamp(ImGui::CalcTextSize(Field.Name).x + Style.FramePadding.x * 2.0f, 70.0f, 120.0f);
 			const float SquareButtonSize = ImGui::GetFrameHeight();
-			const float ButtonsWidth = SquareButtonSize * 4.0f + Spacing * 3.0f;
-			const ImVec2 RowMin = ImGui::GetCursorScreenPos();
-			ImGui::Dummy(ImVec2(1.0f, SquareButtonSize));
-			const float LabelRowY = RowMin.y;
-			const float ButtonX = window->WorkRect.Max.x - ButtonsWidth;
-			const float InputX = RowMin.x + LabelWidth + Spacing;
-			const float InputWidth = std::max(80.0f, ButtonX - InputX - Spacing);
-			ImGui::SetCursorScreenPos(RowMin);
-			ImGui::AlignTextToFramePadding();
-			ImGui::TextUnformatted(Field.Name);
+			const float ButtonsWidth = SquareButtonSize * 4.0f + Style.ItemInnerSpacing.x * 3.0f;
+			PropertyLabel(GetDisplayName(Field.Name));
 			std::string DisplayPath = AssetRef->Path;
-			ImGui::SetCursorScreenPos(ImVec2(InputX, LabelRowY));
-			ImGui::PushItemWidth(InputWidth);
-			ImGui::InputText((std::string("##path_") + Field.Name).c_str(), &DisplayPath, ImGuiInputTextFlags_ReadOnly);
-			ImGui::PopItemWidth();
-			ImGui::SetCursorScreenPos(ImVec2(ButtonX, LabelRowY));
+			ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - ButtonsWidth - Style.ItemInnerSpacing.x));
+			ImGui::InputTextWithHint("##path", "None", &DisplayPath, ImGuiInputTextFlags_ReadOnly);
+			if (!AssetRef->Path.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+				ImGui::SetTooltip("%s", AssetRef->Path.c_str());
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(Style.ItemInnerSpacing.x, Style.ItemSpacing.y));
+			ImGui::SameLine();
 
-			if (DrawSquareIconButton(ButtonBuf, ICON_FA_ELLIPSIS_H, "Select asset", SquareButtonSize))
+			if (IconButton(ButtonBuf, ICON_ELLIPSIS, "Select asset", false, SquareButtonSize))
 			{
 				char* path = nullptr;
 
@@ -1761,7 +2279,7 @@ namespace Columbus::Editor
 				}
 			}
 			ImGui::SameLine();
-			if (DrawSquareIconButton(ClearButtonBuf, ICON_FA_TIMES, "Clear reference", SquareButtonSize))
+			if (IconButton(ClearButtonBuf, ICON_X, "Clear reference", false, SquareButtonSize))
 			{
 				struct AssetRefMutableBase
 				{
@@ -1781,19 +2299,19 @@ namespace Columbus::Editor
 			}
 			ImGui::SameLine();
 			ImGui::BeginDisabled(!bCanReveal);
-			if (DrawSquareIconButton(RevealButtonBuf, ICON_FA_SEARCH, "Reveal in asset browser", SquareButtonSize))
+			if (IconButton(RevealButtonBuf, ICON_SEARCH, "Reveal in asset browser", false, SquareButtonSize))
 			{
 				OnRevealAssetRequested(AssetRef->Path);
 			}
 			ImGui::EndDisabled();
 			ImGui::SameLine();
 			ImGui::BeginDisabled(!bCanOpen);
-			if (DrawSquareIconButton(OpenButtonBuf, ICON_FA_EXTERNAL_LINK_ALT, "Open in editor tab", SquareButtonSize))
+			if (IconButton(OpenButtonBuf, ICON_EXTERNAL, "Open in editor", false, SquareButtonSize))
 			{
 				OnOpenAssetRequested(AssetRef->Path, AssetType);
 			}
 			ImGui::EndDisabled();
-			ImGui::SetCursorScreenPos(ImVec2(RowMin.x, RowMin.y + SquareButtonSize + Style.ItemSpacing.y));
+			ImGui::PopStyleVar();
 
 			if (AssetType == Reflection::FindStruct<Texture2>())
 			{
@@ -1868,11 +2386,11 @@ namespace Columbus::Editor
 				currentIdx += 1;
 
 			bool changed = false;
-			if (ImGui::Combo(Field.Name, &currentIdx,
-				[](void* data, int idx, const char** out_text) -> bool {
+			PropertyLabel(GetDisplayName(Field.Name));
+			if (ImGui::Combo("##value", &currentIdx,
+				[](void* data, int idx) -> const char* {
 					auto& names = *static_cast<std::vector<std::string>*>(data);
-					*out_text = names[idx].c_str();
-					return true;
+					return names[idx].c_str();
 				}, &thingNames, static_cast<int>(thingNames.size())))
 			{
 				if (currentIdx == 0)
@@ -1933,12 +2451,9 @@ namespace Columbus::Editor
 
 	bool Reflection_EditStruct(char* Object, const Reflection::Struct* Struct, const Reflection::Struct* EditableFieldsFrom)
 	{
-		ImGui::TextDisabled("%s", Struct->Name);
-		ImGui::SameLine();
-		ImGui::TextDisabled("v%i", Struct->Version);
-		ImGui::SameLine();
-		ImGui::TextDisabled("%s", Struct->Guid);
-		ImGui::Separator();
+		TextFaint("%s  v%i", Struct->Name, Struct->Version);
+		if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+			ImGui::SetTooltip("%s", Struct->Guid);
 
 		return Reflection_EditStructContents(Object, Struct, 0, EditableFieldsFrom);
 	}

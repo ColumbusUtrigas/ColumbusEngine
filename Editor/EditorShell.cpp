@@ -1,4 +1,5 @@
 #include "Editor/EditorShell.h"
+#include "Core/CommandLine.h"
 #include "Editor/EditorPanels.h"
 #include "Editor/LevelEditor.h"
 #include "Editor/AssetEditors.h"
@@ -26,6 +27,7 @@
 #include "Lib/imgui/imgui_internal.h"
 #include "Lib/imgui/backends/imgui_impl_vulkan.h"
 #include "Lib/implot/implot.h"
+#include "Lib/ImGuizmo/src/ImGuizmo.h"
 #include "Lib/nativefiledialog/src/include/nfd.h"
 
 #include <cstring>
@@ -140,9 +142,50 @@ namespace Columbus
 		RegisterAssetEditorWorkspaces();
 
 		HEditorWorkspace Types;
-		Types.Label = ICON_FA_LIST " Types";
+		Types.Label = ICON_LIST " Types";
 		Types.Draw  = [](HEditorState&, EngineWorld&) { DrawTypesWorkspace(); };
 		RegisterEditorWorkspace(std::move(Types));
+
+		GCommandLine.RegisterGlobalArg("-open", "Editor: assets to open at start, relative to the project's Data folder and separated by ';'");
+		GCommandLine.RegisterGlobalArg("-workspace", "Editor: workspace to show at start, by name (Level, Textures, Types...)");
+	}
+
+	// -open=a;b: each asset in its editor, the last one's workspace shown.
+	static void OpenStartupAssets(HEditorState& Editor, EngineWorld& World)
+	{
+		static bool bDone = false;
+		if (bDone || !GCurrentProject)
+			return;
+		bDone = true;
+
+		const std::string List = GCommandLine.GetArgValue("-open");
+		size_t Start = 0;
+		while (Start < List.size())
+		{
+			size_t End = List.find(';', Start);
+			if (End == std::string::npos)
+				End = List.size();
+			const std::string Path = List.substr(Start, End - Start);
+			if (!Path.empty() && !OpenAssetInEditor(Editor, World, Path))
+				Log::Warning("-open: cannot open %s in an editor", Path.c_str());
+			Start = End + 1;
+		}
+
+		const auto Lower = [](std::string Text) { for (char& C : Text) C = (char)tolower((unsigned char)C); return Text; };
+		const std::string Workspace = Lower(GCommandLine.GetArgValue("-workspace"));
+		if (Workspace.empty())
+			return;
+		for (int Index = 0; Index < (int)GWorkspaces.size(); Index++)
+		{
+			const std::string Label = Lower(GWorkspaces[Index].Label);
+			// Labels start with an icon: match the name after it.
+			if (Label.size() >= Workspace.size() && Label.compare(Label.size() - Workspace.size(), Workspace.size(), Workspace) == 0)
+			{
+				QueueWorkspaceFocus(Editor, Index);
+				return;
+			}
+		}
+		Log::Warning("-workspace: no workspace named %s", Workspace.c_str());
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -295,11 +338,11 @@ namespace Columbus
 			if (Name.empty())
 				Name = "this document";
 
-			ImGui::Text(ICON_FA_EXCLAMATION_TRIANGLE "  Save changes to %s?", Name.c_str());
+			ImGui::Text(ICON_WARNING "  Save changes to %s?", Name.c_str());
 			ImGui::TextDisabled("Your changes are lost if you don't save them.");
 			ImGui::Spacing();
 
-			if (ImGui::Button(ICON_FA_SAVE " Save", ImVec2(110.0f, 0.0f)))
+			if (ImGui::Button(ICON_SAVE " Save", ImVec2(110.0f, 0.0f)))
 				Choice = EChoice::Save;
 			ImGui::SetItemDefaultFocus();
 			ImGui::SameLine();
@@ -350,10 +393,6 @@ namespace Columbus
 			float DragStart = 0.0f;
 			float DragEnd = 0.0f;
 			Texture2* IconTexture = nullptr;
-			ImFontAtlas* TitleFontAtlas = nullptr;
-			ImFont* TitleFont = nullptr;
-			Texture2* TitleFontTexture = nullptr;
-			VkDescriptorSet TitleFontDescriptor = VK_NULL_HANDLE;
 			std::string WindowTitle;
 			std::string DocumentTitle; // before the project name, such as "01_office*"
 			EWindowAction PendingAction = EWindowAction::None;
@@ -483,45 +522,8 @@ namespace Columbus
 			}
 		}
 
-		static void InitialiseWindowTitle(HWindowFrame& Frame, SPtr<DeviceVulkan> Device)
-		{
-			Frame.TitleFontAtlas = new ImFontAtlas();
-			std::string FontPath = "C:/Windows/Fonts/arialbd.ttf";
-#ifdef _WIN32
-			char WindowsDirectory[MAX_PATH];
-			const UINT DirectoryLength = GetWindowsDirectoryA(WindowsDirectory, MAX_PATH);
-			if (DirectoryLength > 0 && DirectoryLength < MAX_PATH)
-				FontPath = std::string(WindowsDirectory) + "/Fonts/arialbd.ttf";
-#endif
-			if (std::filesystem::exists(FontPath))
-				Frame.TitleFont = Frame.TitleFontAtlas->AddFontFromFileTTF(FontPath.c_str(), 14.0f,
-					nullptr, Frame.TitleFontAtlas->GetGlyphRangesCyrillic());
-			if (!Frame.TitleFont)
-				Frame.TitleFont = Frame.TitleFontAtlas->AddFontDefault();
-
-			unsigned char* Pixels;
-			int Width, Height;
-			Frame.TitleFontAtlas->GetTexDataAsRGBA32(&Pixels, &Width, &Height);
-			Image FontImage;
-			FontImage.FromMemory(Pixels, Width * Height * 4, Width, Height);
-			Frame.TitleFontTexture = Device->CreateTexture(FontImage);
-			auto* Texture = static_cast<TextureVulkan*>(Frame.TitleFontTexture);
-			auto* View = static_cast<TextureViewVulkan*>(Device->GetDefaultTextureView(Frame.TitleFontTexture));
-			auto* Sampler = static_cast<SamplerVulkan*>(Device->GetStaticSampler<TextureFilter2::Linear, TextureAddressMode::Repeat>());
-			Frame.TitleFontDescriptor = ImGui_ImplVulkan_AddTexture(Sampler->_Sampler, View->_View, Texture->_Layout);
-			Frame.TitleFontAtlas->SetTexID(Frame.TitleFontDescriptor);
-		}
-
 		static void ShutdownWindowFrame(SDL_Window* Window, HWindowFrame& Frame, SPtr<DeviceVulkan> Device)
 		{
-			if (Frame.TitleFontDescriptor != VK_NULL_HANDLE)
-				ImGui_ImplVulkan_RemoveTexture(Frame.TitleFontDescriptor);
-			if (Frame.TitleFontTexture)
-			{
-				Device->DestroyTexture(Frame.TitleFontTexture);
-				delete Frame.TitleFontTexture;
-			}
-			delete Frame.TitleFontAtlas;
 			if (Frame.IconTexture)
 			{
 				DebugUI::ReleaseTextureWidget(Frame.IconTexture);
@@ -539,11 +541,41 @@ namespace Columbus
 #endif
 		}
 
+		// The main menu bar is the window's title bar: taller than a menu bar, on the darkest surface.
+		static float GetTitleBarHeight()
+		{
+			return IM_TRUNC(ImGui::GetFontSize() + 20.0f);
+		}
+
+		static bool BeginTitleBar()
+		{
+			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, (GetTitleBarHeight() - ImGui::GetFontSize()) * 0.5f));
+			ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+			const bool bOpen = ImGui::BeginMainMenuBar();
+			ImGui::PopStyleVar(2);
+			if (bOpen)
+			{
+				// Menus: roomier than other popups
+				ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
+				ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 7.0f));
+				ImGui::PushStyleColor(ImGuiCol_Border, DebugUI::GetTheme().PopupBorder);
+			}
+			return bOpen;
+		}
+
+		static void EndTitleBar()
+		{
+			ImGui::PopStyleColor();
+			ImGui::PopStyleVar(2);
+			ImGui::EndMainMenuBar();
+		}
+
 		static void DrawToolbarIcon(const HWindowFrame& Frame)
 		{
-			if (!Frame.IconTexture || !ImGui::BeginMainMenuBar())
+			if (!Frame.IconTexture || !BeginTitleBar())
 				return;
-			const float IconSize = std::min(24.0f, ImGui::GetWindowHeight() - 8.0f);
+			const float IconSize = std::min(20.0f, ImGui::GetWindowHeight() - 12.0f);
+			ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x + 4.0f, ImGui::GetCursorScreenPos().y));
 			ImVec2 Position = ImGui::GetCursorScreenPos();
 			Position.y = ImGui::GetWindowPos().y + (ImGui::GetWindowHeight() - IconSize) * 0.5f;
 			ImGui::SetCursorScreenPos(Position);
@@ -551,19 +583,19 @@ namespace Columbus
 			Settings.ShowCheckerboard = false;
 			Settings.Zoom = IconSize / (float)Frame.IconTexture->GetDesc().Width;
 			DebugUI::TextureWidget(Frame.IconTexture, Vector2(IconSize, IconSize), Settings);
-			ImGui::EndMainMenuBar();
+			ImGui::SameLine(0.0f, 6.0f);
+			EndTitleBar();
 		}
 
 		// Projects and level import. The level editor appends its New/Open/Save Level actions.
 		static void DrawFileMenu(HEditorState& EditorState, EngineWorld& World)
 		{
-			if (ImGui::BeginMainMenuBar())
+			if (BeginTitleBar())
 			{
 				if (ImGui::BeginMenu("File"))
 				{
 					{
-						ImGui::Spacing();
-						if (ImGui::MenuItem("New Project..."))
+						if (Editor::MenuItem(ICON_FOLDER_PLUS, "New Project..."))
 						{
 							ConfirmUnsavedChanges(EditorState, World, -1, [](HEditorState&, EngineWorld&) { Editor::ShowModalWindow("New Project", []()->bool
 							{
@@ -595,8 +627,7 @@ namespace Columbus
 							}); });
 						}
 
-						ImGui::Spacing();
-						if (ImGui::MenuItem("Open Project..."))
+						if (Editor::MenuItem(ICON_FOLDER_OPEN, "Open Project..."))
 						{
 							ConfirmUnsavedChanges(EditorState, World, -1, [](HEditorState&, EngineWorld&)
 							{
@@ -609,8 +640,7 @@ namespace Columbus
 							});
 						}
 
-						ImGui::Spacing();
-						if (ImGui::MenuItem("Import Level..."))
+						if (Editor::MenuItem(ICON_IMPORT, "Import Level..."))
 						{
 							Editor::ShowModalWindow("Import Level", []()->bool
 							{
@@ -663,23 +693,23 @@ namespace Columbus
 						}
 					}
 
-					ImGui::Spacing();
 					ImGui::EndMenu();
 				}
 
-				ImGui::EndMainMenuBar();
+				EndTitleBar();
 			}
 		}
 
 		// Full-viewport host window for the main dockspace.
 		static void DrawMainLayout(HEditorState& EditorState, EngineWorld& World)
 		{
+			// Below the title bar (the main menu bar), which takes the top of the viewport's work area.
 			ImGuiViewport* viewport = ImGui::GetMainViewport();
-			ImGui::SetNextWindowPos(viewport->Pos);
-			ImGui::SetNextWindowSize(viewport->Size);
+			ImGui::SetNextWindowPos(viewport->WorkPos);
+			ImGui::SetNextWindowSize(viewport->WorkSize);
 			ImGui::SetNextWindowViewport(viewport->ID);
 
-			ImGuiWindowFlags window_flags = ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoDocking;
+			ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoDocking;
 			window_flags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove;
 			window_flags |= ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus;
 
@@ -707,7 +737,7 @@ namespace Columbus
 		// Global actions, then the active workspace's, appended to their menus in registration order.
 		static void DrawActionMenus(HEditorState& Editor, EngineWorld& World)
 		{
-			if (!ImGui::BeginMainMenuBar())
+			if (!BeginTitleBar())
 				return;
 
 			auto DrawActions = [&](std::vector<HEditorAction>& Actions)
@@ -723,7 +753,8 @@ namespace Columbus
 					const std::string Label = Action.Label ? Action.Label(Editor, World) : Action.Name;
 					const std::string Shortcut = Action.Shortcuts.empty() ? std::string() : GetShortcutText(Action.Shortcuts.front());
 					const bool bEnabled = CanExecuteAction(Action, Editor, World);
-					if (ImGui::MenuItem(Label.c_str(), Shortcut.empty() ? nullptr : Shortcut.c_str(), false, bEnabled))
+					const bool bChecked = Action.IsChecked && Action.IsChecked(Editor, World);
+					if (Editor::MenuItem(Action.Icon, Label.c_str(), Shortcut.empty() ? nullptr : Shortcut.c_str(), bChecked, bEnabled))
 						Action.Execute(Editor, World);
 
 					ImGui::EndMenu();
@@ -732,34 +763,156 @@ namespace Columbus
 
 			DrawActions(GGlobalActions);
 			DrawActions(GWorkspaces[Editor.ActiveWorkspace].Actions);
-			ImGui::EndMainMenuBar();
+			EndTitleBar();
 		}
 
 		static void DrawToolsMenu(HEditorState& Editor)
 		{
-			if (ImGui::BeginMainMenuBar())
+			if (BeginTitleBar())
 			{
 				if (ImGui::BeginMenu("Tools"))
 				{
-					ImGui::MenuItem("Loaded Assets", nullptr, &Editor.bShowLoadedAssets);
-					ImGui::MenuItem("Stats", nullptr, &Editor.bShowStats);
-					ImGui::MenuItem("Render graph viz", nullptr, &Editor.bShowRenderGraphViz);
+					if (Editor::MenuItem(nullptr, "Loaded Assets", nullptr, Editor.bShowLoadedAssets))
+						Editor.bShowLoadedAssets = !Editor.bShowLoadedAssets;
+					if (Editor::MenuItem(nullptr, "Stats", nullptr, Editor.bShowStats))
+						Editor.bShowStats = !Editor.bShowStats;
+					if (Editor::MenuItem(nullptr, "Render Graph", nullptr, Editor.bShowRenderGraphViz))
+						Editor.bShowRenderGraphViz = !Editor.bShowRenderGraphViz;
 					ImGui::EndMenu();
 				}
-				ImGui::EndMainMenuBar();
+				if (ImGui::BeginMenu("Help"))
+				{
+					if (Editor::MenuItem(ICON_KEYBOARD, "Keyboard Shortcuts", nullptr, false))
+						Editor.bShowKeyboardShortcuts = true;
+					ImGui::EndMenu();
+				}
+				EndTitleBar();
 			}
 		}
 
-		static void DrawWindowFrame(SDL_Window* Window, HWindowFrame& Frame)
+		// Help > Keyboard Shortcuts: every action with a shortcut, by workspace, and the viewport controls.
+		static void DrawKeyboardShortcutsWindow(HEditorState& Editor)
 		{
-			if (!Frame.bEnabled || !ImGui::BeginMainMenuBar())
+			if (!Editor.bShowKeyboardShortcuts)
+				return;
+
+			ImGui::SetNextWindowSize(ImVec2(520.0f, 560.0f), ImGuiCond_FirstUseEver);
+			ImGui::SetNextWindowPosCenter(ImGuiCond_FirstUseEver);
+			if (ImGui::Begin(ICON_KEYBOARD " Keyboard Shortcuts##EditorShortcuts", &Editor.bShowKeyboardShortcuts, ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse))
+			{
+				static std::string Filter;
+				Editor::SearchField("##ShortcutFilter", Filter, "Filter shortcuts");
+				ImGui::Spacing();
+
+				const auto Matches = [](const std::string& Text)
+				{
+					if (Filter.empty())
+						return true;
+					const auto Lower = [](std::string Value) { for (char& C : Value) C = (char)tolower((unsigned char)C); return Value; };
+					return Lower(Text).find(Lower(Filter)) != std::string::npos;
+				};
+
+				ImFont* Mono = DebugUI::GetFont(DebugUI::EFont::Mono);
+				const auto Row = [&](const std::string& Name, const std::string& Keys)
+				{
+					if (!Matches(Name) && !Matches(Keys))
+						return;
+					ImGui::TableNextRow();
+					ImGui::TableNextColumn();
+					ImGui::TextUnformatted(Name.c_str());
+					ImGui::TableNextColumn();
+					ImGui::PushFont(Mono, 0.0f);
+					ImGui::PushStyleColor(ImGuiCol_Text, DebugUI::GetTheme().TextDim);
+					ImGui::TextUnformatted(Keys.c_str());
+					ImGui::PopStyleColor();
+					ImGui::PopFont();
+				};
+
+				const auto Section = [&](const char* Title, const std::vector<HEditorAction>& Actions)
+				{
+					bool bAny = false;
+					for (const HEditorAction& Action : Actions)
+						bAny |= !Action.Shortcuts.empty();
+					if (!bAny)
+						return;
+
+					Editor::MenuSection(Title);
+					if (ImGui::BeginTable(Title, 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
+					{
+						ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 0.6f);
+						ImGui::TableSetupColumn("Keys", ImGuiTableColumnFlags_WidthStretch, 0.4f);
+						for (const HEditorAction& Action : Actions)
+						{
+							if (Action.Shortcuts.empty())
+								continue;
+							std::string Keys;
+							for (const HEditorShortcut& Shortcut : Action.Shortcuts)
+								Keys += (Keys.empty() ? "" : ", ") + GetShortcutText(Shortcut);
+							const std::string Name = Action.Menu.empty() ? Action.Name : Action.Menu + " > " + Action.Name;
+							Row(Name, Keys);
+						}
+						ImGui::EndTable();
+					}
+				};
+
+				Section("Everywhere", GGlobalActions);
+				for (const HEditorWorkspace& Workspace : GWorkspaces)
+					Section(Workspace.Label, Workspace.Actions);
+
+				Editor::MenuSection("Viewport");
+				if (ImGui::BeginTable("ViewportControls", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
+				{
+					ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch, 0.6f);
+					ImGui::TableSetupColumn("Keys", ImGuiTableColumnFlags_WidthStretch, 0.4f);
+					Row("Look around", "Hold RMB");
+					Row("Fly", "RMB + W A S D");
+					Row("Fly up / down", "RMB + E / Q");
+					Row("Select", "Click");
+					Row("Add to / remove from selection", "Ctrl+Click");
+					Row("Add to selection", "Shift+Click");
+					Row("Select a range (Things)", "Shift+Click");
+					Row("Invert snapping while dragging", "Hold Ctrl");
+					ImGui::EndTable();
+				}
+			}
+			ImGui::End();
+		}
+
+		// Frame rate and video memory, right-aligned before X.
+		static void DrawTitleBarStats(const HEditorState& Editor, float RightX, float BarY, float Height)
+		{
+			const float Fps = Editor.DeltaTime > 0.0f ? 1.0f / Editor.DeltaTime : 0.0f;
+			double Vram = 0.0;
+			const char* VramUnits = HumanizeBytes(Editor.VramUsageBytes, Vram);
+			char Stats[96];
+			ImFormatString(Stats, sizeof(Stats), "%.0f fps   %.1f %s VRAM", Fps, Vram, VramUnits);
+
+			ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Mono), ImGui::GetStyle().FontSizeBase * 0.92f);
+			const ImVec2 Size = ImGui::CalcTextSize(Stats);
+			const ImVec2 Pos(IM_TRUNC(RightX - Size.x - 14.0f), IM_TRUNC(BarY + (Height - Size.y) * 0.5f));
+			ImGui::GetWindowDrawList()->AddText(Pos, ImGui::GetColorU32(DebugUI::GetTheme().TextFaint), Stats);
+			ImGui::PopFont();
+		}
+
+		static void DrawWindowFrame(SDL_Window* Window, HWindowFrame& Frame, const HEditorState& Editor)
+		{
+			if (!BeginTitleBar())
 				return;
 
 			ImGuiWindow* Bar = ImGui::GetCurrentWindow();
-			const ImVec2 Origin = ImGui::GetMainViewport()->Pos;
 			const float Height = Bar->Size.y;
+			if (!Frame.bEnabled)
+			{
+				DrawTitleBarStats(Editor, Bar->Pos.x + Bar->Size.x, Bar->Pos.y, Height);
+				EndTitleBar();
+				return;
+			}
+
+			const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+			const ImVec2 Origin = ImGui::GetMainViewport()->Pos;
 			const float ButtonWidth = 46.0f;
 			const float ControlsX = Bar->Pos.x + Bar->Size.x - 3.0f * ButtonWidth;
+			DrawTitleBarStats(Editor, ControlsX, Bar->Pos.y, Height);
 			Frame.BarHeight = Height;
 			Frame.DragStart = ImGui::GetCursorScreenPos().x - Origin.x + 8.0f;
 			Frame.DragEnd = ControlsX - Origin.x;
@@ -776,15 +929,17 @@ namespace Columbus
 			}
 			const float CenterX = Bar->Pos.x + Bar->Size.x * 0.5f;
 			const float TitleHalfWidth = std::min(CenterX - (Origin.x + Frame.DragStart), ControlsX - 8.0f - CenterX);
-			if (Frame.TitleFont && TitleHalfWidth > 0.0f)
+			if (TitleHalfWidth > 0.0f)
 			{
-				ImGui::PushFont(Frame.TitleFont);
+				ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Bold), 0.0f);
+				ImGui::PushStyleColor(ImGuiCol_Text, Theme.TextDim);
 				const ImVec2 TextSize = ImGui::CalcTextSize(Title.c_str());
 				const float TextWidth = std::min(TextSize.x, TitleHalfWidth * 2.0f);
 				const ImVec2 Min(floorf(CenterX - TextWidth * 0.5f), floorf(Bar->Pos.y + (Height - TextSize.y) * 0.5f));
 				const ImVec2 Max(Min.x + TextWidth, Min.y + TextSize.y);
-				ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), Min, Max, Max.x, Max.x,
+				ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), Min, Max, Max.x,
 					Title.c_str(), nullptr, &TextSize);
+				ImGui::PopStyleColor();
 				ImGui::PopFont();
 			}
 
@@ -801,12 +956,13 @@ namespace Columbus
 						: Index == 1 ? EWindowAction::ToggleMaximise : EWindowAction::Close;
 
 				ImDrawList* Draw = ImGui::GetWindowDrawList();
-				if (ImGui::IsItemHovered())
-					Draw->AddRectFilled(Min, Max, Index == 2 ? IM_COL32(196, 43, 28, 255)
-						: ImGui::IsItemActive() ? IM_COL32(70, 70, 70, 255) : IM_COL32(52, 52, 52, 255));
+				const bool bHovered = ImGui::IsItemHovered();
+				if (bHovered)
+					Draw->AddRectFilled(Min, Max, ImGui::GetColorU32(Index == 2 ? DebugUI::Srgb(0xC42B1C)
+						: ImGui::IsItemActive() ? Theme.Field : Theme.Header));
 
 				const ImVec2 Center(floorf((Min.x + Max.x) * 0.5f), floorf((Min.y + Max.y) * 0.5f));
-				const ImU32 Colour = ImGui::GetColorU32(ImGuiCol_Text);
+				const ImU32 Colour = ImGui::GetColorU32(bHovered ? Theme.Text : Theme.TextDim);
 				if (Index == 0)
 					Draw->AddLine(ImVec2(Center.x - 5, Center.y), ImVec2(Center.x + 5, Center.y), Colour);
 				else if (Index == 1)
@@ -826,7 +982,7 @@ namespace Columbus
 				}
 			}
 			ImGui::PopStyleVar();
-			ImGui::EndMainMenuBar();
+			EndTitleBar();
 		}
 
 		static void ApplyWindowAction(SDL_Window* Window, HWindowFrame& Frame, bool& bCloseRequested)
@@ -851,103 +1007,7 @@ namespace Columbus
 			if (Editor.bUiThemeApplied)
 				return;
 
-			DebugUI::ApplyDarkTheme();
-			ImPlot::StyleColorsDark();
-
-			ImGuiStyle& Style = ImGui::GetStyle();
-			ImVec4* Colors = Style.Colors;
-
-			Style.WindowPadding = ImVec2(12.0f, 10.0f);
-			Style.FramePadding = ImVec2(10.0f, 7.0f);
-			Style.CellPadding = ImVec2(8.0f, 6.0f);
-			Style.ItemSpacing = ImVec2(8.0f, 8.0f);
-			Style.ItemInnerSpacing = ImVec2(8.0f, 6.0f);
-			Style.IndentSpacing = 18.0f;
-			Style.ScrollbarSize = 12.0f;
-			Style.GrabMinSize = 10.0f;
-			Style.WindowRounding = 6.0f;
-			Style.ChildRounding = 5.0f;
-			Style.PopupRounding = 5.0f;
-			Style.FrameRounding = 4.0f;
-			Style.ScrollbarRounding = 6.0f;
-			Style.GrabRounding = 4.0f;
-			Style.TabRounding = 4.0f;
-			Style.WindowBorderSize = 1.0f;
-			Style.ChildBorderSize = 1.0f;
-			Style.FrameBorderSize = 1.0f;
-			Style.PopupBorderSize = 1.0f;
-			Style.TabBorderSize = 0.0f;
-
-			const ImVec4 Background = ImVec4(0.055f, 0.055f, 0.055f, 1.0f);
-			const ImVec4 Surface = ImVec4(0.098f, 0.102f, 0.102f, 1.0f);
-			const ImVec4 SurfaceHi = ImVec4(0.122f, 0.125f, 0.125f, 1.0f);
-			const ImVec4 SurfaceHighest = ImVec4(0.165f, 0.173f, 0.173f, 1.0f);
-			const ImVec4 Border = ImVec4(0.278f, 0.282f, 0.282f, 1.0f);
-			const ImVec4 Muted = ImVec4(0.67f, 0.67f, 0.67f, 1.0f);
-			const ImVec4 Accent = ImVec4(0.643f, 0.788f, 1.0f, 1.0f);
-			const ImVec4 AccentSoft = ImVec4(0.176f, 0.286f, 0.420f, 1.0f);
-			const ImVec4 AccentHover = ImVec4(0.533f, 0.733f, 0.980f, 1.0f);
-			const ImVec4 AccentActive = ImVec4(0.451f, 0.651f, 0.937f, 1.0f);
-			const ImVec4 Selection = ImVec4(0.090f, 0.220f, 0.365f, 1.0f);
-			const ImVec4 SelectionHover = ImVec4(0.120f, 0.270f, 0.430f, 1.0f);
-			const ImVec4 Warning = ImVec4(1.0f, 0.675f, 0.329f, 1.0f);
-
-			Colors[ImGuiCol_Text] = ImVec4(0.90f, 0.90f, 0.90f, 1.0f);
-			Colors[ImGuiCol_TextDisabled] = Muted;
-			Colors[ImGuiCol_WindowBg] = Background;
-			Colors[ImGuiCol_ChildBg] = Surface;
-			Colors[ImGuiCol_PopupBg] = Surface;
-			Colors[ImGuiCol_Border] = Border;
-			Colors[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
-			Colors[ImGuiCol_FrameBg] = SurfaceHi;
-			Colors[ImGuiCol_FrameBgHovered] = SurfaceHighest;
-			Colors[ImGuiCol_FrameBgActive] = SurfaceHighest;
-			Colors[ImGuiCol_TitleBg] = Surface;
-			Colors[ImGuiCol_TitleBgActive] = SurfaceHi;
-			Colors[ImGuiCol_TitleBgCollapsed] = Surface;
-			Colors[ImGuiCol_MenuBarBg] = Surface;
-			Colors[ImGuiCol_ScrollbarBg] = Background;
-			Colors[ImGuiCol_ScrollbarGrab] = SurfaceHighest;
-			Colors[ImGuiCol_ScrollbarGrabHovered] = AccentSoft;
-			Colors[ImGuiCol_ScrollbarGrabActive] = AccentActive;
-			Colors[ImGuiCol_CheckMark] = Accent;
-			Colors[ImGuiCol_SliderGrab] = Accent;
-			Colors[ImGuiCol_SliderGrabActive] = AccentActive;
-			Colors[ImGuiCol_Button] = SurfaceHi;
-			Colors[ImGuiCol_ButtonHovered] = SurfaceHighest;
-			Colors[ImGuiCol_ButtonActive] = AccentSoft;
-			Colors[ImGuiCol_Header] = Selection;
-			Colors[ImGuiCol_HeaderHovered] = SelectionHover;
-			Colors[ImGuiCol_HeaderActive] = AccentSoft;
-			Colors[ImGuiCol_Separator] = Border;
-			Colors[ImGuiCol_SeparatorHovered] = AccentHover;
-			Colors[ImGuiCol_SeparatorActive] = AccentActive;
-			Colors[ImGuiCol_ResizeGrip] = AccentSoft;
-			Colors[ImGuiCol_ResizeGripHovered] = AccentHover;
-			Colors[ImGuiCol_ResizeGripActive] = AccentActive;
-			Colors[ImGuiCol_Tab] = Surface;
-			Colors[ImGuiCol_TabHovered] = SurfaceHighest;
-			Colors[ImGuiCol_TabActive] = SurfaceHi;
-			Colors[ImGuiCol_TabUnfocused] = Background;
-			Colors[ImGuiCol_TabUnfocusedActive] = Surface;
-			Colors[ImGuiCol_DockingPreview] = ImVec4(Accent.x, Accent.y, Accent.z, 0.55f);
-			Colors[ImGuiCol_DockingEmptyBg] = Background;
-			Colors[ImGuiCol_PlotLines] = Accent;
-			Colors[ImGuiCol_PlotLinesHovered] = Warning;
-			Colors[ImGuiCol_PlotHistogram] = Warning;
-			Colors[ImGuiCol_PlotHistogramHovered] = AccentHover;
-			Colors[ImGuiCol_TableHeaderBg] = SurfaceHi;
-			Colors[ImGuiCol_TableBorderStrong] = Border;
-			Colors[ImGuiCol_TableBorderLight] = ImVec4(Border.x, Border.y, Border.z, 0.55f);
-			Colors[ImGuiCol_TableRowBg] = Surface;
-			Colors[ImGuiCol_TableRowBgAlt] = Background;
-			Colors[ImGuiCol_TextSelectedBg] = ImVec4(Accent.x, Accent.y, Accent.z, 0.25f);
-			Colors[ImGuiCol_DragDropTarget] = Warning;
-			Colors[ImGuiCol_NavHighlight] = Accent;
-			Colors[ImGuiCol_NavWindowingHighlight] = AccentHover;
-			Colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0, 0, 0, 0.45f);
-			Colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.45f);
-
+			DebugUI::ApplyTheme();
 			Editor.bUiThemeApplied = true;
 		}
 
@@ -962,7 +1022,7 @@ namespace Columbus
 
 		static float GetWorkspaceBarHeight()
 		{
-			return ImGui::GetFontSize() + 12.0f;
+			return IM_TRUNC(ImGui::GetFontSize() + 18.0f);
 		}
 
 		static void UpdateWorkspaceBarLayout()
@@ -1020,15 +1080,17 @@ namespace Columbus
 		}
 
 
+		// A pill: the active workspace on a raised surface, the others as dimmed text.
 		static bool DrawWorkspaceTab(const char* Label, bool bActive)
 		{
 			ImGuiWindow* Window = ImGui::GetCurrentWindow();
 			if (Window->SkipItems)
 				return false;
 
+			const DebugUI::HTheme& Theme = DebugUI::GetTheme();
 			const ImGuiID Id = Window->GetID(Label);
-			const ImVec2 LabelSize = ImGui::CalcTextSize(Label);
-			const ImVec2 Size(std::max(76.0f, LabelSize.x + 24.0f), ImGui::GetFrameHeight());
+			const ImVec2 LabelSize = ImGui::CalcTextSize(Label, nullptr, true);
+			const ImVec2 Size(LabelSize.x + 24.0f, ImGui::GetFrameHeight());
 			const ImRect Rect(Window->DC.CursorPos,
 				ImVec2(Window->DC.CursorPos.x + Size.x, Window->DC.CursorPos.y + Size.y));
 			ImGui::ItemSize(Size, ImGui::GetStyle().FramePadding.y);
@@ -1039,24 +1101,25 @@ namespace Columbus
 			const bool Pressed = ImGui::ButtonBehavior(Rect, Id, &bHovered, &bHeld);
 			if (bActive || bHovered || bHeld)
 				Window->DrawList->AddRectFilled(Rect.Min, Rect.Max,
-					ImGui::GetColorU32(bHovered || bHeld ? ImGuiCol_TabHovered : ImGuiCol_TabActive),
-					4.0f, ImDrawFlags_RoundCornersTop);
+					ImGui::GetColorU32(bActive ? Theme.Field : Theme.Header), 6.0f);
 			if (bActive)
-				Window->DrawList->AddRectFilled(ImVec2(Rect.Min.x, Rect.Max.y - 2.0f), Rect.Max,
-					IM_COL32(115, 166, 239, 255));
+				Window->DrawList->AddRect(Rect.Min, Rect.Max, ImGui::GetColorU32(Theme.PopupBorder), 6.0f);
 
-			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[bActive || bHovered ? ImGuiCol_Text : ImGuiCol_TextDisabled]);
+			ImGui::PushStyleColor(ImGuiCol_Text, bActive ? Theme.Text : bHovered ? Theme.Text : Theme.TextDim);
 			ImGui::RenderTextClipped(Rect.Min, Rect.Max, Label, nullptr, &LabelSize, ImVec2(0.5f, 0.5f), &Rect);
 			ImGui::PopStyleColor();
-			ImGui::RenderNavHighlight(Rect, Id);
+			ImGui::RenderNavCursor(Rect, Id);
 			return Pressed;
 		}
 
-		static void DrawWorkspaceWindow(HEditorState& Editor, EngineWorld& World)
+		static void DrawWorkspaceWindow(HEditorState& Editor)
 		{
-			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 2.0f));
+			const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+			ImGui::PushStyleColor(ImGuiCol_WindowBg, Theme.Background);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, (GetWorkspaceBarHeight() - ImGui::GetFrameHeight()) * 0.5f));
 			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, 4.0f));
-			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(1.0f, 0.0f));
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 0.0f));
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
 			if (ImGui::Begin(WorkspaceWindow, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
 			{
 				for (int Index = 0; Index < (int)GWorkspaces.size(); Index++)
@@ -1066,40 +1129,10 @@ namespace Columbus
 					if (DrawWorkspaceTab(GWorkspaces[Index].Label, Editor.ActiveWorkspace == Index))
 						QueueWorkspaceFocus(Editor, Index);
 				}
-
-				const float Fps = Editor.DeltaTime > 0.0f ? 1.0f / Editor.DeltaTime : 0.0f;
-				double VramUsage = 0.0;
-				const char* VramUnits = HumanizeBytes(Editor.VramUsageBytes, VramUsage);
-				const HEditorWorkspace& Active = GWorkspaces[Editor.ActiveWorkspace];
-
-				char StatusInfo[256];
-				ImFormatString(StatusInfo, sizeof(StatusInfo), "%s %.0f FPS  |  %s %.1f %s",
-					ICON_FA_PLAY, Fps, ICON_FA_MEMORY, VramUsage, VramUnits);
-				std::string StatusText = StatusInfo;
-				if (Active.StatusText)
-					StatusText += "  |  " + Active.StatusText(Editor, World);
-				const ImVec2 TextSize = ImGui::CalcTextSize(StatusText.c_str());
-
-				ImGui::SameLine(0.0f, 18.0f);
-				const float AvailableWidth = ImGui::GetContentRegionAvail().x;
-				if (AvailableWidth > 0.0f)
-				{
-					const float StatusWidth = std::min(TextSize.x, AvailableWidth);
-					ImGui::SetCursorPosX(ImGui::GetCursorPosX() + AvailableWidth - StatusWidth);
-					ImVec2 TextPos = ImGui::GetCursorScreenPos();
-					TextPos.y += ImGui::GetStyle().FramePadding.y;
-					const ImVec2 TextEnd(TextPos.x + StatusWidth, TextPos.y + TextSize.y);
-					ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
-					ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), TextPos, TextEnd, TextEnd.x, TextEnd.x,
-						StatusText.c_str(), nullptr, &TextSize);
-					ImGui::PopStyleColor();
-					ImGui::Dummy(ImVec2(StatusWidth, ImGui::GetFrameHeight()));
-					if (TextSize.x > StatusWidth && ImGui::IsItemHovered())
-						ImGui::SetTooltip("%s", StatusText.c_str());
-				}
 			}
 			ImGui::End();
-			ImGui::PopStyleVar(3);
+			ImGui::PopStyleVar(4);
+			ImGui::PopStyleColor();
 		}
 	}
 
@@ -1109,6 +1142,8 @@ namespace Columbus
 	static void DrawEditorUI(EngineWorld& World, HEditorState& EditorState)
 	{
 		EditorUI::ApplyEditorTheme(EditorState);
+		// ImGuizmo tracks which gizmo the mouse is over per frame: without BeginFrame, one hover blocks every other gizmo for good.
+		ImGuizmo::BeginFrame();
 		EditorUI::BuildMainDockLayout(EditorState);
 		Editor::OnOpenAssetRequested = [&EditorState, &World](const std::string& Path, const Reflection::Struct* Type)
 		{
@@ -1124,8 +1159,9 @@ namespace Columbus
 			if (Workspace.UpdateAlways)
 				Workspace.UpdateAlways(EditorState, World);
 		}
+		OpenStartupAssets(EditorState, World);
 
-		EditorUI::DrawWorkspaceWindow(EditorState, World);
+		EditorUI::DrawWorkspaceWindow(EditorState);
 
 		HEditorWorkspace& Active = GWorkspaces[EditorState.ActiveWorkspace];
 
@@ -1133,7 +1169,12 @@ namespace Columbus
 		if (bDockedWorkspace)
 			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
 
-		if (ImGui::Begin(EditorUI::ContentWindow, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse))
+		if (bDockedWorkspace)
+			ImGui::PushStyleColor(ImGuiCol_WindowBg, DebugUI::GetTheme().Background);
+		const bool bContentOpen = ImGui::Begin(EditorUI::ContentWindow, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse);
+		if (bDockedWorkspace)
+			ImGui::PopStyleColor();
+		if (bContentOpen)
 		{
 			// One dockspace shared by docked workspaces, kept alive while others are shown.
 			const ImGuiID DockId = ImGui::GetID("LevelDock");
@@ -1223,7 +1264,6 @@ namespace Columbus
 		World.MainView.RenderSize = Window.GetSize();
 
 		DebugUI::Context* UiContext = DebugUI::Create(&Window);
-		EditorUI::InitialiseWindowTitle(WindowFrame, device);
 
 		bool bRunning = true;
 
@@ -1373,7 +1413,7 @@ namespace Columbus
 					EditorUI::DrawActionMenus(Editor, World);
 					EditorUI::DrawToolsMenu(Editor);
 					WindowFrame.DocumentTitle = GetDocumentTitle(Editor, World);
-					EditorUI::DrawWindowFrame(Window.Window, WindowFrame);
+					EditorUI::DrawWindowFrame(Window.Window, WindowFrame, Editor);
 					Editor.bViewportFocused = false; // the active workspace sets it while drawing
 					DrawEditorUI(World, Editor);
 					if (Editor.bShowLoadedAssets)
@@ -1382,6 +1422,7 @@ namespace Columbus
 						ShowDebugStats(&Editor.bShowStats);
 					if (Editor.bShowRenderGraphViz)
 						ShowRenderGraphVisualiser(renderGraph, &Editor.bShowRenderGraphViz);
+					EditorUI::DrawKeyboardShortcutsWindow(Editor);
 					DrawUnsavedChangesPrompt(Editor, World);
 					Editor::TickAllModalWindows();
 					WindowFrame.bAllowDrag = !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);

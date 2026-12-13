@@ -5,7 +5,7 @@
 #include "Common/Image/Image.h"
 #include "Core/Serialisation.h"
 #include "Editor/CommonUI.h"
-#include "Lib/FontAwesome/FontAwesome.h"
+#include "Graphics/UIIcons.h"
 #include "Graphics/DebugUI.h"
 #include "Scene/LightmapUVs.h"
 #include "Scene/MeshAsset.h"
@@ -219,16 +219,15 @@ namespace Columbus
 
 	static bool DrawTextureChannelButton(const char* Label, bool bEnabled, const ImVec4& ActiveColor)
 	{
-		const ImVec4 DisabledColor(0.20f, 0.20f, 0.20f, 1.0f);
-		const ImVec4 HoverColor = bEnabled
-			? ImVec4(std::min(ActiveColor.x + 0.08f, 1.0f), std::min(ActiveColor.y + 0.08f, 1.0f), std::min(ActiveColor.z + 0.08f, 1.0f), 1.0f)
-			: ImVec4(0.28f, 0.28f, 0.28f, 1.0f);
-
-		ImGui::PushStyleColor(ImGuiCol_Button, bEnabled ? ActiveColor : DisabledColor);
-		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, HoverColor);
-		ImGui::PushStyleColor(ImGuiCol_ButtonActive, bEnabled ? ActiveColor : HoverColor);
-		const bool Pressed = ImGui::Button(Label, ImVec2(28.0f, 0.0f));
-		ImGui::PopStyleColor(3);
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		const ImVec4 Fill = bEnabled ? DebugUI::MixColour(Theme.Field, ActiveColor, 0.55f) : Theme.Field;
+		ImGui::PushStyleColor(ImGuiCol_Button, Fill);
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, DebugUI::MixColour(Fill, Theme.Text, 0.12f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, DebugUI::MixColour(Fill, Theme.Text, 0.2f));
+		ImGui::PushStyleColor(ImGuiCol_Text, bEnabled ? Theme.Text : Theme.TextFaint);
+		const float Size = ImGui::GetFrameHeight();
+		const bool Pressed = ImGui::Button(Label, ImVec2(Size, Size));
+		ImGui::PopStyleColor(4);
 		return Pressed;
 	}
 
@@ -252,7 +251,6 @@ namespace Columbus
 	{
 		std::filesystem::path DefaultPath = std::filesystem::path(GCurrentProject->BasePath + "/Data/Textures/");
 		std::filesystem::create_directories(DefaultPath);
-		TextureState.PreviewMipChangedThisFrame = false;
 		if (TextureState.PendingRefresh)
 		{
 			RefreshEditedTexture(TextureState, World.Device);
@@ -260,7 +258,7 @@ namespace Columbus
 		}
 
 		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
-		if (ImGui::Button(ICON_FA_FILE_IMPORT " Import"))
+		if (ImGui::Button(ICON_IMPORT " Import"))
 		{
 			char* Path = nullptr;
 			std::filesystem::path SourceDefaultPath = std::filesystem::path(GCurrentProject->BasePath) / "DataSrc";
@@ -276,7 +274,7 @@ namespace Columbus
 			}
 		}
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_FOLDER_OPEN " Open"))
+		if (ImGui::Button(ICON_FOLDER_OPEN " Open"))
 		{
 			char* Path = nullptr;
 			nfdresult_t Result = NFD_OpenDialog("cas", DefaultPath.make_preferred().string().c_str(), &Path);
@@ -291,7 +289,7 @@ namespace Columbus
 			}
 		}
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_SAVE " Save") && TextureState.CurrentTexture != nullptr)
+		if (ImGui::Button(ICON_SAVE " Save") && TextureState.CurrentTexture != nullptr)
 		{
 			std::filesystem::path SavePath;
 			if (!TextureState.CurrentPath.empty())
@@ -333,67 +331,8 @@ namespace Columbus
 				ImGui::TableNextRow();
 
 				ImGui::TableSetColumnIndex(0);
-				if (ImGui::BeginChild("TexturePreviewPanel", ImVec2(0.0f, 0.0f), true))
+				if (BeginPreviewPanel("TexturePreviewPanel"))
 				{
-					if (DrawTextureChannelButton("R", TextureState.ShowRed, ImVec4(0.70f, 0.18f, 0.18f, 1.0f)))
-						TextureState.ShowRed = !TextureState.ShowRed;
-					ImGui::SameLine();
-					if (DrawTextureChannelButton("G", TextureState.ShowGreen, ImVec4(0.18f, 0.60f, 0.22f, 1.0f)))
-						TextureState.ShowGreen = !TextureState.ShowGreen;
-					ImGui::SameLine();
-					if (DrawTextureChannelButton("B", TextureState.ShowBlue, ImVec4(0.18f, 0.36f, 0.74f, 1.0f)))
-						TextureState.ShowBlue = !TextureState.ShowBlue;
-					ImGui::SameLine();
-					if (DrawTextureChannelButton("A", TextureState.ShowAlpha, ImVec4(0.45f, 0.45f, 0.45f, 1.0f)))
-						TextureState.ShowAlpha = !TextureState.ShowAlpha;
-					ImGui::SameLine();
-					ImGui::Checkbox("Checker", &TextureState.ShowCheckerboard);
-					ImGui::SameLine();
-					ImGui::SetNextItemWidth(90.0f);
-					const int MaxMip = TextureState.CurrentTexture ? std::max(0, (int)TextureState.CurrentTexture->GetDesc().Mips - 1) : 0;
-					const int PreviousMip = TextureState.PreviewMip;
-					TextureState.PreviewMip = std::clamp(TextureState.PreviewMip, 0, MaxMip);
-					if (ImGui::SliderInt("Mip", &TextureState.PreviewMip, 0, MaxMip))
-					{
-						TextureState.PreviewMipChangedThisFrame = true;
-						if (!TextureState.PreviewAutoFit && TextureState.CurrentTexture != nullptr)
-						{
-							const float PreviousWidth = (float)Math::Max(1u, TextureState.CurrentTexture->GetDesc().Width >> PreviousMip);
-							const float NewWidth = (float)Math::Max(1u, TextureState.CurrentTexture->GetDesc().Width >> TextureState.PreviewMip);
-							TextureState.PreviewZoom = std::clamp(TextureState.PreviewZoom * (PreviousWidth / NewWidth), TexturePreviewMinZoom, TexturePreviewMaxZoom);
-						}
-					}
-					ImGui::SameLine();
-					if (ImGui::Button(ICON_FA_SEARCH_MINUS "##ZoomOut"))
-					{
-						const float BaseZoom = TextureState.PreviewAutoFit ? TextureState.PreviewFitZoom : TextureState.PreviewZoom;
-						TextureState.PreviewAutoFit = false;
-						TextureState.PreviewZoom = std::max(TexturePreviewMinZoom, BaseZoom * 0.5f);
-					}
-					ImGui::SameLine();
-					if (ImGui::Button(ICON_FA_SEARCH_PLUS "##ZoomIn"))
-					{
-						const float BaseZoom = TextureState.PreviewAutoFit ? TextureState.PreviewFitZoom : TextureState.PreviewZoom;
-						TextureState.PreviewAutoFit = false;
-						TextureState.PreviewZoom = std::min(TexturePreviewMaxZoom, BaseZoom * 2.0f);
-					}
-					ImGui::SameLine();
-					ImGui::SetNextItemWidth(110.0f);
-					float ZoomValue = TextureState.PreviewAutoFit ? TextureState.PreviewFitZoom : TextureState.PreviewZoom;
-					if (ImGui::SliderFloat("Zoom", &ZoomValue, TexturePreviewMinZoom, TexturePreviewMaxZoom, "%.3fx", ImGuiSliderFlags_Logarithmic))
-					{
-						TextureState.PreviewAutoFit = false;
-						TextureState.PreviewZoom = ZoomValue;
-					}
-					ImGui::SameLine();
-					if (ImGui::Button("Fit"))
-					{
-						TextureState.PreviewAutoFit = true;
-						TextureState.PreviewZoom = TextureState.PreviewFitZoom;
-						TextureState.PreviewPan = Vector2(0.0f, 0.0f);
-					}
-					ImGui::Separator();
-
 					const ImVec2 PreviewArea = ImGui::GetContentRegionAvail();
 					if (TextureState.CurrentTexture != nullptr)
 					{
@@ -483,26 +422,85 @@ namespace Columbus
 					else
 					{
 						ImGui::Dummy(PreviewArea);
-						const ImVec2 Min = ImGui::GetItemRectMin();
-						const ImVec2 Max = ImGui::GetItemRectMax();
-						const ImVec2 Center((Min.x + Max.x) * 0.5f, (Min.y + Max.y) * 0.5f);
-						ImGui::GetWindowDrawList()->AddText(ImVec2(Center.x - 68.0f, Center.y - ImGui::GetTextLineHeight()), IM_COL32(176, 182, 191, 255), "Import or open a texture");
-						ImGui::GetWindowDrawList()->AddText(ImVec2(Center.x - 58.0f, Center.y + 4.0f), IM_COL32(108, 114, 120, 255), "to see the preview.");
+						DrawPreviewEmptyHint("Import or open a texture", "to see the preview.");
 					}
+					// Read by the image above, next frame: the tools are drawn after it, over it.
+					TextureState.PreviewMipChangedThisFrame = false;
+
+					if (BeginPreviewOverlay("##TexturePreviewTools"))
+					{
+						if (DrawTextureChannelButton("R", TextureState.ShowRed, DebugUI::GetTheme().AxisX))
+							TextureState.ShowRed = !TextureState.ShowRed;
+						ImGui::SameLine();
+						if (DrawTextureChannelButton("G", TextureState.ShowGreen, DebugUI::GetTheme().AxisY))
+							TextureState.ShowGreen = !TextureState.ShowGreen;
+						ImGui::SameLine();
+						if (DrawTextureChannelButton("B", TextureState.ShowBlue, DebugUI::GetTheme().AxisZ))
+							TextureState.ShowBlue = !TextureState.ShowBlue;
+						ImGui::SameLine();
+						if (DrawTextureChannelButton("A", TextureState.ShowAlpha, DebugUI::GetTheme().TextDim))
+							TextureState.ShowAlpha = !TextureState.ShowAlpha;
+						ImGui::SameLine();
+						if (Editor::IconButton("##Checker", ICON_GRID, "Checkerboard behind transparent texels", TextureState.ShowCheckerboard))
+							TextureState.ShowCheckerboard = !TextureState.ShowCheckerboard;
+						ImGui::SameLine();
+						Editor::ToolbarDivider();
+						ImGui::SameLine();
+						ImGui::SetNextItemWidth(90.0f);
+						const int MaxMip = TextureState.CurrentTexture ? std::max(0, (int)TextureState.CurrentTexture->GetDesc().Mips - 1) : 0;
+						const int PreviousMip = TextureState.PreviewMip;
+						TextureState.PreviewMip = std::clamp(TextureState.PreviewMip, 0, MaxMip);
+						if (ImGui::SliderInt("##Mip", &TextureState.PreviewMip, 0, MaxMip, "Mip %d"))
+						{
+							TextureState.PreviewMipChangedThisFrame = true;
+							if (!TextureState.PreviewAutoFit && TextureState.CurrentTexture != nullptr)
+							{
+								const float PreviousWidth = (float)Math::Max(1u, TextureState.CurrentTexture->GetDesc().Width >> PreviousMip);
+								const float NewWidth = (float)Math::Max(1u, TextureState.CurrentTexture->GetDesc().Width >> TextureState.PreviewMip);
+								TextureState.PreviewZoom = std::clamp(TextureState.PreviewZoom * (PreviousWidth / NewWidth), TexturePreviewMinZoom, TexturePreviewMaxZoom);
+							}
+						}
+						ImGui::SameLine();
+						Editor::ToolbarDivider();
+						ImGui::SameLine();
+						if (Editor::IconButton("##ZoomOut", ICON_ZOOM_OUT, "Zoom out"))
+						{
+							const float BaseZoom = TextureState.PreviewAutoFit ? TextureState.PreviewFitZoom : TextureState.PreviewZoom;
+							TextureState.PreviewAutoFit = false;
+							TextureState.PreviewZoom = std::max(TexturePreviewMinZoom, BaseZoom * 0.5f);
+						}
+						ImGui::SameLine();
+						if (Editor::IconButton("##ZoomIn", ICON_ZOOM_IN, "Zoom in"))
+						{
+							const float BaseZoom = TextureState.PreviewAutoFit ? TextureState.PreviewFitZoom : TextureState.PreviewZoom;
+							TextureState.PreviewAutoFit = false;
+							TextureState.PreviewZoom = std::min(TexturePreviewMaxZoom, BaseZoom * 2.0f);
+						}
+						ImGui::SameLine();
+						ImGui::SetNextItemWidth(110.0f);
+						float ZoomValue = TextureState.PreviewAutoFit ? TextureState.PreviewFitZoom : TextureState.PreviewZoom;
+						if (ImGui::SliderFloat("##Zoom", &ZoomValue, TexturePreviewMinZoom, TexturePreviewMaxZoom, "%.3fx", ImGuiSliderFlags_Logarithmic))
+						{
+							TextureState.PreviewAutoFit = false;
+							TextureState.PreviewZoom = ZoomValue;
+						}
+						ImGui::SameLine();
+						if (Editor::IconButton("##Fit", ICON_MAXIMIZE, "Fit to the panel", TextureState.PreviewAutoFit))
+						{
+							TextureState.PreviewAutoFit = true;
+							TextureState.PreviewZoom = TextureState.PreviewFitZoom;
+							TextureState.PreviewPan = Vector2(0.0f, 0.0f);
+						}
+					}
+					EndPreviewOverlay();
 				}
 				ImGui::EndChild();
 
 				ImGui::TableSetColumnIndex(1);
 				if (TextureState.CurrentTexture != nullptr)
-				{
-					ImGui::TextWrapped("%s", TextureState.CurrentPath.empty() ? "<unsaved texture asset>" : TextureState.CurrentPath.c_str());
-					ImGui::Separator();
-				}
+					Editor::AssetHeader(ICON_IMAGE, DebugUI::Srgb(0xE57BB0), TextureState.CurrentPath, "Unsaved texture");
 				else
-				{
-					ImGui::TextDisabled("No texture loaded.");
-					ImGui::Separator();
-				}
+					Editor::EmptyState("No texture loaded", "Import or open one from the toolbar or Assets.");
 
 				if (ImGui::BeginChild("TexturePropertiesPanel", ImVec2(0.0f, 0.0f), false))
 				{
@@ -756,14 +754,14 @@ namespace Columbus
 
 	static void DrawMeshLightmapUVLayout(const Mesh2& Mesh, float Size)
 	{
-		static const ImU32 Palette[] = { IM_COL32(110, 180, 255, 255), IM_COL32(255, 170, 90, 255), IM_COL32(140, 230, 120, 255), IM_COL32(240, 120, 200, 255), IM_COL32(240, 230, 110, 255) };
+		static const ImU32 Palette[] = { DebugUI::SrgbU32(0x6EB4FF), DebugUI::SrgbU32(0xFFAA5A), DebugUI::SrgbU32(0x8CE678), DebugUI::SrgbU32(0xF078C8), DebugUI::SrgbU32(0xF0E66E) };
 		// ImGui's 16-bit index buffers make huge outline counts unsafe; the layout reads fine without them.
 		constexpr size_t MaxTriangles = 8000;
 
 		ImDrawList* DrawList = ImGui::GetWindowDrawList();
 		const ImVec2 Min = ImGui::GetCursorScreenPos();
 		const ImVec2 Max(Min.x + Size, Min.y + Size);
-		DrawList->AddRectFilled(Min, Max, IM_COL32(22, 22, 26, 255));
+		DrawList->AddRectFilled(Min, Max, DebugUI::SrgbU32(0x16161A));
 
 		size_t Drawn = 0, Total = 0;
 		for (size_t PrimitiveIndex = 0; PrimitiveIndex < Mesh.Primitives.size(); PrimitiveIndex++)
@@ -783,7 +781,7 @@ namespace Columbus
 			}
 		}
 
-		DrawList->AddRect(Min, Max, IM_COL32(110, 110, 120, 255));
+		DrawList->AddRect(Min, Max, DebugUI::SrgbU32(0x6E6E78));
 		ImGui::Dummy(ImVec2(Size, Size));
 		if (Drawn < Total)
 			ImGui::TextDisabled("Showing %llu of %llu triangles.", (unsigned long long)Drawn, (unsigned long long)Total);
@@ -802,17 +800,17 @@ namespace Columbus
 		if (HasUVs)
 		{
 			const float Coverage = CalculateLightmapUVCoverage(Mesh);
-			ImGui::Text("Lightmap UVs: charts cover %.0f%% of the square", Coverage * 100.0f);
+			Editor::PropertyText("Lightmap UVs", "charts cover %.0f%% of the square", Coverage * 100.0f);
 			if (Coverage < LightmapUVLowCoverage)
-				ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.3f, 1.0f), "Chart padding takes most of the square; raise LightmapUVResolution.");
+				ImGui::TextColored(DebugUI::GetTheme().Warning, "Chart padding takes most of the square; raise LightmapUVResolution.");
 		}
 		else
-			ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.3f, 1.0f), "No lightmap UVs: instances can't be lightmapped.");
+			ImGui::TextColored(DebugUI::GetTheme().Warning, "No lightmap UVs: instances can't be lightmapped.");
 
 		if (LightmapScaleField != nullptr)
 			Editor::Reflection_EditObjectField((char*)&Mesh, *LightmapScaleField);
 
-		if (ImGui::Button(HasUVs ? ICON_FA_SYNC " Regenerate Lightmap UVs" : ICON_FA_MAGIC " Generate Lightmap UVs"))
+		if (ImGui::Button(HasUVs ? ICON_REFRESH " Regenerate Lightmap UVs" : ICON_WAND " Generate Lightmap UVs"))
 			GenerateEditedMeshLightmapUVs(MeshState, World);
 		ImGui::SameLine();
 		ImGui::TextDisabled("Resolution: Import Settings > LightmapUVResolution");
@@ -978,9 +976,9 @@ namespace Columbus
 			const ImVec2 BackgroundMin(TextPosition.x - LabelPaddingX, TextPosition.y - LabelPaddingY);
 			const ImVec2 BackgroundMax(TextPosition.x + TextSize.x + LabelPaddingX, TextPosition.y + TextSize.y + LabelPaddingY);
 
-			DrawList->AddRectFilled(BackgroundMin, BackgroundMax, IM_COL32(14, 16, 20, 210), LabelCornerRounding);
-			DrawList->AddRect(BackgroundMin, BackgroundMax, IM_COL32(255, 255, 255, 34), LabelCornerRounding);
-			DrawList->AddText(TextPosition, IM_COL32(242, 246, 250, 255), Label.c_str());
+			DrawList->AddRectFilled(BackgroundMin, BackgroundMax, DebugUI::SrgbU32(0x0E1014, 0.824f), LabelCornerRounding);
+			DrawList->AddRect(BackgroundMin, BackgroundMax, DebugUI::SrgbU32(0xFFFFFF, 0.133f), LabelCornerRounding);
+			DrawList->AddText(TextPosition, DebugUI::SrgbU32(0xF2F6FA), Label.c_str());
 		}
 
 		DrawList->PopClipRect();
@@ -1056,7 +1054,7 @@ namespace Columbus
 		}
 
 		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
-		if (ImGui::Button(ICON_FA_FILE_IMPORT " Import"))
+		if (ImGui::Button(ICON_IMPORT " Import"))
 		{
 			char* Path = nullptr;
 			std::filesystem::path SourceDefaultPath = std::filesystem::path(GCurrentProject->BasePath) / "DataSrc";
@@ -1071,7 +1069,7 @@ namespace Columbus
 			}
 		}
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_FOLDER_OPEN " Open"))
+		if (ImGui::Button(ICON_FOLDER_OPEN " Open"))
 		{
 			char* Path = nullptr;
 			nfdresult_t Result = NFD_OpenDialog("cas,obj", DefaultPath.make_preferred().string().c_str(), &Path);
@@ -1087,7 +1085,7 @@ namespace Columbus
 			}
 		}
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_SAVE " Save") && MeshState.CurrentMesh != nullptr)
+		if (ImGui::Button(ICON_SAVE " Save") && MeshState.CurrentMesh != nullptr)
 		{
 			std::filesystem::path SavePath;
 			if (!MeshState.CurrentPath.empty())
@@ -1131,42 +1129,44 @@ namespace Columbus
 				ImGui::TableNextRow();
 
 				ImGui::TableSetColumnIndex(0);
-				if (ImGui::Button(ICON_FA_SYNC_ALT " Reset View"))
-					FrameMeshPreviewCamera(MeshState);
-				ImGui::SameLine();
-				ImGui::Checkbox("Wire", &MeshState.bShowWireframe);
-				ImGui::SameLine();
-				ImGui::Checkbox("Sockets", &MeshState.bShowSockets);
-				ImGui::SameLine();
-				ImGui::Checkbox("Collision", &MeshState.bShowCollision);
-				ImGui::SameLine();
-				ImGui::Checkbox("Bounds", &MeshState.bShowBounds);
-				ImGui::SameLine();
-				ImGui::Checkbox("Skeleton", &MeshState.bShowSkeleton);
-				ImGui::SameLine();
-				DrawPreviewLightingControls(MeshState.Preview, "MeshViewportRenderSettings");
-
-				if (ImGui::BeginChild("MeshPreviewPanel", ImVec2(0.0f, 0.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+				if (BeginPreviewPanel("MeshPreviewPanel"))
 				{
 					const HPreviewImageResult Image = DrawPreviewImage(MeshState.Preview, "Import or open a mesh", "to see the preview.");
 					if (Image.bDrawn && MeshState.CurrentMesh != nullptr && MeshState.bShowSockets)
 					{
 						DrawMeshSocketLabels(ImGui::GetWindowDrawList(), *MeshState.CurrentMesh, MeshState.Preview.ViewCamera, Image.Min, Image.Max);
 					}
+
+					if (BeginPreviewOverlay("##MeshPreviewTools"))
+					{
+						if (Editor::IconButton("##ResetView", ICON_FOCUS, "Reset view"))
+							FrameMeshPreviewCamera(MeshState);
+						ImGui::SameLine();
+						if (Editor::BeginDropdown("##MeshShow", ICON_EYE, "Show", "Overlays"))
+						{
+							Editor::MenuSection("Show");
+							ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+							const auto Toggle = [](const char* Label, bool& bValue) { if (Editor::MenuItem(nullptr, Label, nullptr, bValue)) bValue = !bValue; };
+							Toggle("Wireframe", MeshState.bShowWireframe);
+							Toggle("Sockets", MeshState.bShowSockets);
+							Toggle("Collision", MeshState.bShowCollision);
+							Toggle("Bounds", MeshState.bShowBounds);
+							Toggle("Skeleton", MeshState.bShowSkeleton);
+							ImGui::PopItemFlag();
+							Editor::EndDropdown();
+						}
+						ImGui::SameLine();
+						DrawPreviewLightingControls(MeshState.Preview, "MeshViewportRenderSettings");
+					}
+					EndPreviewOverlay();
 				}
 				ImGui::EndChild();
 
 				ImGui::TableSetColumnIndex(1);
 				if (MeshState.CurrentMesh != nullptr)
-				{
-					ImGui::TextWrapped("%s", MeshState.CurrentPath.empty() ? "<unsaved mesh asset>" : MeshState.CurrentPath.c_str());
-					ImGui::Separator();
-				}
+					Editor::AssetHeader(ICON_SHAPES, DebugUI::Srgb(0x6CA8FF), MeshState.CurrentPath, "Unsaved mesh");
 				else
-				{
-					ImGui::TextDisabled("No mesh loaded.");
-					ImGui::Separator();
-				}
+					Editor::EmptyState("No mesh loaded", "Import or open one from the toolbar or Assets.");
 
 				if (ImGui::BeginChild("MeshPropertiesPanel", ImVec2(0.0f, 0.0f), false))
 				{
@@ -1199,27 +1199,25 @@ namespace Columbus
 								SkinnedPrimitiveCount++;
 						}
 
-						ImGui::Text("Primitives: %d", (int)MeshState.CurrentMesh->Primitives.size());
-						ImGui::Text("Vertices: %llu", (unsigned long long)TotalVertices);
-						ImGui::Text("Indices: %llu", (unsigned long long)TotalIndices);
-						ImGui::Text("Skinned Primitives: %llu", (unsigned long long)SkinnedPrimitiveCount);
-						ImGui::Text("Morph Targets: %llu mesh channels, %llu primitive targets", (unsigned long long)MeshState.CurrentMesh->Morphs.size(), (unsigned long long)TotalMorphTargetsAcrossPrimitives);
-						ImGui::Text("Bounds Min: %.3f %.3f %.3f", MeshState.CurrentMesh->BoundingBox.Min.X, MeshState.CurrentMesh->BoundingBox.Min.Y, MeshState.CurrentMesh->BoundingBox.Min.Z);
-						ImGui::Text("Bounds Max: %.3f %.3f %.3f", MeshState.CurrentMesh->BoundingBox.Max.X, MeshState.CurrentMesh->BoundingBox.Max.Y, MeshState.CurrentMesh->BoundingBox.Max.Z);
+						Editor::PropertyText("Primitives", "%d", (int)MeshState.CurrentMesh->Primitives.size());
+						Editor::PropertyText("Vertices", "%llu", (unsigned long long)TotalVertices);
+						Editor::PropertyText("Indices", "%llu", (unsigned long long)TotalIndices);
+						Editor::PropertyText("Skinned Primitives", "%llu", (unsigned long long)SkinnedPrimitiveCount);
+						Editor::PropertyText("Morph Targets", "%llu mesh channels, %llu primitive targets", (unsigned long long)MeshState.CurrentMesh->Morphs.size(), (unsigned long long)TotalMorphTargetsAcrossPrimitives);
+						Editor::PropertyText("Bounds Min", "%.3f %.3f %.3f", MeshState.CurrentMesh->BoundingBox.Min.X, MeshState.CurrentMesh->BoundingBox.Min.Y, MeshState.CurrentMesh->BoundingBox.Min.Z);
+						Editor::PropertyText("Bounds Max", "%.3f %.3f %.3f", MeshState.CurrentMesh->BoundingBox.Max.X, MeshState.CurrentMesh->BoundingBox.Max.Y, MeshState.CurrentMesh->BoundingBox.Max.Z);
 
 						if (const Reflection::Field* SkeletonField = FindMeshField("Skeleton"))
 						{
-							ImGui::Separator();
-							ImGui::SeparatorText("Skeleton");
+							Editor::SectionTitle("Skeleton");
 							Editor::Reflection_EditObjectField((char*)MeshState.CurrentMesh, *SkeletonField);
 							if (Skeleton* SkeletonAsset = ResolveMeshEditorSkeleton(*MeshState.CurrentMesh))
-								ImGui::Text("Joints: %d", (int)SkeletonAsset->Joints.size());
+								Editor::PropertyText("Joints", "%d", (int)SkeletonAsset->Joints.size());
 							else
 								ImGui::TextDisabled("No skeleton assigned.");
 						}
 
-						ImGui::Separator();
-						ImGui::SeparatorText("Primitive Summary");
+						Editor::SectionTitle("Primitive Summary");
 						if (ImGui::BeginTable("MeshPrimitiveSummary", 10, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
 						{
 							ImGui::TableSetupColumn("Prim", ImGuiTableColumnFlags_WidthStretch, 0.55f);
@@ -1267,7 +1265,7 @@ namespace Columbus
 						}
 						ImGui::Separator();
 
-						ImGui::SeparatorText("Morph Targets");
+						Editor::SectionTitle("Morph Targets");
 						if (MeshState.MorphPreviewWeights.empty())
 						{
 							ImGui::TextDisabled("No morph targets.");
@@ -1322,28 +1320,24 @@ namespace Columbus
 						}
 						ImGui::Separator();
 
-						ImGui::SeparatorText("Import Settings");
+						Editor::SectionTitle("Import Settings");
 						if (Editor::Reflection_EditStructContents((char*)&MeshState.CurrentMesh->ImportSettings, Reflection::FindStruct<MeshImportSettings>()))
 							MeshState.PendingRefresh = true;
 
-						ImGui::Separator();
-						ImGui::SeparatorText("Lightmap");
+						Editor::SectionTitle("Lightmap");
 						DrawMeshLightmapSection(MeshState, World, FindMeshField("LightmapScale"));
 
-						ImGui::Separator();
-						ImGui::SeparatorText("Collision Settings");
+						Editor::SectionTitle("Collision Settings");
 						Editor::Reflection_EditStructContents((char*)&MeshState.CurrentMesh->DefaultCollisionSettings, Reflection::FindStruct<HCollisionSettings>());
 
-						ImGui::Separator();
-						ImGui::SeparatorText("Sockets");
+						Editor::SectionTitle("Sockets");
 						if (const Reflection::Field* SocketsField = FindMeshField("Sockets"))
 						{
 							if (Editor::Reflection_EditObjectField((char*)MeshState.CurrentMesh, *SocketsField))
 								MeshState.PreviewGeometryDirty = true;
 						}
 
-						ImGui::Separator();
-						ImGui::SeparatorText("Primitives");
+						Editor::SectionTitle("Primitives");
 						if (const Reflection::Field* PrimitivesField = FindMeshField("Primitives"))
 						{
 							if (Editor::Reflection_EditObjectField((char*)MeshState.CurrentMesh, *PrimitivesField))
@@ -1670,7 +1664,7 @@ namespace Columbus
 		std::filesystem::create_directories(DefaultPath);
 
 		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
-		if (ImGui::Button(ICON_FA_PLUS " New"))
+		if (ImGui::Button(ICON_PLUS " New"))
 		{
 			ResetMaterialEditorAsset(MaterialState);
 			MaterialState.CurrentMaterialStandalone = new Material();
@@ -1680,7 +1674,7 @@ namespace Columbus
 			MaterialState.Preview.Texture = nullptr;
 		}
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_FOLDER_OPEN " Open"))
+		if (ImGui::Button(ICON_FOLDER_OPEN " Open"))
 		{
 			char* Path = nullptr;
 			nfdresult_t Result = NFD_OpenDialog("mat", DefaultPath.make_preferred().string().c_str(), &Path);
@@ -1690,7 +1684,7 @@ namespace Columbus
 			}
 		}
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_SAVE " Save") && GetEditedMaterial(MaterialState))
+		if (ImGui::Button(ICON_SAVE " Save") && GetEditedMaterial(MaterialState))
 		{
 			std::filesystem::path SavePath;
 			if (!MaterialState.CurrentMaterial.Path.empty())
@@ -1732,48 +1726,32 @@ namespace Columbus
 				ImGui::TableNextRow();
 
 				ImGui::TableSetColumnIndex(0);
-				if (ImGui::Button(ICON_FA_SYNC_ALT " Reset View"))
-				{
-					MaterialState.Preview.Orbit = MaterialPreviewOrbit;
-				}
-				ImGui::SameLine();
-				const auto DrawShapeButton = [&](const char* Icon, HMaterialEditorState::EPreviewShape Shape, const char* Tooltip)
-				{
-					const bool bSelected = MaterialState.PreviewShape == Shape;
-					if (bSelected)
-						ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.176f, 0.286f, 0.420f, 1.0f));
-					if (ImGui::Button(Icon))
-						MaterialState.PreviewShape = Shape;
-					if (bSelected)
-						ImGui::PopStyleColor();
-					if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-						ImGui::SetTooltip("%s", Tooltip);
-				};
-				DrawShapeButton(ICON_FA_CIRCLE, HMaterialEditorState::EPreviewShape::Sphere, "Sphere");
-				ImGui::SameLine();
-				DrawShapeButton(ICON_FA_CUBE, HMaterialEditorState::EPreviewShape::Cube, "Cube");
-				ImGui::SameLine();
-				DrawShapeButton(ICON_FA_SQUARE, HMaterialEditorState::EPreviewShape::Plane, "Plane");
-				ImGui::SameLine();
-				DrawPreviewLightingControls(MaterialState.Preview, "MaterialViewportRenderSettings");
-
-				if (ImGui::BeginChild("MaterialPreview", ImVec2(0.0f, 0.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+				if (BeginPreviewPanel("MaterialPreview"))
 				{
 					DrawPreviewImage(MaterialState.Preview, "Create or open a material", "to start the preview.");
+
+					if (BeginPreviewOverlay("##MaterialPreviewTools"))
+					{
+						if (Editor::IconButton("##ResetView", ICON_FOCUS, "Reset view"))
+							MaterialState.Preview.Orbit = MaterialPreviewOrbit;
+						ImGui::SameLine();
+						static const char* const ShapeIcons[] = { ICON_CIRCLE, ICON_BOX, ICON_SQUARE };
+						static const char* const ShapeTooltips[] = { "Sphere", "Cube", "Plane" };
+						int Shape = (int)MaterialState.PreviewShape;
+						if (Editor::Segmented("##Shape", Shape, ShapeIcons, ShapeTooltips, 3))
+							MaterialState.PreviewShape = (HMaterialEditorState::EPreviewShape)Shape;
+						ImGui::SameLine();
+						DrawPreviewLightingControls(MaterialState.Preview, "MaterialViewportRenderSettings");
+					}
+					EndPreviewOverlay();
 				}
 				ImGui::EndChild();
 
 				ImGui::TableSetColumnIndex(1);
 				if (GetEditedMaterial(MaterialState))
-				{
-					ImGui::TextWrapped("%s", MaterialState.CurrentMaterial.Path.empty() ? "<unsaved material>" : MaterialState.CurrentMaterial.Path.c_str());
-					ImGui::Separator();
-				}
+					Editor::AssetHeader(ICON_PALETTE, DebugUI::Srgb(0xE0A43A), MaterialState.CurrentMaterial.Path, "Unsaved material");
 				else
-				{
-					ImGui::TextDisabled("No material loaded.");
-					ImGui::Separator();
-				}
+					Editor::EmptyState("No material loaded", "Create a new one or open one from the toolbar or Assets.");
 
 				if (ImGui::BeginChild("MaterialPropertiesPanel", ImVec2(0.0f, 0.0f), false))
 				{
@@ -2242,19 +2220,18 @@ namespace Columbus
 
 		assert(AnimationState.SelectedJoint < (int)SkeletonAsset->Joints.size());
 		const SkeletonJoint& Joint = SkeletonAsset->Joints[AnimationState.SelectedJoint];
-		ImGui::Separator();
-		ImGui::SeparatorText("Selected Joint");
-		ImGui::Text("Index: %d", AnimationState.SelectedJoint);
-		ImGui::Text("Name: %s", Joint.Name.empty() ? "<unnamed>" : Joint.Name.c_str());
-		ImGui::Text("Parent: %d", Joint.Parent);
-		ImGui::Text("Rest T: %.3f %.3f %.3f", Joint.RestLocal.Position.X, Joint.RestLocal.Position.Y, Joint.RestLocal.Position.Z);
-		ImGui::Text("Rest S: %.3f %.3f %.3f", Joint.RestLocal.Scale.X, Joint.RestLocal.Scale.Y, Joint.RestLocal.Scale.Z);
+		Editor::SectionTitle("Selected Joint");
+		Editor::PropertyText("Index", "%d", AnimationState.SelectedJoint);
+		Editor::PropertyText("Name", "%s", Joint.Name.empty() ? "<unnamed>" : Joint.Name.c_str());
+		Editor::PropertyText("Parent", "%d", Joint.Parent);
+		Editor::PropertyText("Rest T", "%.3f %.3f %.3f", Joint.RestLocal.Position.X, Joint.RestLocal.Position.Y, Joint.RestLocal.Position.Z);
+		Editor::PropertyText("Rest S", "%.3f %.3f %.3f", Joint.RestLocal.Scale.X, Joint.RestLocal.Scale.Y, Joint.RestLocal.Scale.Z);
 	}
 
 	static void DrawAnimationPreviewMeshList(HAnimationEditorState& AnimationState, EngineWorld& World)
 	{
-		ImGui::SeparatorText("Preview Meshes");
-		if (ImGui::Button(ICON_FA_PLUS " Add Mesh"))
+		Editor::SectionTitle("Preview Meshes");
+		if (ImGui::Button(ICON_PLUS " Add Mesh"))
 		{
 			char* Path = nullptr;
 			std::filesystem::path DefaultPath = std::filesystem::path(GCurrentProject->DataPath) / "Meshes";
@@ -2299,7 +2276,7 @@ namespace Columbus
 				ImGui::Text("%d", (int)PreviewMesh.Mesh->Morphs.size());
 				ImGui::TableNextColumn();
 				ImGui::PushID(MeshIndex);
-				if (ImGui::SmallButton(ICON_FA_TRASH))
+				if (ImGui::SmallButton(ICON_TRASH))
 					RemoveIndex = MeshIndex;
 				ImGui::PopID();
 			}
@@ -2315,8 +2292,7 @@ namespace Columbus
 	{
 		if (AnimationState.CurrentClip == nullptr)
 		{
-			ImGui::TextDisabled("No animation loaded.");
-			ImGui::Separator();
+			Editor::EmptyState("No animation loaded", "Open one from the toolbar or Assets.");
 			DrawAnimationPreviewMeshList(AnimationState, World);
 			return;
 		}
@@ -2324,17 +2300,15 @@ namespace Columbus
 		const AnimClip& Clip = *AnimationState.CurrentClip;
 		const Skeleton* SkeletonAsset = GetAnimationClipSkeleton(AnimationState);
 
-		ImGui::TextWrapped("%s", AnimationState.CurrentPath.empty() ? "<unsaved animation asset>" : AnimationState.CurrentPath.c_str());
-		ImGui::Separator();
-		ImGui::Text("Duration: %.3fs", Clip.Duration);
-		ImGui::Text("Joint Tracks: %d", (int)Clip.JointTracks.size());
-		ImGui::Text("Morph Tracks: %d", (int)Clip.MorphTracks.size());
-		ImGui::Text("Keys: %d", CountAnimationClipKeys(Clip));
-		ImGui::Text("Skeleton: %s", Clip.Skeleton.Path.empty() ? "<none>" : Clip.Skeleton.Path.c_str());
-		ImGui::Text("Joints: %d", SkeletonAsset != nullptr ? (int)SkeletonAsset->Joints.size() : 0);
+		Editor::AssetHeader(ICON_FILM, DebugUI::Srgb(0x5DB55F), AnimationState.CurrentPath, "Unsaved animation");
+		Editor::PropertyText("Duration", "%.3fs", Clip.Duration);
+		Editor::PropertyText("Joint Tracks", "%d", (int)Clip.JointTracks.size());
+		Editor::PropertyText("Morph Tracks", "%d", (int)Clip.MorphTracks.size());
+		Editor::PropertyText("Keys", "%d", CountAnimationClipKeys(Clip));
+		Editor::PropertyText("Skeleton", "%s", Clip.Skeleton.Path.empty() ? "<none>" : Clip.Skeleton.Path.c_str());
+		Editor::PropertyText("Joints", "%d", SkeletonAsset != nullptr ? (int)SkeletonAsset->Joints.size() : 0);
 
-		ImGui::Separator();
-		ImGui::SeparatorText("Skeleton");
+		Editor::SectionTitle("Skeleton");
 		if (ImGui::BeginChild("AnimationSkeletonHierarchy", ImVec2(0.0f, 240.0f), true))
 			DrawAnimationSkeletonHierarchy(AnimationState, SkeletonAsset);
 		ImGui::EndChild();
@@ -2367,61 +2341,67 @@ namespace Columbus
 		for (const KeyType& Key : Keys)
 		{
 			const float X = Min.x + Math::Clamp(Key.Time / Duration, 0.0f, 1.0f) * Width;
-			DrawAnimationTimelineKey(DrawList, ImVec2(X, Y), 4.5f, Colour, IM_COL32(12, 14, 18, 255));
+			DrawAnimationTimelineKey(DrawList, ImVec2(X, Y), 4.5f, Colour, DebugUI::SrgbU32(0x0C0E12));
 		}
 	}
 
 	static void DrawAnimationTimelineTrackBackground(ImDrawList* DrawList, const ImVec2& Min, const ImVec2& Max, int RowIndex)
 	{
-		const ImU32 Fill = (RowIndex % 2) == 0 ? IM_COL32(24, 27, 31, 255) : IM_COL32(29, 32, 37, 255);
+		const ImU32 Fill = (RowIndex % 2) == 0 ? DebugUI::SrgbU32(0x181B1F) : DebugUI::SrgbU32(0x1D2025);
 		DrawList->AddRectFilled(Min, Max, Fill);
-		DrawList->AddLine(ImVec2(Min.x, Max.y), Max, IM_COL32(46, 50, 57, 255), 1.0f);
+		DrawList->AddLine(ImVec2(Min.x, Max.y), Max, DebugUI::SrgbU32(0x2E3239), 1.0f);
 	}
 
 	static void DrawAnimationTimeline(HAnimationEditorState& AnimationState)
 	{
 		const float Duration = GetAnimationDuration(AnimationState);
-		if (ImGui::Button(ICON_FA_FAST_BACKWARD "##AnimRewind"))
+		if (Editor::IconButton("##AnimRewind", ICON_SKIP_BACK, "Back to the start"))
 		{
 			AnimationState.Time = 0.0f;
 			AnimationState.bPlaying = false;
 		}
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_STEP_BACKWARD "##AnimStepBack"))
+		if (Editor::IconButton("##AnimStepBack", ICON_STEP_BACK, "Previous frame (1/60 s)"))
 			AnimationState.Time = Math::Clamp(AnimationState.Time - 1.0f / 60.0f, 0.0f, Duration);
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_BACKWARD "##AnimPlayBack"))
+		if (Editor::IconButton("##AnimPlayBack", ICON_REWIND, "Play backwards", AnimationState.bPlaying && AnimationState.Speed < 0.0f))
 		{
 			AnimationState.Speed = -Math::Max(Math::Abs(AnimationState.Speed), 1.0f);
 			AnimationState.bPlaying = true;
 		}
 		ImGui::SameLine();
-		if (ImGui::Button(AnimationState.bPlaying ? ICON_FA_PAUSE "##AnimPause" : ICON_FA_PLAY "##AnimPlay"))
+		if (Editor::IconButton("##AnimPlay", AnimationState.bPlaying ? ICON_PAUSE : ICON_PLAY, AnimationState.bPlaying ? "Pause" : "Play", AnimationState.bPlaying))
 			AnimationState.bPlaying = !AnimationState.bPlaying;
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_FORWARD "##AnimPlayForward"))
+		if (Editor::IconButton("##AnimPlayForward", ICON_FAST_FORWARD, "Play forwards", AnimationState.bPlaying && AnimationState.Speed > 0.0f))
 		{
 			AnimationState.Speed = Math::Max(Math::Abs(AnimationState.Speed), 1.0f);
 			AnimationState.bPlaying = true;
 		}
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_STEP_FORWARD "##AnimStepForward"))
+		if (Editor::IconButton("##AnimStepForward", ICON_STEP_FORWARD, "Next frame (1/60 s)"))
 			AnimationState.Time = Math::Clamp(AnimationState.Time + 1.0f / 60.0f, 0.0f, Duration);
 		ImGui::SameLine();
-		ImGui::Checkbox("Loop", &AnimationState.bLoop);
+		if (Editor::IconButton("##AnimLoop", ICON_REFRESH, "Loop", AnimationState.bLoop))
+			AnimationState.bLoop = !AnimationState.bLoop;
 		ImGui::SameLine();
-		ImGui::SetNextItemWidth(110.0f);
-		ImGui::SliderFloat("Speed", &AnimationState.Speed, -4.0f, 4.0f, "%.2f");
+		Editor::ToolbarDivider();
 		ImGui::SameLine();
-		ImGui::SetNextItemWidth(220.0f);
-		ImGui::SliderFloat("Time", &AnimationState.Time, 0.0f, Math::Max(Duration, 0.001f), "%.3f");
+		ImGui::SetNextItemWidth(130.0f);
+		ImGui::SliderFloat("##Speed", &AnimationState.Speed, -4.0f, 4.0f, "Speed %.2fx");
 		ImGui::SameLine();
-		ImGui::TextDisabled("/ %.3f", Duration);
+		ImGui::SetNextItemWidth(260.0f);
+		ImGui::SliderFloat("##Time", &AnimationState.Time, 0.0f, Math::Max(Duration, 0.001f), "%.3f s");
+		ImGui::SameLine();
+		ImGui::AlignTextToFramePadding();
+		ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Mono), 0.0f);
+		Editor::TextFaint("/ %.3f s", Duration);
+		ImGui::PopFont();
 
 		ImGui::Spacing();
 		if (AnimationState.CurrentClip == nullptr)
 		{
-			ImGui::TextDisabled("No animation loaded.");
+			Editor::EmptyState("No tracks to show", "Open an animation to see its keys.");
 			return;
 		}
 
@@ -2462,11 +2442,11 @@ namespace Columbus
 			}
 
 			ImDrawList* DrawList = ImGui::GetWindowDrawList();
-			DrawList->AddRectFilled(CanvasMin, CanvasMax, IM_COL32(18, 20, 24, 255));
-			DrawList->AddRectFilled(ImVec2(CanvasMin.x, CanvasMin.y), ImVec2(CanvasMax.x, CanvasMin.y + HeaderHeight), IM_COL32(31, 35, 41, 255));
-			DrawList->AddText(ImVec2(CanvasMin.x + 8.0f, CanvasMin.y + 4.0f), IM_COL32(172, 179, 190, 255), "Track");
-			DrawList->AddText(ImVec2(TrackMinX + 4.0f, CanvasMin.y + 4.0f), IM_COL32(172, 179, 190, 255), "Keys");
-			DrawList->AddLine(ImVec2(TrackMinX, CanvasMin.y), ImVec2(TrackMinX, CanvasMax.y), IM_COL32(55, 61, 70, 255), 1.0f);
+			DrawList->AddRectFilled(CanvasMin, CanvasMax, DebugUI::SrgbU32(0x121418));
+			DrawList->AddRectFilled(ImVec2(CanvasMin.x, CanvasMin.y), ImVec2(CanvasMax.x, CanvasMin.y + HeaderHeight), DebugUI::SrgbU32(0x1F2329));
+			DrawList->AddText(ImVec2(CanvasMin.x + 8.0f, CanvasMin.y + 4.0f), DebugUI::SrgbU32(0xACB3BE), "Track");
+			DrawList->AddText(ImVec2(TrackMinX + 4.0f, CanvasMin.y + 4.0f), DebugUI::SrgbU32(0xACB3BE), "Keys");
+			DrawList->AddLine(ImVec2(TrackMinX, CanvasMin.y), ImVec2(TrackMinX, CanvasMax.y), DebugUI::SrgbU32(0x373D46), 1.0f);
 
 			int RowIndex = 0;
 			const auto DrawJointTrack = [&](const AnimJointTrack& Track)
@@ -2476,12 +2456,12 @@ namespace Columbus
 				const ImVec2 RowMax(CanvasMax.x, RowY + RowHeight);
 				DrawAnimationTimelineTrackBackground(DrawList, RowMin, RowMax, RowIndex);
 
-				const std::string Label = std::string(ICON_FA_BONE " ") + (Track.JointName.empty() ? ("Joint " + std::to_string(Track.JointIndex)) : Track.JointName);
-				DrawList->AddText(ImVec2(CanvasMin.x + 8.0f, RowY + 4.0f), IM_COL32(224, 229, 237, 255), Label.c_str());
+				const std::string Label = std::string(ICON_BONE " ") + (Track.JointName.empty() ? ("Joint " + std::to_string(Track.JointIndex)) : Track.JointName);
+				DrawList->AddText(ImVec2(CanvasMin.x + 8.0f, RowY + 4.0f), DebugUI::SrgbU32(0xE0E5ED), Label.c_str());
 				const float CenterY = RowY + RowHeight * 0.5f;
-				DrawAnimationTimelineKeys(DrawList, Track.Translations, Duration, ImVec2(TrackMinX, RowY), TrackWidth, CenterY - 5.0f, IM_COL32(255, 194, 84, 255));
-				DrawAnimationTimelineKeys(DrawList, Track.Rotations, Duration, ImVec2(TrackMinX, RowY), TrackWidth, CenterY, IM_COL32(96, 176, 255, 255));
-				DrawAnimationTimelineKeys(DrawList, Track.Scales, Duration, ImVec2(TrackMinX, RowY), TrackWidth, CenterY + 5.0f, IM_COL32(117, 220, 126, 255));
+				DrawAnimationTimelineKeys(DrawList, Track.Translations, Duration, ImVec2(TrackMinX, RowY), TrackWidth, CenterY - 5.0f, DebugUI::SrgbU32(0xFFC254));
+				DrawAnimationTimelineKeys(DrawList, Track.Rotations, Duration, ImVec2(TrackMinX, RowY), TrackWidth, CenterY, DebugUI::SrgbU32(0x60B0FF));
+				DrawAnimationTimelineKeys(DrawList, Track.Scales, Duration, ImVec2(TrackMinX, RowY), TrackWidth, CenterY + 5.0f, DebugUI::SrgbU32(0x75DC7E));
 				RowIndex++;
 			};
 
@@ -2492,9 +2472,9 @@ namespace Columbus
 				const ImVec2 RowMax(CanvasMax.x, RowY + RowHeight);
 				DrawAnimationTimelineTrackBackground(DrawList, RowMin, RowMax, RowIndex);
 
-				const std::string Label = std::string(ICON_FA_SLIDERS_H " ") + (Track.MorphName.empty() ? ("Morph " + std::to_string(Track.MorphIndex)) : Track.MorphName);
-				DrawList->AddText(ImVec2(CanvasMin.x + 8.0f, RowY + 4.0f), IM_COL32(224, 229, 237, 255), Label.c_str());
-				DrawAnimationTimelineKeys(DrawList, Track.Weights, Duration, ImVec2(TrackMinX, RowY), TrackWidth, RowY + RowHeight * 0.5f, IM_COL32(225, 126, 255, 255));
+				const std::string Label = std::string(ICON_SLIDERS " ") + (Track.MorphName.empty() ? ("Morph " + std::to_string(Track.MorphIndex)) : Track.MorphName);
+				DrawList->AddText(ImVec2(CanvasMin.x + 8.0f, RowY + 4.0f), DebugUI::SrgbU32(0xE0E5ED), Label.c_str());
+				DrawAnimationTimelineKeys(DrawList, Track.Weights, Duration, ImVec2(TrackMinX, RowY), TrackWidth, RowY + RowHeight * 0.5f, DebugUI::SrgbU32(0xE17EFF));
 				RowIndex++;
 			};
 
@@ -2506,7 +2486,7 @@ namespace Columbus
 			if (Duration > 0.0f)
 			{
 				const float TimeX = TrackMinX + Math::Clamp(AnimationState.Time / Duration, 0.0f, 1.0f) * TrackWidth;
-				DrawList->AddLine(ImVec2(TimeX, CanvasMin.y), ImVec2(TimeX, CanvasMax.y), IM_COL32(255, 92, 70, 255), 2.0f);
+				DrawList->AddLine(ImVec2(TimeX, CanvasMin.y), ImVec2(TimeX, CanvasMax.y), DebugUI::SrgbU32(0xFF5C46), 2.0f);
 			}
 		}
 		ImGui::EndChild();
@@ -2518,7 +2498,7 @@ namespace Columbus
 		std::filesystem::create_directories(DefaultPath);
 
 		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
-		if (ImGui::Button(ICON_FA_FOLDER_OPEN " Open"))
+		if (ImGui::Button(ICON_FOLDER_OPEN " Open"))
 		{
 			char* Path = nullptr;
 			nfdresult_t Result = NFD_OpenDialog("canim", DefaultPath.make_preferred().string().c_str(), &Path);
@@ -2532,13 +2512,6 @@ namespace Columbus
 				}
 			}
 		}
-		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_SYNC_ALT " Reset View"))
-			FrameAnimationPreviewCamera(AnimationState);
-		ImGui::SameLine();
-		ImGui::Checkbox("Skeleton", &AnimationState.bShowSkeleton);
-		ImGui::SameLine();
-		DrawPreviewLightingControls(AnimationState.Preview, "AnimationViewportRenderSettings");
 		ImGui::PopStyleVar();
 
 		ImGui::Spacing();
@@ -2555,9 +2528,21 @@ namespace Columbus
 				ImGui::TableNextRow();
 
 				ImGui::TableSetColumnIndex(0);
-				if (ImGui::BeginChild("AnimationPreviewPanel", ImVec2(0.0f, 0.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+				if (BeginPreviewPanel("AnimationPreviewPanel"))
 				{
 					DrawPreviewImage(AnimationState.Preview, "Open an animation", "to see the preview.");
+
+					if (BeginPreviewOverlay("##AnimationPreviewTools"))
+					{
+						if (Editor::IconButton("##ResetView", ICON_FOCUS, "Reset view"))
+							FrameAnimationPreviewCamera(AnimationState);
+						ImGui::SameLine();
+						if (Editor::IconButton("##Skeleton", ICON_BONE, "Show skeleton", AnimationState.bShowSkeleton))
+							AnimationState.bShowSkeleton = !AnimationState.bShowSkeleton;
+						ImGui::SameLine();
+						DrawPreviewLightingControls(AnimationState.Preview, "AnimationViewportRenderSettings");
+					}
+					EndPreviewOverlay();
 				}
 				ImGui::EndChild();
 
@@ -2871,12 +2856,12 @@ namespace Columbus
 		std::filesystem::path DefaultPath = std::filesystem::path(GCurrentProject->BasePath + "/Data/Particles/");
 
 		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
-		if (ImGui::Button(ICON_FA_PLUS " New"))
+		if (ImGui::Button(ICON_PLUS " New"))
 		{
 			CreateTransientParticleAsset(ParticleState);
 		}
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_FOLDER_OPEN " Open"))
+		if (ImGui::Button(ICON_FOLDER_OPEN " Open"))
 		{
 			char* Path = nullptr;
 			nfdresult_t result = NFD_OpenDialog("par", DefaultPath.make_preferred().string().c_str(), &Path);
@@ -2887,7 +2872,7 @@ namespace Columbus
 		}
 
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_SAVE " Save") && GetEditedParticleSettings(ParticleState))
+		if (ImGui::Button(ICON_SAVE " Save") && GetEditedParticleSettings(ParticleState))
 		{
 			std::string pathCorrect = IsTransientParticleEditorPath(ParticleState.CurrentSystem.Path) ? std::string() : ParticleState.CurrentSystem.Path;
 
@@ -2929,58 +2914,53 @@ namespace Columbus
 				ImGui::TableNextRow();
 
 				ImGui::TableSetColumnIndex(0);
-				if (ImGui::Button(ICON_FA_SYNC_ALT " Reset View"))
-				{
-					ParticleState.Preview.Orbit.Yaw = 135.0f;
-					ParticleState.Preview.Orbit.Pitch = -12.0f;
-					ParticleState.Preview.Orbit.Distance = GetEditedParticleSettings(ParticleState) ? DefaultParticlePreviewDistance(*GetEditedParticleSettings(ParticleState)) : 4.0f;
-				}
-				ImGui::SameLine();
-				const bool bFollowPreviewCamera = ParticleState.PreviewBillboardMode == HParticleEditorState::EPreviewBillboardMode::FollowPreviewCamera;
-				if (ImGui::Button("Live Facing", bFollowPreviewCamera))
-				{
-					ParticleState.PreviewBillboardMode = HParticleEditorState::EPreviewBillboardMode::FollowPreviewCamera;
-				}
-				ImGui::SameLine();
-				const bool bFixedReference = ParticleState.PreviewBillboardMode == HParticleEditorState::EPreviewBillboardMode::FixedReference;
-				if (ImGui::Button("Fixed Facing", bFixedReference))
-				{
-					ParticleState.PreviewBillboardMode = HParticleEditorState::EPreviewBillboardMode::FixedReference;
-					ParticleState.PreviewReferenceYaw = ParticleState.Preview.Orbit.Yaw;
-					ParticleState.PreviewReferencePitch = ParticleState.Preview.Orbit.Pitch;
-					ParticleState.PreviewReferenceDistance = ParticleState.Preview.Orbit.Distance;
-				}
-				if (bFixedReference)
-				{
-					ImGui::SameLine();
-					if (ImGui::Button(ICON_FA_CAMERA " Capture View"))
-					{
-						ParticleState.PreviewReferenceYaw = ParticleState.Preview.Orbit.Yaw;
-						ParticleState.PreviewReferencePitch = ParticleState.Preview.Orbit.Pitch;
-						ParticleState.PreviewReferenceDistance = ParticleState.Preview.Orbit.Distance;
-					}
-				}
-
-				if (ImGui::BeginChild("ParticlePreview", ImVec2(0.0f, 0.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+				if (BeginPreviewPanel("ParticlePreview"))
 				{
 					DrawPreviewImage(ParticleState.Preview, "Create or open a particle system", "to start the preview.", ParticleState.CurrentSystem.IsValid());
+
+					if (BeginPreviewOverlay("##ParticlePreviewTools"))
+					{
+						if (Editor::IconButton("##ResetView", ICON_FOCUS, "Reset view"))
+						{
+							ParticleState.Preview.Orbit.Yaw = 135.0f;
+							ParticleState.Preview.Orbit.Pitch = -12.0f;
+							ParticleState.Preview.Orbit.Distance = GetEditedParticleSettings(ParticleState) ? DefaultParticlePreviewDistance(*GetEditedParticleSettings(ParticleState)) : 4.0f;
+						}
+						ImGui::SameLine();
+						const bool bFixedReference = ParticleState.PreviewBillboardMode == HParticleEditorState::EPreviewBillboardMode::FixedReference;
+						if (Editor::BeginDropdown("##Facing", ICON_CAMERA, bFixedReference ? "Fixed Facing" : "Live Facing", "Which camera billboards face"))
+						{
+							if (Editor::MenuItem(nullptr, "Live Facing", nullptr, !bFixedReference, true, true))
+								ParticleState.PreviewBillboardMode = HParticleEditorState::EPreviewBillboardMode::FollowPreviewCamera;
+							if (Editor::MenuItem(nullptr, "Fixed Facing", nullptr, bFixedReference, true, true) && !bFixedReference)
+							{
+								ParticleState.PreviewBillboardMode = HParticleEditorState::EPreviewBillboardMode::FixedReference;
+								ParticleState.PreviewReferenceYaw = ParticleState.Preview.Orbit.Yaw;
+								ParticleState.PreviewReferencePitch = ParticleState.Preview.Orbit.Pitch;
+								ParticleState.PreviewReferenceDistance = ParticleState.Preview.Orbit.Distance;
+							}
+							ImGui::Separator();
+							if (Editor::MenuItem(ICON_CAMERA, "Capture Current View", nullptr, false, bFixedReference))
+							{
+								ParticleState.PreviewReferenceYaw = ParticleState.Preview.Orbit.Yaw;
+								ParticleState.PreviewReferencePitch = ParticleState.Preview.Orbit.Pitch;
+								ParticleState.PreviewReferenceDistance = ParticleState.Preview.Orbit.Distance;
+							}
+							Editor::EndDropdown();
+						}
+					}
+					EndPreviewOverlay();
 				}
 				ImGui::EndChild();
 
 				ImGui::TableSetColumnIndex(1);
 				if (GetEditedParticleSettings(ParticleState))
 				{
-					ImGui::TextWrapped("%s",
-						ParticleState.CurrentSystem.Path.empty() || IsTransientParticleEditorPath(ParticleState.CurrentSystem.Path)
-						? "<unsaved particle system>"
-						: ParticleState.CurrentSystem.Path.c_str());
-					ImGui::Separator();
+					const bool bUnsaved = ParticleState.CurrentSystem.Path.empty() || IsTransientParticleEditorPath(ParticleState.CurrentSystem.Path);
+					Editor::AssetHeader(ICON_SPARKLES, DebugUI::Srgb(0xB383F5), bUnsaved ? std::string() : ParticleState.CurrentSystem.Path, "Unsaved particle system");
 				}
 				else
-				{
-					ImGui::TextDisabled("No particle system loaded.");
-					ImGui::Separator();
-				}
+					Editor::EmptyState("No particle system loaded", "Create a new one or open one from the toolbar or Assets.");
 
 				if (ImGui::BeginChild("ParticlePropertiesPanel", ImVec2(0.0f, 0.0f), false))
 				{
@@ -3006,13 +2986,13 @@ namespace Columbus
 	void RegisterAssetEditorWorkspaces()
 	{
 		HEditorWorkspace Audio;
-		Audio.Label = ICON_FA_VOLUME_UP " Audio";
-		Audio.Draw  = [](HEditorState&, EngineWorld&) { ImGui::TextDisabled("Audio event editing is not wired up in this build yet."); };
+		Audio.Label = ICON_VOLUME " Audio";
+		Audio.Draw  = [](HEditorState&, EngineWorld&) { Editor::EmptyState("Audio editing is not built yet", "Audio events will be edited here."); };
 		RegisterEditorWorkspace(std::move(Audio));
 
 		auto TextureState = std::make_shared<HTextureEditorState>();
 		HEditorWorkspace Textures;
-		Textures.Label        = ICON_FA_FILE_IMAGE " Textures";
+		Textures.Label        = ICON_IMAGE " Textures";
 		Textures.AssetTypes   = { Reflection::FindStruct<Texture2>() };
 		Textures.OpenAsset    = [TextureState](HEditorState&, EngineWorld& World, const std::string& Path) { return OpenTextureAsset(*TextureState, World.Device, Path); };
 		Textures.UpdateAlways = [](HEditorState&, EngineWorld& World) { FlushRetiredTextureEditorTextures(World.Device); };
@@ -3026,7 +3006,7 @@ namespace Columbus
 
 		auto MeshState = std::make_shared<HMeshEditorState>();
 		HEditorWorkspace Meshes;
-		Meshes.Label      = ICON_FA_CUBE " Meshes";
+		Meshes.Label      = ICON_BOX " Meshes";
 		Meshes.AssetTypes = { Reflection::FindStruct<Mesh2>() };
 		Meshes.OpenAsset  = [MeshState](HEditorState&, EngineWorld& World, const std::string& Path) { return OpenMeshAsset(*MeshState, World, Path); };
 		Meshes.Update     = [MeshState](HEditorState&, EngineWorld& World) { UpdateMeshPreview(*MeshState, World); };
@@ -3038,7 +3018,7 @@ namespace Columbus
 		// Material and particle workspaces switch even when loading fails: opening has already closed the previous asset.
 		auto MaterialState = std::make_shared<HMaterialEditorState>();
 		HEditorWorkspace Materials;
-		Materials.Label      = ICON_FA_CIRCLE " Materials";
+		Materials.Label      = ICON_CIRCLE " Materials";
 		Materials.AssetTypes = { Reflection::FindStruct<Material>() };
 		Materials.OpenAsset  = [MaterialState](HEditorState&, EngineWorld&, const std::string& Path) { OpenMaterialAsset(*MaterialState, Path); return true; };
 		Materials.Update     = [MaterialState](HEditorState&, EngineWorld& World) { UpdateMaterialPreview(*MaterialState, World); };
@@ -3049,7 +3029,7 @@ namespace Columbus
 
 		auto ParticleState = std::make_shared<HParticleEditorState>();
 		HEditorWorkspace Particles;
-		Particles.Label      = ICON_FA_BRAILLE " Particles";
+		Particles.Label      = ICON_SPARKLES " Particles";
 		Particles.AssetTypes = { Reflection::FindStruct<HParticleEmitterSettings>() };
 		Particles.OpenAsset  = [ParticleState](HEditorState&, EngineWorld&, const std::string& Path) { OpenParticleAsset(*ParticleState, Path); return true; };
 		Particles.Update     = [ParticleState](HEditorState& Editor, EngineWorld& World) { UpdateParticlePreview(*ParticleState, World.Device, Editor.DeltaTime); };
@@ -3063,7 +3043,7 @@ namespace Columbus
 
 		auto AnimationState = std::make_shared<HAnimationEditorState>();
 		HEditorWorkspace Animation;
-		Animation.Label      = ICON_FA_PROJECT_DIAGRAM " Animation";
+		Animation.Label      = ICON_FILM " Animation";
 		Animation.AssetTypes = { Reflection::FindStruct<AnimClip>() };
 		Animation.OpenAsset  = [AnimationState](HEditorState&, EngineWorld&, const std::string& Path) { return OpenAnimationAsset(*AnimationState, Path); };
 		Animation.Update     = [AnimationState](HEditorState& Editor, EngineWorld& World) { UpdateAnimationPreview(*AnimationState, World, Editor.DeltaTime); };

@@ -4,6 +4,7 @@
 #include "Editor/EditorUndo.h"
 
 #include "Core/CVar.h"
+#include "Core/CommandLine.h"
 #include "Editor/CommonUI.h"
 #include "Scene/Project.h"
 #include "Scene/LevelLightingAsset.h"
@@ -17,7 +18,7 @@
 #include <SDL.h>
 
 #include "Lib/imgui/imgui_internal.h"
-#include "Lib/ImGuizmo/ImGuizmo.h"
+#include "Lib/ImGuizmo/src/ImGuizmo.h"
 #include "Lib/nativefiledialog/src/include/nfd.h"
 #include "Lib/json/single_include/nlohmann/json.hpp"
 
@@ -53,6 +54,8 @@ namespace Columbus
 		bool bIsViewportFocused = false;
 		bool bIsOutlinerFocused = false;
 		ImGuizmo::OPERATION GizmoOperation = ImGuizmo::OPERATION::TRANSLATE;
+		ImGuizmo::MODE GizmoMode = ImGuizmo::MODE::LOCAL; // moves and rotations along world or the thing's own axes
+		std::string ThingsFilter; // Things search
 
 		// Gizmo snapping, in increments from where a drag starts. Holding Ctrl while dragging inverts bSnap.
 		bool  bSnap = false;
@@ -86,7 +89,9 @@ namespace Columbus
 		std::unique_ptr<DeferredRenderContext>    DeferredContext;
 		std::unique_ptr<PathTracingRenderContext> PathTracingContext;
 		RenderGraphTextureRef FinalTexture = -1;
+		// Owned by the graph, so only valid in the frame that rendered it: see DropStaleRenderTexture
 		Texture2* RenderTexture = nullptr;
+		bool bRenderTextureFresh = false;
 
 		// Selection, kept by stable id: the pointers are refreshed from the ids, and deleted things drop
 		// out. The primary thing, the last one selected, is SelectedThing: Properties edits it and the
@@ -683,6 +688,22 @@ namespace Columbus
 		RecordThingCreated(Level, World, NewThing, "Create");
 	}
 
+	// Places a level instance (a sublevel) chosen in a file dialog.
+	static void PlaceLevelInstanceWithDialog(EngineWorld& World, HLevelEditorState& Level)
+	{
+		char* Path = nullptr;
+		std::filesystem::path LevelsDefaultPath = std::filesystem::path(GCurrentProject->BasePath + "/Data/Levels/");
+		if (NFD_OpenDialog("clvl", LevelsDefaultPath.make_preferred().string().c_str(), &Path) == NFD_OKAY)
+		{
+			std::string PathStr = AssetSystem::Get().MakePathRelativeToBakedFolder(Path);
+			free(Path);
+			RecordThingCreated(Level, World, World.AddLevelInstance(AssetRef<HLevel>(PathStr)), "Place");
+		}
+	}
+
+	static const char* GetThingTypeIcon(AThing* Thing);
+	static ImVec4 GetThingTypeColour(AThing* Thing);
+
 	static void DrawCreateThingPopup(EngineWorld& World, HLevelEditorState& Level)
 	{
 		if (ImGui::BeginPopup("CreateThingPopup"))
@@ -706,7 +727,7 @@ namespace Columbus
 					if (!Type->Children.empty())
 					{
 						// Make the type itself clickable
-						if (ImGui::MenuItem(Type->Name))
+						if (Editor::MenuItem(nullptr, Type->Name))
 							CreateThingInFrontOfCamera(World, Level, Type);
 
 						// Add submenu for children
@@ -719,15 +740,20 @@ namespace Columbus
 					}
 					else // Otherwise create a clickable item
 					{
-						if (ImGui::MenuItem(Type->Name))
+						if (Editor::MenuItem(nullptr, Type->Name))
 							CreateThingInFrontOfCamera(World, Level, Type);
 					}
 				}
 			};
 
 			// Start with AThing base class to show full hierarchy
+			Editor::MenuSection("Create thing");
 			const auto* ThingBase = Reflection::FindStruct<AThing>();
 			MenuDrawer::DrawTypeMenuItem(World, Level, ThingBase);
+
+			ImGui::Separator();
+			if (Editor::MenuItem(ICON_LAYERS, "Place Level Instance..."))
+				PlaceLevelInstanceWithDialog(World, Level);
 
 			ImGui::EndPopup();
 		}
@@ -940,7 +966,7 @@ namespace Columbus
 		snprintf(Overlay, sizeof(Overlay), "%s, %.0f s", Bake.GetStatus().c_str(), Bake.GetElapsedSeconds());
 		ImGui::ProgressBar(Bake.GetProgress(), ImVec2(Width, 0.0f), Overlay);
 		ImGui::SameLine();
-		if (ImGui::Button(ICON_FA_TIMES " Cancel Bake"))
+		if (Editor::IconButton("##CancelBake", ICON_X, "Cancel bake"))
 			Bake.Cancel(World);
 	}
 
@@ -997,26 +1023,155 @@ namespace Columbus
 		}
 	}
 
-	static void DrawSnapToolbar(HLevelEditorState& Level)
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Viewport overlay
+
+	static const ImGuizmo::OPERATION GGizmoOperations[] =
 	{
-		if (ImGui::Button(ICON_FA_MAGNET, Level.bSnap))
-			Level.bSnap = !Level.bSnap;
-		if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-			ImGui::SetTooltip("Snap gizmo edits (hold Ctrl while dragging to invert)");
-		ImGui::SameLine(0.0f, 0.0f);
-		if (ImGui::ArrowButton("##SnapSettings", ImGuiDir_Down))
-			ImGui::OpenPopup("SnapSettings");
-		if (ImGui::BeginPopup("SnapSettings"))
+		ImGuizmo::OPERATION::TRANSLATE, ImGuizmo::OPERATION::ROTATE, ImGuizmo::OPERATION::SCALE, ImGuizmo::OPERATION::BOUNDS,
+	};
+
+	// Transform tools: gizmo mode and space, snapping.
+	static void DrawViewportToolsPanel(HLevelEditorState& Level, const ImVec2& Anchor)
+	{
+		if (Editor::BeginOverlayPanel("##ViewportTools", Anchor))
 		{
-			ImGui::SetNextItemWidth(120.0f);
-			ImGui::DragFloat("Move (m)", &Level.SnapTranslate, 0.01f, 0.001f, 100.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
-			ImGui::SetNextItemWidth(120.0f);
-			ImGui::DragFloat("Rotate (degrees)", &Level.SnapRotate, 0.5f, 0.1f, 180.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
-			ImGui::SetNextItemWidth(120.0f);
-			ImGui::DragFloat("Scale", &Level.SnapScale, 0.01f, 0.001f, 10.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
-			ImGui::EndPopup();
+			int Operation = 0;
+			for (int Index = 0; Index < (int)std::size(GGizmoOperations); Index++)
+				if (GGizmoOperations[Index] == Level.GizmoOperation)
+					Operation = Index;
+			static const char* const Icons[] = { ICON_MOVE, ICON_ROTATE, ICON_SCALE, ICON_BOUNDS };
+			static const char* const Tooltips[] = { "Move (Q)", "Rotate (W)", "Scale (E)", "Bounds (R)" };
+			if (Editor::Segmented("##Gizmo", Operation, Icons, Tooltips, (int)std::size(Icons)))
+				Level.GizmoOperation = GGizmoOperations[Operation];
+
+			Editor::ToolbarDivider();
+			const bool bWorld = Level.GizmoMode == ImGuizmo::MODE::WORLD;
+			if (Editor::BeginDropdown("##Space", bWorld ? ICON_GLOBE : ICON_BOX, bWorld ? "World" : "Local", "Gizmo axes"))
+			{
+				if (Editor::MenuItem(nullptr, "World", nullptr, bWorld, true, true))
+					Level.GizmoMode = ImGuizmo::MODE::WORLD;
+				if (Editor::MenuItem(nullptr, "Local", nullptr, !bWorld, true, true))
+					Level.GizmoMode = ImGuizmo::MODE::LOCAL;
+				Editor::EndDropdown();
+			}
+
+			ImGui::SameLine();
+			if (Editor::IconButton("##Snap", ICON_MAGNET, "Snap (hold Ctrl while dragging to invert)", Level.bSnap))
+				Level.bSnap = !Level.bSnap;
+			ImGui::SameLine(0.0f, 0.0f);
+			char SnapLabel[32];
+			if (Level.GizmoOperation == ImGuizmo::OPERATION::ROTATE)
+				snprintf(SnapLabel, sizeof(SnapLabel), "%g\xC2\xB0", Level.SnapRotate);
+			else if (Level.GizmoOperation == ImGuizmo::OPERATION::SCALE)
+				snprintf(SnapLabel, sizeof(SnapLabel), "%g", Level.SnapScale);
+			else
+				snprintf(SnapLabel, sizeof(SnapLabel), "%g m", Level.SnapTranslate);
+			if (Editor::BeginDropdown("##SnapSettings", nullptr, SnapLabel, "Snap increments"))
+			{
+				Editor::MenuSection("Snap increments");
+				ImGui::PushItemWidth(110.0f);
+				ImGui::DragFloat("Move (m)", &Level.SnapTranslate, 0.01f, 0.001f, 100.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+				ImGui::DragFloat("Rotate (degrees)", &Level.SnapRotate, 0.5f, 0.1f, 180.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+				ImGui::DragFloat("Scale", &Level.SnapScale, 0.01f, 0.001f, 10.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+				ImGui::PopItemWidth();
+				Editor::EndDropdown();
+			}
 		}
-		ImGui::SameLine();
+		Editor::EndOverlayPanel();
+	}
+
+	// View: camera, renderer and view mode, lighting bake.
+	static void DrawViewportViewPanel(HLevelEditorState& Level, EngineWorld& World, const ImVec2& Anchor)
+	{
+		if (Editor::BeginOverlayPanel("##ViewportView", Anchor, ImVec2(1.0f, 0.0f)))
+		{
+			if (Editor::BeginDropdown("##Camera", ICON_CAMERA, "Perspective", "Camera"))
+			{
+				Editor::MenuSection("Camera");
+				ImGui::SetNextItemWidth(150.0f);
+				ImGui::SliderFloat("Speed", &Level.CameraSpeed, Level.MinCameraSpeed, Level.MaxCameraSpeed, "%.1f m/s");
+				if (Editor::MenuItem(ICON_FOCUS, "Focus Selection", "F", false, Level.SelectedThing != nullptr))
+					Level.FocusOnSelection(Level.ViewportCamera);
+				Editor::EndDropdown();
+			}
+
+			ImGui::SameLine();
+			auto& Settings = World.MainView.DeferredSettings;
+			const std::span<const char* const> ViewModes = GetVisualisationModeNames();
+			const std::span<const char* const> GiModes = GetGlobalIlluminationModeNames();
+			const int ViewMode = (int)Settings.VisualisationMode;
+			const int GiMode = (int)Settings.GlobalIlluminationMode;
+			const char* ViewLabel = Level.bPathTracing ? "Path Traced"
+				: ViewMode >= 0 && ViewMode < (int)ViewModes.size() ? ViewModes[ViewMode] : "Lit";
+			if (Editor::BeginDropdown("##ViewMode", Level.bPathTracing ? ICON_SPARKLES : ICON_SUN, ViewLabel, "Renderer and view mode"))
+			{
+				Editor::MenuSection("Renderer");
+				if (Editor::MenuItem(nullptr, "Rasterised", nullptr, !Level.bPathTracing, true, true))
+					Level.bPathTracing = false;
+				if (Editor::MenuItem(nullptr, "Path Traced", nullptr, Level.bPathTracing, true, true))
+					Level.bPathTracing = true;
+
+				Editor::MenuSection("View mode");
+				if (Editor::BeginMenu(ICON_LAYERS, ViewModes[ViewMode >= 0 && ViewMode < (int)ViewModes.size() ? ViewMode : 0], !Level.bPathTracing))
+				{
+					for (int Index = 0; Index < (int)ViewModes.size(); Index++)
+					{
+						if (Index == 1 || Index == 8)
+							ImGui::Separator();
+						if (Editor::MenuItem(nullptr, ViewModes[Index], nullptr, ViewMode == Index, true, true))
+							Settings.VisualisationMode = (decltype(Settings.VisualisationMode))Index;
+					}
+					ImGui::EndMenu();
+				}
+
+				Editor::MenuSection("Global illumination");
+				for (int Index = 0; Index < (int)GiModes.size(); Index++)
+				{
+					if (Editor::MenuItem(nullptr, GiModes[Index], nullptr, GiMode == Index, !Level.bPathTracing, true))
+						Settings.GlobalIlluminationMode = (decltype(Settings.GlobalIlluminationMode))Index;
+				}
+
+				ImGui::Separator();
+				if (Editor::MenuItem(nullptr, "Debug Drawing", "G", Level.bShowDebug))
+					Level.bShowDebug = !Level.bShowDebug;
+				if (Editor::BeginMenu(ICON_SLIDERS, "Render Settings"))
+				{
+					DrawRenderSettingsContents(World.MainView);
+					ImGui::EndMenu();
+				}
+				Editor::EndDropdown();
+			}
+
+			Editor::ToolbarDivider();
+			ImGui::BeginDisabled(World.LightingBake.IsActive());
+			if (Editor::BeginDropdown("##Bake", ICON_LIGHTBULB, "Bake", "Bake lighting into the level"))
+			{
+				Editor::MenuSection("Bake lighting");
+				if (Editor::MenuItem(ICON_ZAP, "All"))                     RequestLightingBake(World, ELightingBakeContent::All);
+				if (Editor::MenuItem(ICON_GRID, "Lightmaps"))              RequestLightingBake(World, ELightingBakeContent::Lightmaps);
+				if (Editor::MenuItem(ICON_GRID_3, "Irradiance Volumes"))   RequestLightingBake(World, ELightingBakeContent::IrradianceVolumes);
+				if (Editor::MenuItem(ICON_CIRCLE_DOT, "Reflection Captures")) RequestLightingBake(World, ELightingBakeContent::ReflectionCaptures);
+				Editor::EndDropdown();
+			}
+			ImGui::EndDisabled();
+		}
+		Editor::EndOverlayPanel();
+	}
+
+	// Panels floating over the viewport image at Pos, Size.
+	static void DrawViewportOverlay(HLevelEditorState& Level, EngineWorld& World, const ImVec2& Pos, const ImVec2& Size)
+	{
+		const float Margin = 10.0f;
+		DrawViewportToolsPanel(Level, ImVec2(Pos.x + Margin, Pos.y + Margin));
+		DrawViewportViewPanel(Level, World, ImVec2(Pos.x + Size.x - Margin, Pos.y + Margin));
+
+		if (World.LightingBake.IsActive())
+		{
+			if (Editor::BeginOverlayPanel("##ViewportBake", ImVec2(Pos.x + Size.x * 0.5f, Pos.y + Size.y - Margin), ImVec2(0.5f, 1.0f)))
+				DrawLightingBakeProgress(World, 320.0f);
+			Editor::EndOverlayPanel();
+		}
 	}
 
 	// Click: select only the thing (or nothing). Ctrl+click: add or remove it. Shift+click: add it.
@@ -1048,94 +1203,19 @@ namespace Columbus
 		OutRelativeMousePosition = {};
 		bool bBlockViewportSelectionByGizmo = false;
 
-		if (ImGui::Begin(EditorUI::ViewportWindow))
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+		const bool bViewportOpen = ImGui::Begin(EditorUI::ViewportWindow, nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+		ImGui::PopStyleVar();
+		if (bViewportOpen)
 		{
 			if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
 				Editor.ActiveWorkspace = GLevelWorkspace;
 
-			// Helper macro for spacing
-			#define ICON_RADIO(icon, mode) \
-				if (ImGui::Button(icon, Level.GizmoOperation == mode)) Level.GizmoOperation = mode; \
-				ImGui::SameLine()
-
-			const float ToolbarTop = ImGui::GetCursorPosY();
-			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 7.0f));
-			const float ToolbarHeight = ImGui::GetFrameHeight();
-			if (World.LightingBake.IsActive())
+			if (ImGui::BeginChild("ViewportSurface", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
 			{
-				DrawLightingBakeProgress(World, 360.0f);
-			}
-			else
-			{
-				if (ImGui::Button("Bake Lighting"))
-					RequestLightingBake(World, ELightingBakeContent::All);
-				ImGui::SameLine(0.0f, 0.0f);
-				if (ImGui::ArrowButton("##BakeLightingMenu", ImGuiDir_Down))
-					ImGui::OpenPopup("BakeLightingMenu");
-				if (ImGui::BeginPopup("BakeLightingMenu"))
-				{
-					if (ImGui::MenuItem("All"))                  RequestLightingBake(World, ELightingBakeContent::All);
-					if (ImGui::MenuItem("Lightmaps"))            RequestLightingBake(World, ELightingBakeContent::Lightmaps);
-					if (ImGui::MenuItem("Irradiance Volumes"))   RequestLightingBake(World, ELightingBakeContent::IrradianceVolumes);
-					if (ImGui::MenuItem("Reflection Captures"))  RequestLightingBake(World, ELightingBakeContent::ReflectionCaptures);
-					ImGui::EndPopup();
-				}
-			}
-			ImGui::SameLine();
-			ICON_RADIO(ICON_FA_ARROWS_ALT, ImGuizmo::OPERATION::TRANSLATE);
-			ICON_RADIO(ICON_FA_SYNC, ImGuizmo::OPERATION::ROTATE);
-			ICON_RADIO(ICON_FA_EXPAND, ImGuizmo::OPERATION::SCALE);
-			ICON_RADIO(ICON_FA_CUBE, ImGuizmo::OPERATION::BOUNDS);
-			#undef ICON_RADIO
-			DrawSnapToolbar(Level);
-
-			if (ImGui::Button(ICON_FA_SAVE " Save"))
-				SaveLevel(Level, World);
-
-			ImGui::SameLine();
-			if (ImGui::Button(ICON_FA_PLUS " Create Thing"))
-			{
-				ImGui::OpenPopup("CreateThingPopup");
-			}
-			DrawCreateThingPopup(World, Level);
-
-			ImGui::SameLine();
-			if (ImGui::Button(ICON_FA_FOLDER_OPEN " Load SubLevel"))
-			{
-				char* Path = nullptr;
-				std::filesystem::path LevelsDefaultPath = std::filesystem::path(GCurrentProject->BasePath + "/Data/Levels/");
-
-				nfdresult_t result = NFD_OpenDialog("clvl", LevelsDefaultPath.make_preferred().string().c_str(), &Path);
-				if (result == NFD_OKAY)
-				{
-					std::string PathStr = AssetSystem::Get().MakePathRelativeToBakedFolder(Path);
-					free(Path);
-
-					RecordThingCreated(Level, World, World.AddLevelInstance(AssetRef<HLevel>(PathStr)), "Place");
-				}
-			}
-
-			ImGui::SameLine();
-			ImGui::Checkbox("Path Trace", &Level.bPathTracing);
-
-			ImGui::SameLine();
-			ImGui::Checkbox("Show Debug", &Level.bShowDebug);
-
-			ImGui::SameLine();
-			DrawRenderSettingsPopupButton("MainViewportRenderSettings", World.MainView);
-
-			ImGui::SameLine();
-			ImGui::SetNextItemWidth(120);
-			ImGui::SliderFloat("Speed", &Level.CameraSpeed, Level.MinCameraSpeed, Level.MaxCameraSpeed, "%.1f");
-			ImGui::PopStyleVar();
-
-			// Match the space below the controls to the window padding above them.
-			ImGui::SetCursorPosY(ToolbarTop + ToolbarHeight + ImGui::GetStyle().WindowPadding.y);
-			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-			if (ImGui::BeginChild("ViewportSurface", ImVec2(0.0f, 0.0f), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
-			{
+				// Hovered: the image itself, not an overlay panel. Focused: also while an overlay panel has focus.
 				OutWindowHover = ImGui::IsWindowHovered();
-				OutViewportFocus = ImGui::IsWindowFocused();
+				OutViewportFocus = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
 
 				ImVec2 ViewportPos = ImGui::GetCursorScreenPos();
 				ImVec2 ViewportSize = ImGui::GetContentRegionAvail();
@@ -1152,7 +1232,11 @@ namespace Columbus
 					ViewportSize = ImVec2((float)InOutViewSize.X, (float)InOutViewSize.Y);
 				}
 
-				DebugUI::TextureWidget(FinalTexture, InOutViewSize, InvalidateViewport);
+				// The world view is opaque: no checkerboard, and its alpha ignored.
+				DebugUI::TextureWidgetSettings ViewSettings;
+				ViewSettings.ShowCheckerboard = false;
+				ViewSettings.ForceOpaqueAlpha = true;
+				DebugUI::TextureWidget(FinalTexture, InOutViewSize, ViewSettings, InvalidateViewport);
 
 				// to column-major for ImGuizmo
 				Matrix ViewMatrix = camera.GetViewMatrix();
@@ -1188,7 +1272,7 @@ namespace Columbus
 					const float BoundsSnap[3] = { Level.SnapTranslate, Level.SnapTranslate, Level.SnapTranslate };
 
 					Matrix Mat = CurrentWorldTransform.GetMatrix().GetTransposed();
-					bool Changed = ImGuizmo::Manipulate(&ViewMatrix.M[0][0], &ProjectionMatrix.M[0][0], Level.GizmoOperation, ImGuizmo::MODE::LOCAL, &Mat.M[0][0],
+					bool Changed = ImGuizmo::Manipulate(&ViewMatrix.M[0][0], &ProjectionMatrix.M[0][0], Level.GizmoOperation, Level.GizmoMode, &Mat.M[0][0],
 						nullptr, bSnap ? Snap : nullptr, BoundsPtr, bSnap && BoundsPtr ? BoundsSnap : nullptr);
 
 					const bool bUsingGizmo = ImGuizmo::IsUsing();
@@ -1210,9 +1294,10 @@ namespace Columbus
 					if (!bUsingGizmo)
 						Level.GizmoDrag.bActive = false;
 				}
+
+				DrawViewportOverlay(Level, World, ViewportPos, ViewportSize);
 			}
 			ImGui::EndChild();
-			ImGui::PopStyleVar();
 		}
 		ImGui::End();
 
@@ -1242,7 +1327,7 @@ namespace Columbus
 				camera.Rot.Z = LerpAngle(camera.Rot.Z, Level.CameraTargetRot.Z, 0.5f);
 			}
 
-			if (Editor.LeftReleased && Editor.LeftMouseDragPixels < 4.0f && !bBlockViewportSelectionByGizmo)
+			if (OutWindowHover && Editor.LeftReleased && Editor.LeftMouseDragPixels < 4.0f && !bBlockViewportSelectionByGizmo)
 			{
 				Vector2 NDC = OutRelativeMousePosition / Vector2(InOutViewSize);
 				if (NDC.X > 0 && NDC.X < 1 && NDC.Y > 0 && NDC.Y < 1)
@@ -1261,50 +1346,93 @@ namespace Columbus
 
 	static const char* GetThingTypeIcon(AThing* Thing)
 	{
-		if (Reflection::Cast<AVolume>(Thing))         return ICON_FA_CUBE;
-		if (Reflection::Cast<AEffectVolume>(Thing))   return ICON_FA_MAGIC;
-		if (Reflection::Cast<ALight>(Thing))          return ICON_FA_LIGHTBULB;
-		if (Reflection::Cast<ADecal>(Thing))          return ICON_FA_IMAGE;
-		if (Reflection::Cast<AMeshInstance>(Thing))   return ICON_FA_CUBES;
-		if (Reflection::Cast<AParticleSystem>(Thing)) return ICON_FA_BRAILLE;
-		if (Reflection::Cast<ALevelThing>(Thing))     return ICON_FA_LAYER_GROUP;
-		return ICON_FA_CIRCLE;
+		if (Reflection::Cast<AVolume>(Thing))         return ICON_BOX;
+		if (Reflection::Cast<AEffectVolume>(Thing))   return ICON_WAND;
+		if (Reflection::Cast<ALight>(Thing))          return ICON_LIGHTBULB;
+		if (Reflection::Cast<ADecal>(Thing))          return ICON_STICKER;
+		if (Reflection::Cast<AMeshInstance>(Thing))   return ICON_SHAPES;
+		if (Reflection::Cast<AParticleSystem>(Thing)) return ICON_SPARKLES;
+		if (Reflection::Cast<ALevelThing>(Thing))     return ICON_LAYERS;
+		return ICON_CIRCLE;
+	}
+
+	static ImVec4 GetThingTypeColour(AThing* Thing)
+	{
+		if (Reflection::Cast<AVolume>(Thing))         return DebugUI::Srgb(0x5DB55F);
+		if (Reflection::Cast<AEffectVolume>(Thing))   return DebugUI::Srgb(0x5DB55F);
+		if (Reflection::Cast<ALight>(Thing))          return DebugUI::Srgb(0xE0A43A);
+		if (Reflection::Cast<ADecal>(Thing))          return DebugUI::Srgb(0xE57BB0);
+		if (Reflection::Cast<AMeshInstance>(Thing))   return DebugUI::Srgb(0x6CA8FF);
+		if (Reflection::Cast<AParticleSystem>(Thing)) return DebugUI::Srgb(0xB383F5);
+		if (Reflection::Cast<ALevelThing>(Thing))     return DebugUI::Srgb(0x4EC9B0);
+		return DebugUI::GetTheme().TextDim;
+	}
+
+	// One Things row: the tree node, with its type icon tinted and the name drawn over it.
+	static bool DrawThingRow(HLevelEditorState& Level, AThing* Thing, ImGuiTreeNodeFlags Flags)
+	{
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		if (Level.IsThingSelected(Thing))
+			Flags |= ImGuiTreeNodeFlags_Selected;
+		const bool bOpen = ImGui::TreeNodeEx((void*)Thing, Flags | ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_SpanAvailWidth, "%s", "");
+
+		const ImVec2 Min = ImGui::GetItemRectMin();
+		const ImVec2 Max = ImGui::GetItemRectMax();
+		float X = Min.x + ImGui::GetTreeNodeToLabelSpacing();
+		const float Y = IM_TRUNC((Min.y + Max.y - ImGui::GetFontSize()) * 0.5f);
+		ImDrawList* Draw = ImGui::GetWindowDrawList();
+		if (Thing->bTransientThing)
+		{
+			Draw->AddText(ImVec2(X, Y), ImGui::GetColorU32(Theme.TextFaint), ICON_LINK);
+			X += ImGui::CalcTextSize(ICON_LINK).x + 4.0f;
+		}
+		const char* Icon = GetThingTypeIcon(Thing);
+		Draw->AddText(ImVec2(X, Y), ImGui::GetColorU32(GetThingTypeColour(Thing)), Icon);
+		X += ImGui::CalcTextSize(Icon).x + 6.0f;
+		Draw->PushClipRect(Min, Max, true);
+		Draw->AddText(ImVec2(X, Y), ImGui::GetColorU32(Thing->bTransientThing ? Theme.TextDim : Theme.Text), Thing->Name.c_str());
+		Draw->PopClipRect();
+		return bOpen;
+	}
+
+	// Right-click menu of a Things row: selects the thing first unless it is already selected.
+	static void DrawThingContextMenu(HLevelEditorState& Level, EngineWorld& World, AThing* Thing)
+	{
+		if (!ImGui::BeginPopupContextItem("ThingContext"))
+			return;
+
+		if (!Level.IsThingSelected(Thing))
+			Level.SetSelectedThing(Thing);
+		if (Editor::MenuItem(ICON_FOCUS, "Focus", "F"))
+			Level.FocusOnSelection(Level.ViewportCamera);
+		ImGui::Separator();
+		const bool bCanEdit = HasSavedSelection(Level);
+		if (Editor::MenuItem(ICON_COPY, "Copy", "Ctrl+C", false, bCanEdit))
+			CopySelectedThings(Level, World);
+		if (Editor::MenuItem(ICON_LAYERS, "Duplicate", "Ctrl+D", false, bCanEdit))
+			DuplicateSelectedThings(Level, World);
+		if (Editor::MenuItem(ICON_TRASH, "Delete", "Del", false, bCanEdit))
+			DeleteSelectedThings(Level, World);
+		ImGui::EndPopup();
 	}
 
 	// Returns the thing that was clicked. VisibleOrder receives the drawn things, top to bottom.
 	static AThing* DrawThingRecursiveOutliner(EngineWorld& World, HLevelEditorState& Level, AThing* Thing, std::vector<AThing*>& VisibleOrder)
 	{
-		static ImGuiTreeNodeFlags base_flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick | ImGuiTreeNodeFlags_SpanAvailWidth;
-
-		ImGuiTreeNodeFlags node_flags = base_flags;
-
-		if (Level.IsThingSelected(Thing))
-			node_flags |= ImGuiTreeNodeFlags_Selected;
 		VisibleOrder.push_back(Thing);
-
 		AThing* ClickedThing = nullptr;
 
+		ImGuiTreeNodeFlags Flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick;
 		const bool bHasChildren = !Thing->Children.empty();
 		if (!bHasChildren)
-			node_flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+			Flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
 
-		const char* typeIcon = GetThingTypeIcon(Thing);
-		bool bOpen = false;
-
-		// Mark transient things with a link icon and dimmed color
-		if (Thing->bTransientThing)
-		{
-			ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.7f, 1.0f, 0.7f)); // Muted blue, semi-transparent
-			bOpen = ImGui::TreeNodeEx((void*)Thing, node_flags, "%s %s %s", ICON_FA_LINK, typeIcon, Thing->Name.c_str());
-			ImGui::PopStyleColor();
-		}
-		else
-		{
-			bOpen = ImGui::TreeNodeEx((void*)Thing, node_flags, "%s %s", typeIcon, Thing->Name.c_str());
-		}
-
+		const bool bOpen = DrawThingRow(Level, Thing, Flags);
 		if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
 			ClickedThing = Thing;
+		ImGui::PushID((void*)Thing);
+		DrawThingContextMenu(Level, World, Thing);
+		ImGui::PopID();
 
 		if (bHasChildren && bOpen)
 		{
@@ -1316,13 +1444,6 @@ namespace Columbus
 			}
 			ImGui::TreePop();
 		}
-
-		/*if (test_drag_and_drop && ImGui::BeginDragDropSource())
-		{
-			ImGui::SetDragDropPayload("_TREENODE", NULL, 0);
-			ImGui::Text("This is a drag and drop source");
-			ImGui::EndDragDropSource();
-		}*/
 
 		return ClickedThing;
 	}
@@ -1356,6 +1477,14 @@ namespace Columbus
 		Level.SelectionAnchorId = Clicked->StableId;
 	}
 
+	static bool ThingMatchesFilter(const AThing* Thing, const std::string& LowerFilter)
+	{
+		std::string Name = Thing->Name;
+		for (char& C : Name)
+			C = (char)tolower((unsigned char)C);
+		return Name.find(LowerFilter) != std::string::npos;
+	}
+
 	static void DrawThingsOutliner(EngineWorld& World, HEditorState& EditorState, HLevelEditorState& Level)
 	{
 		Level.bIsOutlinerFocused = false;
@@ -1365,44 +1494,66 @@ namespace Columbus
 			if (Level.bIsOutlinerFocused)
 				EditorState.ActiveWorkspace = GLevelWorkspace;
 
-			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
-			if (ImGui::Button(ICON_FA_PLUS " Create"))
+			const ImGuiStyle& Style = ImGui::GetStyle();
+			Editor::SearchField("##ThingsSearch", Level.ThingsFilter, "Search things", ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - Style.ItemSpacing.x);
+			ImGui::SameLine();
+			if (Editor::IconButton("##CreateThing", ICON_PLUS, "Create a thing or place a level instance"))
 				ImGui::OpenPopup("CreateThingPopup");
 			DrawCreateThingPopup(World, Level);
-			ImGui::SameLine();
-			ImGui::BeginDisabled(!HasSavedSelection(Level));
-			if (ImGui::Button(ICON_FA_PROJECT_DIAGRAM " Duplicate"))
-				DuplicateSelectedThings(Level, World);
-			ImGui::SameLine();
-			if (ImGui::Button(ICON_FA_TRASH " Delete"))
-				DeleteSelectedThings(Level, World);
-			ImGui::EndDisabled();
-			ImGui::PopStyleVar();
 
-			ImGui::Separator();
-			ImGui::BeginChild("things_list", ImVec2(0, 0), false);
+			const float FooterHeight = ImGui::GetTextLineHeightWithSpacing() + Style.ItemSpacing.y;
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(Style.ItemSpacing.x, 1.0f));
+			ImGui::BeginChild("things_list", ImVec2(0, -FooterHeight), ImGuiChildFlags_None);
 
 			AThing* ClickedThing = nullptr;
 			std::vector<AThing*> VisibleOrder;
-			for (int i = 0; i < World.AllThings.Size(); i++)
+			if (Level.ThingsFilter.empty())
 			{
-				AThing* Thing = World.AllThings.Data()[i];
-
-				// start from parents and go down recursively
-				if (Thing->Parent == nullptr)
+				// Start from parents and go down recursively
+				for (int i = 0; i < World.AllThings.Size(); i++)
 				{
-					AThing* Clicked = DrawThingRecursiveOutliner(World, Level, Thing, VisibleOrder);
-					if (Clicked)
-						ClickedThing = Clicked;
+					AThing* Thing = World.AllThings.Data()[i];
+					if (Thing->Parent == nullptr)
+					{
+						AThing* Clicked = DrawThingRecursiveOutliner(World, Level, Thing, VisibleOrder);
+						if (Clicked)
+							ClickedThing = Clicked;
+					}
 				}
+			}
+			else
+			{
+				// A flat list of the matches
+				std::string LowerFilter = Level.ThingsFilter;
+				for (char& C : LowerFilter)
+					C = (char)tolower((unsigned char)C);
+				for (int i = 0; i < World.AllThings.Size(); i++)
+				{
+					AThing* Thing = World.AllThings.Data()[i];
+					if (!ThingMatchesFilter(Thing, LowerFilter))
+						continue;
+					VisibleOrder.push_back(Thing);
+					DrawThingRow(Level, Thing, ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen);
+					if (ImGui::IsItemClicked())
+						ClickedThing = Thing;
+					ImGui::PushID((void*)Thing);
+					DrawThingContextMenu(Level, World, Thing);
+					ImGui::PopID();
+				}
+				if (VisibleOrder.empty())
+					Editor::TextFaint("No things match \"%s\"", Level.ThingsFilter.c_str());
 			}
 
 			if (ClickedThing)
-			{
 				ApplyOutlinerClick(Level, World, ClickedThing, VisibleOrder);
-			}
 
 			ImGui::EndChild();
+			ImGui::PopStyleVar();
+
+			if (Level.Selection.empty())
+				Editor::TextFaint("%d things", World.AllThings.Size());
+			else
+				Editor::TextFaint("%d things, %d selected", World.AllThings.Size(), (int)Level.Selection.size());
 		}
 		ImGui::End();
 	}
@@ -1416,28 +1567,46 @@ namespace Columbus
 
 			if (Level.SelectedThing)
 			{
-				ImGui::Text("%s %s", GetThingTypeIcon(Level.SelectedThing), Level.SelectedThing->Name.c_str());
+				AThing* Thing = Level.SelectedThing;
+				const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+
+				// Header: type icon, name, type and guid
+				const char* Icon = GetThingTypeIcon(Thing);
+				ImGui::PushStyleColor(ImGuiCol_Text, GetThingTypeColour(Thing));
+				ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.3f);
+				ImGui::TextUnformatted(Icon);
+				ImGui::PopFont();
+				ImGui::PopStyleColor();
+				ImGui::SameLine();
+				ImGui::BeginGroup();
+				ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Bold), 0.0f);
+				ImGui::TextUnformatted(Thing->Name.c_str());
+				ImGui::PopFont();
+				Editor::TextFaint("%s  #%llu", Thing->GetTypeVirtual()->Name, (unsigned long long)(u64)Thing->Guid);
+				ImGui::EndGroup();
 				if (Level.Selection.size() > 1)
-					ImGui::TextDisabled("%d things selected: editing the last one selected", (int)Level.Selection.size());
-				ImGui::LabelText("Type", "%s", Level.SelectedThing->GetTypeVirtual()->Name);
-				ImGui::LabelText("Thing Guid", "%llu", (u64)Level.SelectedThing->Guid);
-				ImGui::Separator();
+				{
+					ImGui::PushStyleColor(ImGuiCol_Text, Theme.AccentHover);
+					ImGui::Text(ICON_INFO " Editing the last selected of %d things", (int)Level.Selection.size());
+					ImGui::PopStyleColor();
+				}
+				ImGui::Spacing();
 				// A typed prefab instance only saves its ALevelThing part (placement); its own fields are rebuilt
 				// from the prefab's template on load, so they are read-only here and edited on the prefab instead.
 				const Reflection::Struct* ThingType = Level.SelectedThing->GetTypeVirtual();
 				const Reflection::Struct* LevelThingType = Reflection::FindStruct<ALevelThing>();
 				const bool bTypedPrefabInstance = ThingType != LevelThingType && Reflection::HasParentType(ThingType, LevelThingType);
 				if (bTypedPrefabInstance)
-					ImGui::TextDisabled(ICON_FA_LOCK " Fields of %s come from the prefab template", ThingType->Name);
+					Editor::TextFaint(ICON_LOCK " Fields of %s come from the prefab template", ThingType->Name);
 				if (Level.SelectedThing->bTransientThing)
-					ImGui::TextDisabled(ICON_FA_LINK " Part of a prefab instance: edits are not saved or undoable");
-				if (Editor::Reflection_EditStruct((char*)Level.SelectedThing, ThingType, bTypedPrefabInstance ? LevelThingType : nullptr))
+					Editor::TextFaint(ICON_LINK " Part of a prefab instance: edits are not saved or undoable");
+				if (Editor::Reflection_EditStructContents((char*)Level.SelectedThing, ThingType, 0, bTypedPrefabInstance ? LevelThingType : nullptr))
 					Level.ThingEdit.MarkChanged("Edit " + Level.SelectedThing->Name);
 				if (AIrradianceVolume* Volume = Reflection::Cast<AIrradianceVolume>(Level.SelectedThing))
 				{
 					ImGui::Separator();
 					ImGui::BeginDisabled(World.LightingBake.IsActive());
-					if (ImGui::Button(ICON_FA_MAGIC " Bake Irradiance Volumes"))
+					if (ImGui::Button(ICON_WAND " Bake Irradiance Volumes"))
 						RequestLightingBake(World, ELightingBakeContent::IrradianceVolumes);
 					ImGui::EndDisabled();
 					ImGui::SameLine();
@@ -1448,7 +1617,7 @@ namespace Columbus
 				{
 					ImGui::Separator();
 					ImGui::BeginDisabled(World.LightingBake.IsActive());
-					if (ImGui::Button(ICON_FA_MAGIC " Bake Reflection Captures"))
+					if (ImGui::Button(ICON_WAND " Bake Reflection Captures"))
 						RequestLightingBake(World, ELightingBakeContent::ReflectionCaptures);
 					ImGui::EndDisabled();
 					ImGui::SameLine();
@@ -1458,7 +1627,9 @@ namespace Columbus
 			}
 			else
 			{
-				ImGui::TextDisabled("No thing selected.");
+				ImGui::Spacing();
+				ImGui::TextDisabled("Nothing selected");
+				Editor::TextFaint("Click a thing in the viewport or in Things.");
 			}
 		}
 		ImGui::End();
@@ -1539,13 +1710,13 @@ namespace Columbus
 		}
 		else
 		{
-			if (ImGui::Button(ICON_FA_TH " Build Layout"))
+			if (ImGui::Button(ICON_GRID_3 " Build Layout"))
 				ApplyLightmapLayout(World, BuildLightmapLayout(World, LevelDocument.Lightmaps));
 			ImGui::SameLine();
-			if (ImGui::Button(ICON_FA_LIGHTBULB " Bake Lightmaps"))
+			if (ImGui::Button(ICON_LIGHTBULB " Bake Lightmaps"))
 				RequestLightingBake(World, ELightingBakeContent::Lightmaps);
 			if (!Bake.GetLastError().empty())
-				ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "Last bake failed: %s", Bake.GetLastError().c_str());
+				ImGui::TextColored(DebugUI::GetTheme().ErrorText, "Last bake failed: %s", Bake.GetLastError().c_str());
 		}
 
 		auto& VisMode = World.MainView.DeferredSettings.VisualisationMode;
@@ -1570,7 +1741,7 @@ namespace Columbus
 
 		if (!Layout.Warnings.empty())
 		{
-			ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.3f, 1.0f), "%d lightmapped instances left out:", (int)Layout.Warnings.size());
+			ImGui::TextColored(DebugUI::GetTheme().Warning, "%d lightmapped instances left out:", (int)Layout.Warnings.size());
 			if (ImGui::BeginChild("LightmapLayoutWarnings", ImVec2(0.0f, std::min(160.0f, 20.0f + 18.0f * Layout.Warnings.size())), true))
 			{
 				for (const std::string& Warning : Layout.Warnings)
@@ -1640,7 +1811,7 @@ namespace Columbus
 			if (!bExplicitTemplate)
 			{
 				ImGui::TextDisabled("This level will spawn as a generic ALevelThing until an explicit root template is set.");
-				if (ImGui::Button(ICON_FA_PLUS " Create Explicit ALevelThing Template"))
+				if (ImGui::Button(ICON_PLUS " Create Explicit ALevelThing Template"))
 				{
 					ChangeLevelInstanceTemplateType(*LevelDocument, Reflection::FindStruct<ALevelThing>());
 					Level.SettingsEdit.MarkChanged("Create Prefab Root Template");
@@ -1977,6 +2148,17 @@ namespace Columbus
 	{
 		Level.RenderTexture = Level.FinalTexture != -1 ? Graph.GetTextureAfterExecution(Level.FinalTexture) : nullptr;
 		Level.FinalTexture = -1;
+		Level.bRenderTextureFresh = true;
+	}
+
+	// Runs every frame between the graph and the UI. A frame the level did not render in (another
+	// workspace was active) leaves RenderTexture pointing at a texture the graph frees after a few
+	// frames; the frame that switches back to the level draws its windows before it renders again.
+	static void DropStaleRenderTexture(HLevelEditorState& Level)
+	{
+		if (!Level.bRenderTextureFresh)
+			Level.RenderTexture = nullptr;
+		Level.bRenderTextureFresh = false;
 	}
 
 	static void DrawLevelWindows(HEditorState& Editor, HLevelEditorState& Level, EngineWorld& World)
@@ -2002,17 +2184,28 @@ namespace Columbus
 		Editor.bViewportFocused = Level.bIsViewportFocused || Level.bIsOutlinerFocused;
 	}
 
-	static std::string GetLevelStatusText(const HLevelEditorState& Level)
+	// -level=<path in Data> opens a level on the first frame; -select=<name> then selects a thing by name.
+	static void OpenStartupLevel(HLevelEditorState& Level, EngineWorld& World)
 	{
-		char Speed[64];
-		snprintf(Speed, sizeof(Speed), ICON_FA_MOUSE_POINTER " %.1f speed  |  ", Level.CameraSpeed);
-		std::string Selected = Level.SelectedThing ? Level.SelectedThing->Name : std::string("Nothing selected");
-		if (Level.Selection.size() > 1)
-			Selected = std::to_string(Level.Selection.size()) + " selected";
-		std::string Status = std::string(Speed) + Selected;
-		if (HasUnsavedLevelChanges(Level))
-			Status += "  |  " ICON_FA_PEN " Modified";
-		return Status;
+		static bool bDone = false;
+		if (bDone || !GCurrentProject)
+			return;
+		bDone = true;
+
+		const std::string RelativePath = GCommandLine.GetArgValue("-level");
+		if (RelativePath.empty() || !OpenLevelForEdit(Level, World, std::filesystem::path(GCurrentProject->DataPath) / RelativePath))
+			return;
+
+		const std::string SelectName = GCommandLine.GetArgValue("-select");
+		for (int i = 0; i < World.AllThings.Size() && !SelectName.empty(); i++)
+		{
+			AThing* Thing = World.AllThings.Data()[i];
+			if (Thing->Name == SelectName)
+			{
+				Level.SetSelectedThing(Thing);
+				break;
+			}
+		}
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -2035,8 +2228,11 @@ namespace Columbus
 	{
 		HEditorAction New = MakeLevelAction(State, "File", "New Level", {}, NewLevel);
 		New.bSeparatorBefore = true;
+		New.Icon = ICON_FILE;
 		HEditorAction Open = MakeLevelAction(State, "File", "Open Level...", {}, OpenLevelWithDialog);
+		Open.Icon = ICON_FOLDER_OPEN;
 		HEditorAction Save = MakeLevelAction(State, "File", "Save Level", { { SDLK_s, ShortcutCtrl } }, SaveLevel);
+		Save.Icon = ICON_SAVE;
 		Save.bAllowInTextInput = true;
 
 		// After asking about unsaved changes; opening a level shows it.
@@ -2063,12 +2259,14 @@ namespace Columbus
 		std::vector<HEditorAction> Actions;
 
 		HEditorAction Undo = MakeLevelAction(State, "Edit", "Undo", { { SDLK_z, ShortcutCtrl } }, [](HLevelEditorState& Level, EngineWorld& World) { UndoLevelStep(Level, World, true); });
+		Undo.Icon = ICON_UNDO;
 		Undo.bRepeat = true;
 		Undo.CanExecute = [State](HEditorState&, EngineWorld&) { return State->History.CanUndo() && !IsLevelInteractionActive(); };
 		Undo.Label = [State](HEditorState&, EngineWorld&) { return State->History.CanUndo() ? "Undo " + State->History.GetUndoName() : std::string("Undo"); };
 		Actions.push_back(std::move(Undo));
 
 		HEditorAction Redo = MakeLevelAction(State, "Edit", "Redo", { { SDLK_y, ShortcutCtrl }, { SDLK_z, ShortcutCtrl | ShortcutShift } }, [](HLevelEditorState& Level, EngineWorld& World) { UndoLevelStep(Level, World, false); });
+		Redo.Icon = ICON_REDO;
 		Redo.bRepeat = true;
 		Redo.CanExecute = [State](HEditorState&, EngineWorld&) { return State->History.CanRedo() && !IsLevelInteractionActive(); };
 		Redo.Label = [State](HEditorState&, EngineWorld&) { return State->History.CanRedo() ? "Redo " + State->History.GetRedoName() : std::string("Redo"); };
@@ -2078,23 +2276,28 @@ namespace Columbus
 		const HEditorAction::Predicate CanEditSelection = [State](HEditorState&, EngineWorld&) { return HasSavedSelection(*State) && !IsLevelInteractionActive(); };
 
 		HEditorAction Cut = MakeLevelAction(State, "Edit", "Cut", { { SDLK_x, ShortcutCtrl } }, CutSelectedThings);
+		Cut.Icon = ICON_CUT;
 		Cut.bSeparatorBefore = true;
 		Cut.CanExecute = CanEditSelection;
 		Actions.push_back(std::move(Cut));
 
 		HEditorAction Copy = MakeLevelAction(State, "Edit", "Copy", { { SDLK_c, ShortcutCtrl } }, CopySelectedThings);
+		Copy.Icon = ICON_COPY;
 		Copy.CanExecute = [State](HEditorState&, EngineWorld&) { return HasSavedSelection(*State); };
 		Actions.push_back(std::move(Copy));
 
 		HEditorAction Paste = MakeLevelAction(State, "Edit", "Paste", { { SDLK_v, ShortcutCtrl } }, PasteThings);
+		Paste.Icon = ICON_PASTE;
 		Paste.CanExecute = [](HEditorState&, EngineWorld&) { return ClipboardMayHoldThings() && !IsLevelInteractionActive(); };
 		Actions.push_back(std::move(Paste));
 
 		HEditorAction Duplicate = MakeLevelAction(State, "Edit", "Duplicate", { { SDLK_d, ShortcutCtrl } }, DuplicateSelectedThings);
+		Duplicate.Icon = ICON_LAYERS;
 		Duplicate.CanExecute = CanEditSelection;
 		Actions.push_back(std::move(Duplicate));
 
 		HEditorAction Delete = MakeLevelAction(State, "Edit", "Delete", { { SDLK_DELETE, 0 } }, [](HLevelEditorState& Level, EngineWorld& World) { DeleteSelectedThings(Level, World); });
+		Delete.Icon = ICON_TRASH;
 		Delete.Scope = EEditorShortcutScope::Viewport;
 		Delete.CanExecute = CanEditSelection;
 		Actions.push_back(std::move(Delete));
@@ -2109,12 +2312,14 @@ namespace Columbus
 		Actions.push_back(std::move(Deselect));
 
 		HEditorAction Focus = MakeLevelAction(State, "Edit", "Focus Selection", { { SDLK_f, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.FocusOnSelection(Level.ViewportCamera); });
+		Focus.Icon = ICON_FOCUS;
 		Focus.Scope = EEditorShortcutScope::Viewport;
 		Focus.CanExecute = [State](HEditorState&, EngineWorld&) { return State->SelectedThing != nullptr; };
 		Actions.push_back(std::move(Focus));
 
-		HEditorAction Debug = MakeLevelAction(State, "View", "Toggle Debug Drawing", { { SDLK_g, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.bShowDebug = !Level.bShowDebug; });
+		HEditorAction Debug = MakeLevelAction(State, "View", "Debug Drawing", { { SDLK_g, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.bShowDebug = !Level.bShowDebug; });
 		Debug.Scope = EEditorShortcutScope::Viewport;
+		Debug.IsChecked = [State](HEditorState&, EngineWorld&) { return State->bShowDebug; };
 		Actions.push_back(std::move(Debug));
 
 		// Gizmo modes, shortcut only (the viewport toolbar shows them). Not while flying with the right mouse button.
@@ -2141,6 +2346,9 @@ namespace Columbus
 
 	void RegisterLevelEditor()
 	{
+		GCommandLine.RegisterGlobalArg("-level", "Editor: level to open at start, relative to the project's Data folder");
+		GCommandLine.RegisterGlobalArg("-select", "Editor: with -level, the name of a thing to select");
+
 		auto State = std::make_shared<HLevelEditorState>();
 		GLevelState = State.get();
 		State->ViewportCamera.Pos = Vector3(5, 1, 0);
@@ -2148,18 +2356,22 @@ namespace Columbus
 		State->ViewportCamera.Update();
 
 		HEditorWorkspace Level;
-		Level.Label       = ICON_FA_CUBES " Level";
+		Level.Label       = ICON_BOXES " Level";
 		Level.FocusWindow = EditorUI::ViewportWindow;
 		Level.AssetTypes  = { Reflection::FindStruct<HLevel>() };
 
 		Level.BuildDockLayout  = [State](HEditorState&, ImGuiID DockspaceId, const ImVec2& DockspaceSize) { BuildLevelDockLayout(*State, DockspaceId, DockspaceSize); };
-		Level.UpdateAlways     = [State](HEditorState&, EngineWorld& World) { State->ValidateSelectedThing(World); };
+		Level.UpdateAlways     = [State](HEditorState&, EngineWorld& World)
+		{
+			DropStaleRenderTexture(*State);
+			OpenStartupLevel(*State, World);
+			State->ValidateSelectedThing(World);
+		};
 		Level.Update           = [State](HEditorState&, EngineWorld& World) { UpdateLevelCamera(*State, World); };
 		Level.ProcessEvent     = [State](HEditorState&, EngineWorld&, const SDL_Event& Event) { ProcessLevelEvent(*State, Event); };
 		Level.AddRenderPasses  = [State](HEditorState&, EngineWorld& World, RenderGraph& Graph) { AddLevelRenderPasses(*State, World, Graph); };
 		Level.AfterRenderGraph = [State](HEditorState&, EngineWorld&, RenderGraph& Graph) { FetchLevelRenderTexture(*State, Graph); };
 		Level.DrawWindows      = [State](HEditorState& Editor, EngineWorld& World) { DrawLevelWindows(Editor, *State, World); };
-		Level.StatusText       = [State](HEditorState&, EngineWorld&) { return GetLevelStatusText(*State); };
 		Level.OpenAsset        = [State](HEditorState& Editor, EngineWorld& World, const std::string& RelativePath)
 		{
 			const std::filesystem::path Path = std::filesystem::path(GCurrentProject->DataPath) / RelativePath;

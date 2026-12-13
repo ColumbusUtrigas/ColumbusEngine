@@ -5,6 +5,7 @@
 # dir_to_var
 # dir_to_var_recurse
 # add_subdirectory_with_folder
+# embed_files
 
 # shader functions list:
 # compile_shader_glsl
@@ -14,6 +15,8 @@
 # compile_shader_hlsl_permutation
 # compile_shader_hlsl_permutation_ranges
 #### require SPIRV_OUTPUT_DIR and DXC_PATH to be set
+
+set(COLUMBUS_COMMON_FUNCTIONS_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
 ########### FILE MANIPULATION FUNCTIONS ###########
 function(group_files_by_directory)
@@ -65,6 +68,27 @@ function(add_dir_to_target_recurse TARGET PATH)
 	file(GLOB_RECURSE TMP_SRC ${PATH}/*.cpp ${PATH}/*.c ${PATH}/*.hpp ${PATH}/*.h)
 	target_sources(${TARGET} PRIVATE ${TMP_SRC})
 	group_files_by_directory(SRCS ${TMP_SRC})
+endfunction()
+
+# Compiles files into TARGET as byte arrays (any platform, no resource compiler). FILES are paths
+# relative to BASE_DIR and keep them as their names; Columbus::Embedded::Get<NAME>() lists them
+# (see Core/EmbeddedFiles.h). The generated source is rebuilt when an input changes.
+function(embed_files TARGET NAME BASE_DIR)
+	set(Output "${CMAKE_CURRENT_BINARY_DIR}/Embedded${NAME}.cpp")
+	set(Script "${COLUMBUS_COMMON_FUNCTIONS_DIR}/Tools/EmbedFiles.cmake")
+	set(Inputs)
+	foreach(File ${ARGN})
+		list(APPEND Inputs "${BASE_DIR}/${File}")
+	endforeach()
+	string(REPLACE ";" "|" Files "${ARGN}")
+	add_custom_command(
+		OUTPUT "${Output}"
+		COMMAND ${CMAKE_COMMAND} "-DOUTPUT=${Output}" "-DNAME=${NAME}" "-DBASE_DIR=${BASE_DIR}" "-DFILES=${Files}" -P "${Script}"
+		DEPENDS ${Inputs} "${Script}"
+		COMMENT "Embedding ${NAME}"
+		VERBATIM)
+	target_sources(${TARGET} PRIVATE "${Output}")
+	source_group("Generated" FILES "${Output}")
 endfunction()
 
 ########### SHADER FUNCTIONS ###########

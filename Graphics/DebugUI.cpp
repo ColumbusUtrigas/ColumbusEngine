@@ -1,17 +1,25 @@
 #include "DebugUI.h"
-#include "Scene/Project.h"
-#include "Lib/FontAwesome/FontAwesome.h"
+#include "UIIcons.h"
+#include "Core/EmbeddedFiles.h"
 
 // Third party
 #include <Lib/imgui/imgui.h>
+#include <Lib/imgui/imgui_internal.h>
 #include <Lib/imgui/backends/imgui_impl_vulkan.h>
 #include <Lib/imgui/backends/imgui_impl_sdl2.h>
 #include <Lib/implot/implot.h>
-#include <Lib/ImGuizmo/ImGuizmo.h>
+#include <Lib/ImGuizmo/src/ImGuizmo.h>
+
+#define NANOSVG_IMPLEMENTATION
+#define NANOSVGRAST_IMPLEMENTATION
+#include <Lib/nanosvg/nanosvg.h>
+#include <Lib/nanosvg/nanosvgrast.h>
 
 // std
 #include <unordered_map>
 #include <filesystem>
+#include <string>
+#include <vector>
 
 namespace Columbus::DebugUI
 {
@@ -22,7 +30,6 @@ namespace Columbus::DebugUI
 	{
 		VkDescriptorSet Set = VK_NULL_HANDLE;
 		VkImageView PreviewView = VK_NULL_HANDLE;
-		VkSampler PreviewSampler = VK_NULL_HANDLE;
 		int FramesLeft = MaxFramesInFlight;
 	};
 
@@ -30,10 +37,8 @@ namespace Columbus::DebugUI
 	{
 		VkDescriptorSet Set = VK_NULL_HANDLE;
 		VkImageView View = VK_NULL_HANDLE;
-		VkSampler Sampler = VK_NULL_HANDLE;
 		VkImageLayout Layout = VK_IMAGE_LAYOUT_UNDEFINED;
-		VkImageView PreviewView = VK_NULL_HANDLE;
-		VkSampler PreviewSampler = VK_NULL_HANDLE;
+		VkImageView PreviewView = VK_NULL_HANDLE; // the default view, or a swizzled single-mip view
 		TextureWidgetSettings Settings;
 	};
 
@@ -63,17 +68,13 @@ namespace Columbus::DebugUI
 		{
 			vkDestroyImageView(GDebugUIDevice->_Device, Retired.PreviewView, nullptr);
 		}
-		if (Retired.PreviewSampler != VK_NULL_HANDLE)
-		{
-			vkDestroySampler(GDebugUIDevice->_Device, Retired.PreviewSampler, nullptr);
-		}
 	}
 
-	static void RetireImguiTexture(VkDescriptorSet Set, VkImageView PreviewView = VK_NULL_HANDLE, VkSampler PreviewSampler = VK_NULL_HANDLE)
+	static void RetireImguiTexture(VkDescriptorSet Set, VkImageView PreviewView = VK_NULL_HANDLE)
 	{
 		if (Set != VK_NULL_HANDLE)
 		{
-			GRetiredImguiTextures.push_back({ Set, PreviewView, PreviewSampler, MaxFramesInFlight });
+			GRetiredImguiTextures.push_back({ Set, PreviewView, MaxFramesInFlight });
 		}
 	}
 
@@ -110,10 +111,6 @@ namespace Columbus::DebugUI
 			{
 				vkDestroyImageView(GDebugUIDevice->_Device, Binding.PreviewView, nullptr);
 			}
-			if (Binding.PreviewSampler != VK_NULL_HANDLE && Binding.PreviewSampler != Binding.Sampler)
-			{
-				vkDestroySampler(GDebugUIDevice->_Device, Binding.PreviewSampler, nullptr);
-			}
 		}
 		GImguiTexturesMap.clear();
 
@@ -134,66 +131,437 @@ namespace Columbus::DebugUI
 		GRetiredImguiTextures.clear();
 	}
 
-	void ApplyDarkTheme()
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Fonts and icons
+	//
+	// Every UI font is an embedded TTF with the icon set merged in. Icons are glyphs of a custom font
+	// loader: ImGui asks for a glyph at whatever size and DPI it draws text, and the loader rasterises
+	// the icon's SVG with nanosvg at exactly that size, so icons stay sharp and follow the text colour.
+
+	static ImFont* GFonts[(int)EFont::Count]{};
+	static std::vector<NSVGimage*> GIconImages;      // by codepoint - UI_ICON_FIRST_CODEPOINT, nullptr if missing
+	static std::vector<std::vector<float>> GIconStrokeWidths; // per image and shape, as authored
+	static NSVGrasterizer* GIconRasterizer = nullptr;
+
+	// Icon size relative to the text size; icons sit centred on the line.
+	static constexpr float IconScale = 1.15f;
+
+	static void LoadIconImages()
 	{
+		for (const char* Name : UIIcons::Files)
+		{
+			const Embedded::HFile* File = Embedded::FindEngineFile(std::string("Icons/") + Name + ".svg");
+			NSVGimage* Image = nullptr;
+			if (File)
+			{
+				// nanosvg edits the text while parsing and doesn't know currentColor: icons are masks, any colour works.
+				std::string Text((const char*)File->Data, File->Size);
+				for (size_t At = Text.find("currentColor"); At != std::string::npos; At = Text.find("currentColor", At))
+					Text.replace(At, 12, "#ffffff");
+				Image = nsvgParse(Text.data(), "px", 96.0f);
+			}
+			if (!Image || Image->width <= 0.0f)
+			{
+				Log::Warning("UI icon %s is missing or invalid", Name);
+				nsvgDelete(Image);
+				Image = nullptr;
+			}
+			GIconImages.push_back(Image);
+			std::vector<float>& Widths = GIconStrokeWidths.emplace_back();
+			for (NSVGshape* Shape = Image ? Image->shapes : nullptr; Shape; Shape = Shape->next)
+				Widths.push_back(Shape->strokeWidth);
+		}
+		GIconRasterizer = nsvgCreateRasterizer();
+	}
+
+	static void DestroyIconImages()
+	{
+		for (NSVGimage* Image : GIconImages)
+			nsvgDelete(Image);
+		GIconImages.clear();
+		GIconStrokeWidths.clear();
+		nsvgDeleteRasterizer(GIconRasterizer);
+		GIconRasterizer = nullptr;
+	}
+
+	static int IconGetGlyphIndex(ImFontAtlas*, ImFontConfig*, ImWchar Codepoint)
+	{
+		const int Index = (int)Codepoint - UI_ICON_FIRST_CODEPOINT;
+		return (Index >= 0 && Index < (int)GIconImages.size() && GIconImages[Index]) ? Index + 1 : 0;
+	}
+
+	static bool IconContainsGlyph(ImFontAtlas*, ImFontConfig*, int GlyphIndex)
+	{
+		return GlyphIndex > 0 && GlyphIndex <= (int)GIconImages.size() && GIconImages[GlyphIndex - 1];
+	}
+
+	static bool IconLoadGlyph(ImFontAtlas* Atlas, ImFontConfig* Source, ImFontBaked* Baked, void*, int GlyphIndex, ImFontGlyph* OutGlyph, float* OutAdvanceX)
+	{
+		const float IconSize = ImFloor(Baked->Size * IconScale + 0.5f);
+		if (OutAdvanceX)
+		{
+			*OutAdvanceX = IconSize;
+			return true;
+		}
+
+		NSVGimage* Image = GIconImages[GlyphIndex - 1];
+		const float Density = Source->RasterizerDensity * Baked->RasterizerDensity;
+		const int Pixels = std::max(1, (int)ImCeil(IconSize * Density));
+		const float Scale = (float)Pixels / std::max(Image->width, Image->height);
+
+		// Strokes as authored (2 of 24 units), but never thinner than 1.25 pixels.
+		const std::vector<float>& Widths = GIconStrokeWidths[GlyphIndex - 1];
+		int ShapeIndex = 0;
+		for (NSVGshape* Shape = Image->shapes; Shape; Shape = Shape->next, ShapeIndex++)
+			Shape->strokeWidth = std::max(Widths[ShapeIndex], 1.25f * Density / Scale);
+
+		static std::vector<unsigned char> Rgba, Alpha;
+		Rgba.assign((size_t)Pixels * Pixels * 4, 0);
+		Alpha.resize((size_t)Pixels * Pixels);
+		nsvgRasterize(GIconRasterizer, Image, 0.0f, 0.0f, Scale, Rgba.data(), Pixels, Pixels, Pixels * 4);
+		for (size_t Index = 0; Index < Alpha.size(); Index++)
+			Alpha[Index] = Rgba[Index * 4 + 3];
+
+		const ImFontAtlasRectId PackId = ImFontAtlasPackAddRect(Atlas, Pixels, Pixels);
+		if (PackId == ImFontAtlasRectId_Invalid)
+			return false;
+		ImTextureRect* Rect = ImFontAtlasPackGetRect(Atlas, PackId);
+
+		// Centre the icon on the line box of the font it is merged into.
+		const float LineHeight = Baked->Ascent - Baked->Descent;
+		const float Top = ImFloor((LineHeight - IconSize) * 0.5f + 0.5f);
+		OutGlyph->AdvanceX = IconSize;
+		OutGlyph->X0 = 0.0f;
+		OutGlyph->Y0 = Top;
+		OutGlyph->X1 = Pixels / Density;
+		OutGlyph->Y1 = Top + Pixels / Density;
+		OutGlyph->Visible = true;
+		OutGlyph->PackId = PackId;
+		ImFontAtlasBakedSetFontGlyphBitmap(Atlas, Baked, Source, OutGlyph, Rect, Alpha.data(), ImTextureFormat_Alpha8, Pixels);
+		return true;
+	}
+
+	static const ImFontLoader* GetIconFontLoader()
+	{
+		static ImFontLoader Loader;
+		Loader.Name = "Columbus SVG icons";
+		Loader.FontSrcGetGlyphIndexFromCodepoint = IconGetGlyphIndex;
+		Loader.FontSrcContainsGlyph = IconContainsGlyph;
+		Loader.FontBakedLoadGlyph = IconLoadGlyph;
+		return &Loader;
+	}
+
+	static ImFont* AddEmbeddedFont(const char* Path, float Size)
+	{
+		const Embedded::HFile* File = Embedded::FindEngineFile(Path);
+		COLUMBUS_ASSERT_MESSAGE(File, "Embedded UI font is missing");
+
+		ImGuiIO& io = ImGui::GetIO();
+		// The icons own the private-use area: Inter has glyphs of its own there.
+		static const ImWchar IconRange[] = { UI_ICON_FIRST_CODEPOINT, 0xF8FF, 0 };
+		ImFontConfig Config;
+		Config.FontDataOwnedByAtlas = false; // embedded data lives as long as the program
+		Config.GlyphExcludeRanges = IconRange;
+		ImFormatString(Config.Name, IM_ARRAYSIZE(Config.Name), "%s", Path);
+		ImFont* Font = io.Fonts->AddFontFromMemoryTTF((void*)File->Data, (int)File->Size, Size, &Config);
+
+		ImFontConfig Icons;
+		Icons.MergeMode = true;
+		Icons.FontLoader = GetIconFontLoader();
+		ImFormatString(Icons.Name, IM_ARRAYSIZE(Icons.Name), "Icons");
+		io.Fonts->AddFont(&Icons);
+		return Font;
+	}
+
+	static void SetupFonts()
+	{
+		LoadIconImages();
+		GFonts[(int)EFont::Regular] = AddEmbeddedFont("Fonts/Inter-Regular.ttf", DefaultFontSize);
+		GFonts[(int)EFont::Bold] = AddEmbeddedFont("Fonts/Inter-SemiBold.ttf", DefaultFontSize);
+		GFonts[(int)EFont::Mono] = AddEmbeddedFont("Fonts/JetBrainsMono-Regular.ttf", DefaultFontSize);
+		ImGui::GetIO().FontDefault = GFonts[(int)EFont::Regular];
+	}
+
+	ImFont* GetFont(EFont Font)
+	{
+		return GFonts[(int)Font];
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Theme
+
+	ImVec4 Srgb(u32 Hex, float Alpha)
+	{
+		return ImVec4(
+			(float)((Hex >> 16) & 0xFF) / 255.0f,
+			(float)((Hex >> 8) & 0xFF) / 255.0f,
+			(float)(Hex & 0xFF) / 255.0f,
+			Alpha);
+	}
+
+	ImU32 SrgbU32(u32 Hex, float Alpha)
+	{
+		return ImGui::ColorConvertFloat4ToU32(Srgb(Hex, Alpha));
+	}
+
+	ImVec4 MixColour(const ImVec4& A, const ImVec4& B, float T)
+	{
+		return ImVec4(A.x + (B.x - A.x) * T, A.y + (B.y - A.y) * T, A.z + (B.z - A.z) * T, A.w + (B.w - A.w) * T);
+	}
+
+	static HTheme MakeDefaultTheme()
+	{
+		HTheme Theme;
+		Theme.Background    = Srgb(0x101215);
+		Theme.Panel         = Srgb(0x1A1D22);
+		Theme.Header        = Srgb(0x1F2329);
+		Theme.Field         = Srgb(0x262A31);
+		Theme.Hover         = Srgb(0x2C313A);
+		Theme.Border        = Srgb(0x2B3038);
+		Theme.Popup         = Srgb(0x22262D);
+		Theme.PopupBorder   = Srgb(0x363C46);
+		Theme.Text          = Srgb(0xE4E7EB);
+		Theme.TextDim       = Srgb(0x959CA6);
+		Theme.TextFaint     = Srgb(0x5F6670);
+		Theme.AxisX         = Srgb(0xE5534B);
+		Theme.AxisY         = Srgb(0x5DB55F);
+		Theme.AxisZ         = Srgb(0x3D8BFF);
+		Theme.AxisW         = Srgb(0xC8A84B);
+		Theme.Warning       = Srgb(0xE0A43A);
+		Theme.WarningBg     = Srgb(0x332A1A);
+		Theme.Error         = Srgb(0xE5534B);
+		Theme.ErrorBg       = Srgb(0x3A1F22);
+		Theme.ErrorText     = Srgb(0xFF9C94);
+		Theme.Success       = Srgb(0x5DB55F);
+		Theme.SetAccent(Srgb(0x3D8BFF));
+		return Theme;
+	}
+
+	static HTheme GTheme = MakeDefaultTheme();
+
+	void HTheme::SetAccent(const ImVec4& NewAccent)
+	{
+		Accent = NewAccent;
+		AccentHover = MixColour(NewAccent, ImVec4(1, 1, 1, 1), 0.15f);
+		AccentSoft = MixColour(Panel, NewAccent, 0.085f);
+		AccentSoft.w = 1.0f;
+	}
+
+	const HTheme& GetTheme()
+	{
+		return GTheme;
+	}
+
+	void SetThemeAccent(const ImVec4& Accent)
+	{
+		GTheme.SetAccent(Accent);
+		ApplyTheme();
+	}
+
+	void ApplyTheme()
+	{
+		const HTheme& T = GTheme;
 		ImGuiStyle& Style = ImGui::GetStyle();
 		ImGui::StyleColorsDark(&Style);
-		Style.FrameRounding = 3.0f;
-		Style.WindowRounding = 0.0f;
-		Style.ScrollbarRounding = 3.0f;
 
-		ImVec4* colors = ImGui::GetStyle().Colors;
-		colors[ImGuiCol_Text] = ImVec4(1.00f, 1.00f, 1.00f, 1.00f);
-		colors[ImGuiCol_TextDisabled] = ImVec4(0.50f, 0.50f, 0.50f, 1.00f);
-		colors[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.06f, 0.06f, 0.94f);
-		colors[ImGuiCol_ChildBg] = ImVec4(1.00f, 1.00f, 1.00f, 0.00f);
-		colors[ImGuiCol_PopupBg] = ImVec4(0.08f, 0.08f, 0.08f, 0.94f);
-		colors[ImGuiCol_Border] = ImVec4(0.43f, 0.43f, 0.50f, 0.50f);
-		colors[ImGuiCol_BorderShadow] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
-		colors[ImGuiCol_FrameBg] = ImVec4(0.20f, 0.21f, 0.22f, 0.54f);
-		colors[ImGuiCol_FrameBgHovered] = ImVec4(0.40f, 0.40f, 0.40f, 0.40f);
-		colors[ImGuiCol_FrameBgActive] = ImVec4(0.18f, 0.18f, 0.18f, 0.67f);
-		colors[ImGuiCol_TitleBg] = ImVec4(0.18f, 0.18f, 0.18f, 1.00f);
-		colors[ImGuiCol_TitleBgActive] = ImVec4(0.04f, 0.04f, 0.04f, 1.00f);
-		colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.00f, 0.00f, 0.00f, 1.00f);
-		colors[ImGuiCol_MenuBarBg] = ImVec4(0.14f, 0.14f, 0.14f, 1.00f);
-		colors[ImGuiCol_ScrollbarBg] = ImVec4(0.02f, 0.02f, 0.02f, 0.53f);
-		colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.31f, 0.31f, 0.31f, 1.00f);
-		colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.41f, 0.41f, 0.41f, 1.00f);
-		colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.51f, 0.51f, 0.51f, 1.00f);
-		colors[ImGuiCol_CheckMark] = ImVec4(0.94f, 0.94f, 0.94f, 1.00f);
-		colors[ImGuiCol_SliderGrab] = ImVec4(0.51f, 0.51f, 0.51f, 1.00f);
-		colors[ImGuiCol_SliderGrabActive] = ImVec4(0.86f, 0.86f, 0.86f, 1.00f);
-		colors[ImGuiCol_Button] = ImVec4(0.44f, 0.44f, 0.44f, 0.40f);
-		colors[ImGuiCol_ButtonHovered] = ImVec4(0.46f, 0.47f, 0.48f, 1.00f);
-		colors[ImGuiCol_ButtonActive] = ImVec4(0.42f, 0.42f, 0.42f, 1.00f);
-		colors[ImGuiCol_Header] = ImVec4(0.70f, 0.70f, 0.70f, 0.31f);
-		colors[ImGuiCol_HeaderHovered] = ImVec4(0.70f, 0.70f, 0.70f, 0.80f);
-		colors[ImGuiCol_HeaderActive] = ImVec4(0.48f, 0.50f, 0.52f, 1.00f);
-		colors[ImGuiCol_Separator] = ImVec4(0.43f, 0.43f, 0.50f, 0.50f);
-		colors[ImGuiCol_SeparatorHovered] = ImVec4(0.72f, 0.72f, 0.72f, 0.78f);
-		colors[ImGuiCol_SeparatorActive] = ImVec4(0.51f, 0.51f, 0.51f, 1.00f);
-		colors[ImGuiCol_ResizeGrip] = ImVec4(0.91f, 0.91f, 0.91f, 0.25f);
-		colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.81f, 0.81f, 0.81f, 0.67f);
-		colors[ImGuiCol_ResizeGripActive] = ImVec4(0.46f, 0.46f, 0.46f, 0.95f);
-		colors[ImGuiCol_Tab] = ImVec4(0.44f, 0.44f, 0.44f, 0.40f);
-		colors[ImGuiCol_TabHovered] = ImVec4(0.46f, 0.47f, 0.48f, 1.00f);
-		colors[ImGuiCol_TabActive] = ImVec4(0.42f, 0.42f, 0.42f, 1.00f);
-		colors[ImGuiCol_TabUnfocused] = ImVec4(0.07f, 0.10f, 0.15f, 0.97f);
-		colors[ImGuiCol_TabUnfocusedActive] = ImVec4(0.44f, 0.44f, 0.44f, 0.40f);
-		colors[ImGuiCol_DockingPreview] = ImVec4(0.75f, 0.75f, 0.75f, 0.70f);
-		colors[ImGuiCol_DockingEmptyBg] = ImVec4(0.20f, 0.20f, 0.20f, 1.00f);
-		colors[ImGuiCol_PlotLines] = ImVec4(0.61f, 0.61f, 0.61f, 1.00f);
-		colors[ImGuiCol_PlotLinesHovered] = ImVec4(1.00f, 0.43f, 0.35f, 1.00f);
-		colors[ImGuiCol_PlotHistogram] = ImVec4(0.73f, 0.60f, 0.15f, 1.00f);
-		colors[ImGuiCol_PlotHistogramHovered] = ImVec4(1.00f, 0.60f, 0.00f, 1.00f);
-		colors[ImGuiCol_TextSelectedBg] = ImVec4(0.87f, 0.87f, 0.87f, 0.35f);
-		colors[ImGuiCol_DragDropTarget] = ImVec4(1.00f, 1.00f, 0.00f, 0.90f);
-		colors[ImGuiCol_NavHighlight] = ImVec4(0.60f, 0.60f, 0.60f, 1.00f);
-		colors[ImGuiCol_NavWindowingHighlight] = ImVec4(1.00f, 1.00f, 1.00f, 0.70f);
-		colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0.80f, 0.80f, 0.80f, 0.20f);
-		colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0.00f, 0.00f, 0.00f, 0.60f);
+		Style.FontSizeBase = DefaultFontSize;
+		Style.WindowPadding = ImVec2(10.0f, 8.0f);
+		Style.FramePadding = ImVec2(8.0f, 4.0f);
+		Style.CellPadding = ImVec2(6.0f, 3.0f);
+		Style.ItemSpacing = ImVec2(6.0f, 5.0f);
+		Style.ItemInnerSpacing = ImVec2(5.0f, 4.0f);
+		Style.IndentSpacing = 16.0f;
+		Style.ScrollbarSize = 10.0f;
+		Style.ScrollbarPadding = 2.0f;
+		Style.GrabMinSize = 8.0f;
+		Style.WindowRounding = 8.0f;
+		Style.ChildRounding = 6.0f;
+		Style.PopupRounding = 8.0f;
+		Style.FrameRounding = 4.0f;
+		Style.ScrollbarRounding = 6.0f;
+		Style.GrabRounding = 3.0f;
+		Style.TabRounding = 5.0f;
+		Style.MenuItemRounding = 4.0f;
+		Style.WindowBorderSize = 1.0f;
+		Style.ChildBorderSize = 1.0f;
+		Style.PopupBorderSize = 1.0f;
+		Style.FrameBorderSize = 0.0f;
+		Style.TabBorderSize = 0.0f;
+		Style.TabBarBorderSize = 1.0f;
+		Style.TabBarOverlineSize = 2.0f;
+		Style.WindowTitleAlign = ImVec2(0.0f, 0.5f);
+		Style.WindowMenuButtonPosition = ImGuiDir_None;
+		Style.SeparatorTextBorderSize = 1.0f;
+		Style.DockingSeparatorSize = 4.0f;
+		Style.DisabledAlpha = 0.45f;
+
+		ImVec4* C = Style.Colors;
+		C[ImGuiCol_Text] = T.Text;
+		C[ImGuiCol_TextDisabled] = T.TextDim;
+		C[ImGuiCol_WindowBg] = T.Panel;
+		C[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
+		C[ImGuiCol_PopupBg] = T.Popup;
+		C[ImGuiCol_Border] = T.Border;
+		C[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
+		C[ImGuiCol_FrameBg] = T.Field;
+		C[ImGuiCol_FrameBgHovered] = T.Hover;
+		C[ImGuiCol_FrameBgActive] = MixColour(T.Hover, T.Accent, 0.12f);
+		C[ImGuiCol_TitleBg] = T.Header;
+		C[ImGuiCol_TitleBgActive] = T.Header;
+		C[ImGuiCol_TitleBgCollapsed] = T.Header;
+		C[ImGuiCol_MenuBarBg] = T.Background;
+		C[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+		C[ImGuiCol_ScrollbarGrab] = T.Hover;
+		C[ImGuiCol_ScrollbarGrabHovered] = T.PopupBorder;
+		C[ImGuiCol_ScrollbarGrabActive] = T.TextFaint;
+		C[ImGuiCol_CheckMark] = ImVec4(1, 1, 1, 1);
+		C[ImGuiCol_CheckboxSelectedBg] = T.Accent;
+		C[ImGuiCol_SliderGrab] = T.Accent;
+		C[ImGuiCol_SliderGrabActive] = T.AccentHover;
+		C[ImGuiCol_Button] = T.Field;
+		C[ImGuiCol_ButtonHovered] = T.Hover;
+		C[ImGuiCol_ButtonActive] = T.AccentSoft;
+		C[ImGuiCol_Header] = T.AccentSoft;
+		C[ImGuiCol_HeaderHovered] = T.Hover;
+		C[ImGuiCol_HeaderActive] = MixColour(T.AccentSoft, T.Accent, 0.25f);
+		C[ImGuiCol_Separator] = T.Border;
+		C[ImGuiCol_SeparatorHovered] = T.Accent;
+		C[ImGuiCol_SeparatorActive] = T.AccentHover;
+		C[ImGuiCol_ResizeGrip] = ImVec4(0, 0, 0, 0);
+		C[ImGuiCol_ResizeGripHovered] = T.Accent;
+		C[ImGuiCol_ResizeGripActive] = T.AccentHover;
+		C[ImGuiCol_InputTextCursor] = T.Text;
+		C[ImGuiCol_Tab] = T.Header;
+		C[ImGuiCol_TabHovered] = T.Hover;
+		C[ImGuiCol_TabSelected] = T.Panel;
+		C[ImGuiCol_TabSelectedOverline] = T.Accent;
+		C[ImGuiCol_TabDimmed] = T.Header;
+		C[ImGuiCol_TabDimmedSelected] = T.Panel;
+		C[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0, 0, 0, 0);
+		C[ImGuiCol_DockingPreview] = ImVec4(T.Accent.x, T.Accent.y, T.Accent.z, 0.45f);
+		C[ImGuiCol_DockingEmptyBg] = T.Background;
+		C[ImGuiCol_PlotLines] = T.Accent;
+		C[ImGuiCol_PlotLinesHovered] = T.Warning;
+		C[ImGuiCol_PlotHistogram] = T.Accent;
+		C[ImGuiCol_PlotHistogramHovered] = T.AccentHover;
+		C[ImGuiCol_TableHeaderBg] = T.Header;
+		C[ImGuiCol_TableBorderStrong] = T.Border;
+		C[ImGuiCol_TableBorderLight] = T.Border;
+		C[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0);
+		C[ImGuiCol_TableRowBgAlt] = ImVec4(1, 1, 1, 0.012f);
+		C[ImGuiCol_TextLink] = T.AccentHover;
+		C[ImGuiCol_TextSelectedBg] = ImVec4(T.Accent.x, T.Accent.y, T.Accent.z, 0.30f);
+		C[ImGuiCol_TreeLines] = T.Border;
+		C[ImGuiCol_DragDropTarget] = T.Accent;
+		C[ImGuiCol_DragDropTargetBg] = ImVec4(T.Accent.x, T.Accent.y, T.Accent.z, 0.12f);
+		C[ImGuiCol_UnsavedMarker] = T.Text;
+		C[ImGuiCol_NavCursor] = T.Accent;
+		C[ImGuiCol_NavWindowingHighlight] = T.AccentHover;
+		C[ImGuiCol_NavWindowingDimBg] = ImVec4(0, 0, 0, 0.45f);
+		C[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.50f);
+
+		if (ImPlot::GetCurrentContext())
+		{
+			ImPlot::StyleColorsDark();
+			ImPlotStyle& Plot = ImPlot::GetStyle();
+			Plot.Colors[ImPlotCol_FrameBg] = T.Background;
+			Plot.Colors[ImPlotCol_PlotBg] = T.Background;
+			Plot.Colors[ImPlotCol_PlotBorder] = T.Border;
+			Plot.Colors[ImPlotCol_LegendBg] = T.Popup;
+			Plot.Colors[ImPlotCol_LegendBorder] = T.PopupBorder;
+			Plot.Colors[ImPlotCol_AxisGrid] = ImVec4(T.Border.x, T.Border.y, T.Border.z, 0.8f);
+			Plot.Colors[ImPlotCol_AxisText] = T.TextDim;
+		}
 	}
+
+	// ImGui's vertex shader, converting the vertex colour from sRGB to linear. ImGui colours are sRGB,
+	// as written, but the UI renders to an sRGB swapchain, which expects linear values; ImGui keeps
+	// colours in 8 bits per channel, too few for dark linear values (#101215 would show as #0D1616),
+	// so the conversion happens here in float. Compiled with glslangValidator -V from:
+	//
+	//   #version 450 core
+	//   layout(location = 0) in vec2 aPos;
+	//   layout(location = 1) in vec2 aUV;
+	//   layout(location = 2) in vec4 aColor;
+	//   layout(push_constant) uniform uPushConstant { vec2 uScale; vec2 uTranslate; } pc;
+	//   out gl_PerVertex { vec4 gl_Position; };
+	//   layout(location = 0) out struct { vec4 Color; vec2 UV; } Out;
+	//   vec3 SrgbToLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+	//   void main()
+	//   {
+	//       Out.Color = vec4(SrgbToLinear(aColor.rgb), aColor.a);
+	//       Out.UV = aUV;
+	//       gl_Position = vec4(aPos * pc.uScale + pc.uTranslate, 0, 1);
+	//   }
+	static const u32 GImguiSrgbVertexShader[] =
+	{
+		0x07230203, 0x00010000, 0x0008000b, 0x00000055, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+		0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+		0x000a000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x00000026, 0x0000002a, 0x0000003c,
+		0x00000042, 0x00000043, 0x00030003, 0x00000002, 0x000001c2, 0x00040005, 0x00000004, 0x6e69616d,
+		0x00000000, 0x00070005, 0x0000000b, 0x62677253, 0x694c6f54, 0x7261656e, 0x33667628, 0x0000003b,
+		0x00030005, 0x0000000a, 0x00000063, 0x00030005, 0x00000024, 0x00000000, 0x00050006, 0x00000024,
+		0x00000000, 0x6f6c6f43, 0x00000072, 0x00040006, 0x00000024, 0x00000001, 0x00005655, 0x00030005,
+		0x00000026, 0x0074754f, 0x00040005, 0x0000002a, 0x6c6f4361, 0x0000726f, 0x00040005, 0x0000002b,
+		0x61726170, 0x0000006d, 0x00030005, 0x0000003c, 0x00565561, 0x00060005, 0x00000040, 0x505f6c67,
+		0x65567265, 0x78657472, 0x00000000, 0x00060006, 0x00000040, 0x00000000, 0x505f6c67, 0x7469736f,
+		0x006e6f69, 0x00030005, 0x00000042, 0x00000000, 0x00040005, 0x00000043, 0x736f5061, 0x00000000,
+		0x00060005, 0x00000045, 0x73755075, 0x6e6f4368, 0x6e617473, 0x00000074, 0x00050006, 0x00000045,
+		0x00000000, 0x61635375, 0x0000656c, 0x00060006, 0x00000045, 0x00000001, 0x61725475, 0x616c736e,
+		0x00006574, 0x00030005, 0x00000047, 0x00006370, 0x00040047, 0x00000026, 0x0000001e, 0x00000000,
+		0x00040047, 0x0000002a, 0x0000001e, 0x00000002, 0x00040047, 0x0000003c, 0x0000001e, 0x00000001,
+		0x00030047, 0x00000040, 0x00000002, 0x00050048, 0x00000040, 0x00000000, 0x0000000b, 0x00000000,
+		0x00040047, 0x00000043, 0x0000001e, 0x00000000, 0x00030047, 0x00000045, 0x00000002, 0x00050048,
+		0x00000045, 0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000045, 0x00000001, 0x00000023,
+		0x00000008, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006,
+		0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000003, 0x00040020, 0x00000008, 0x00000007,
+		0x00000007, 0x00040021, 0x00000009, 0x00000007, 0x00000008, 0x0004002b, 0x00000006, 0x0000000e,
+		0x414eb852, 0x0004002b, 0x00000006, 0x00000012, 0x3d6147ae, 0x0004002b, 0x00000006, 0x00000015,
+		0x3f870a3d, 0x0004002b, 0x00000006, 0x00000018, 0x4019999a, 0x0006002c, 0x00000007, 0x00000019,
+		0x00000018, 0x00000018, 0x00000018, 0x0004002b, 0x00000006, 0x0000001b, 0x3d25aee6, 0x00040017,
+		0x00000022, 0x00000006, 0x00000004, 0x00040017, 0x00000023, 0x00000006, 0x00000002, 0x0004001e,
+		0x00000024, 0x00000022, 0x00000023, 0x00040020, 0x00000025, 0x00000003, 0x00000024, 0x0004003b,
+		0x00000025, 0x00000026, 0x00000003, 0x00040015, 0x00000027, 0x00000020, 0x00000001, 0x0004002b,
+		0x00000027, 0x00000028, 0x00000000, 0x00040020, 0x00000029, 0x00000001, 0x00000022, 0x0004003b,
+		0x00000029, 0x0000002a, 0x00000001, 0x00040015, 0x0000002f, 0x00000020, 0x00000000, 0x0004002b,
+		0x0000002f, 0x00000030, 0x00000003, 0x00040020, 0x00000031, 0x00000001, 0x00000006, 0x00040020,
+		0x00000038, 0x00000003, 0x00000022, 0x0004002b, 0x00000027, 0x0000003a, 0x00000001, 0x00040020,
+		0x0000003b, 0x00000001, 0x00000023, 0x0004003b, 0x0000003b, 0x0000003c, 0x00000001, 0x00040020,
+		0x0000003e, 0x00000003, 0x00000023, 0x0003001e, 0x00000040, 0x00000022, 0x00040020, 0x00000041,
+		0x00000003, 0x00000040, 0x0004003b, 0x00000041, 0x00000042, 0x00000003, 0x0004003b, 0x0000003b,
+		0x00000043, 0x00000001, 0x0004001e, 0x00000045, 0x00000023, 0x00000023, 0x00040020, 0x00000046,
+		0x00000009, 0x00000045, 0x0004003b, 0x00000046, 0x00000047, 0x00000009, 0x00040020, 0x00000048,
+		0x00000009, 0x00000023, 0x0004002b, 0x00000006, 0x0000004f, 0x00000000, 0x0004002b, 0x00000006,
+		0x00000050, 0x3f800000, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
+		0x00000005, 0x0004003b, 0x00000008, 0x0000002b, 0x00000007, 0x0004003d, 0x00000022, 0x0000002c,
+		0x0000002a, 0x0008004f, 0x00000007, 0x0000002d, 0x0000002c, 0x0000002c, 0x00000000, 0x00000001,
+		0x00000002, 0x0003003e, 0x0000002b, 0x0000002d, 0x00050039, 0x00000007, 0x0000002e, 0x0000000b,
+		0x0000002b, 0x00050041, 0x00000031, 0x00000032, 0x0000002a, 0x00000030, 0x0004003d, 0x00000006,
+		0x00000033, 0x00000032, 0x00050051, 0x00000006, 0x00000034, 0x0000002e, 0x00000000, 0x00050051,
+		0x00000006, 0x00000035, 0x0000002e, 0x00000001, 0x00050051, 0x00000006, 0x00000036, 0x0000002e,
+		0x00000002, 0x00070050, 0x00000022, 0x00000037, 0x00000034, 0x00000035, 0x00000036, 0x00000033,
+		0x00050041, 0x00000038, 0x00000039, 0x00000026, 0x00000028, 0x0003003e, 0x00000039, 0x00000037,
+		0x0004003d, 0x00000023, 0x0000003d, 0x0000003c, 0x00050041, 0x0000003e, 0x0000003f, 0x00000026,
+		0x0000003a, 0x0003003e, 0x0000003f, 0x0000003d, 0x0004003d, 0x00000023, 0x00000044, 0x00000043,
+		0x00050041, 0x00000048, 0x00000049, 0x00000047, 0x00000028, 0x0004003d, 0x00000023, 0x0000004a,
+		0x00000049, 0x00050085, 0x00000023, 0x0000004b, 0x00000044, 0x0000004a, 0x00050041, 0x00000048,
+		0x0000004c, 0x00000047, 0x0000003a, 0x0004003d, 0x00000023, 0x0000004d, 0x0000004c, 0x00050081,
+		0x00000023, 0x0000004e, 0x0000004b, 0x0000004d, 0x00050051, 0x00000006, 0x00000051, 0x0000004e,
+		0x00000000, 0x00050051, 0x00000006, 0x00000052, 0x0000004e, 0x00000001, 0x00070050, 0x00000022,
+		0x00000053, 0x00000051, 0x00000052, 0x0000004f, 0x00000050, 0x00050041, 0x00000038, 0x00000054,
+		0x00000042, 0x00000028, 0x0003003e, 0x00000054, 0x00000053, 0x000100fd, 0x00010038, 0x00050036,
+		0x00000007, 0x0000000b, 0x00000000, 0x00000009, 0x00030037, 0x00000008, 0x0000000a, 0x000200f8,
+		0x0000000c, 0x0004003d, 0x00000007, 0x0000000d, 0x0000000a, 0x00060050, 0x00000007, 0x0000000f,
+		0x0000000e, 0x0000000e, 0x0000000e, 0x00050088, 0x00000007, 0x00000010, 0x0000000d, 0x0000000f,
+		0x0004003d, 0x00000007, 0x00000011, 0x0000000a, 0x00060050, 0x00000007, 0x00000013, 0x00000012,
+		0x00000012, 0x00000012, 0x00050081, 0x00000007, 0x00000014, 0x00000011, 0x00000013, 0x00060050,
+		0x00000007, 0x00000016, 0x00000015, 0x00000015, 0x00000015, 0x00050088, 0x00000007, 0x00000017,
+		0x00000014, 0x00000016, 0x0007000c, 0x00000007, 0x0000001a, 0x00000001, 0x0000001a, 0x00000017,
+		0x00000019, 0x0004003d, 0x00000007, 0x0000001c, 0x0000000a, 0x00060050, 0x00000007, 0x0000001d,
+		0x0000001b, 0x0000001b, 0x0000001b, 0x0007000c, 0x00000007, 0x0000001e, 0x00000001, 0x00000030,
+		0x0000001d, 0x0000001c, 0x0008000c, 0x00000007, 0x0000001f, 0x00000001, 0x0000002e, 0x00000010,
+		0x0000001a, 0x0000001e, 0x000200fe, 0x0000001f, 0x00010038,
+	};
 
 	static void SetupImguiForContext(Context* Ctx)
 	{
@@ -204,9 +572,11 @@ namespace Columbus::DebugUI
 		imguiVk.Instance = Device->_Instance;
 		imguiVk.PhysicalDevice = Device->_PhysicalDevice;
 		imguiVk.Device = Device->_Device;
+		imguiVk.ApiVersion = VK_API_VERSION_1_2;
 		imguiVk.QueueFamily = Device->_FamilyIndex;
 		imguiVk.Queue = Device->_ComputeQueue;
-		imguiVk.DescriptorPool = Device->_DescriptorPool;
+		// The backend owns its pool: it needs separate sampled-image and sampler descriptors.
+		imguiVk.DescriptorPoolSize = 1024;
 		imguiVk.MinImageCount = Swapchain->minImageCount;
 		imguiVk.ImageCount = Swapchain->imageCount;
 
@@ -215,17 +585,14 @@ namespace Columbus::DebugUI
 		};
 
 		Ctx->InternalRenderPass = Device->CreateRenderPass(Attachments);
+		imguiVk.PipelineInfoMain.RenderPass = Ctx->InternalRenderPass;
 
-		ImGui_ImplVulkan_Init(&imguiVk, Ctx->InternalRenderPass);
-		{
-			auto CommandBuffer = Device->CreateCommandBufferShared();
-			CommandBuffer->Begin();
-			ImGui_ImplVulkan_CreateFontsTexture(CommandBuffer->_CmdBuf);
-			CommandBuffer->End();
-			Device->Submit(CommandBuffer.get());
-			Device->QueueWaitIdle();
-			ImGui_ImplVulkan_DestroyFontUploadObjects();
-		}
+		imguiVk.CustomShaderVertCreateInfo.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+		imguiVk.CustomShaderVertCreateInfo.codeSize = sizeof(GImguiSrgbVertexShader);
+		imguiVk.CustomShaderVertCreateInfo.pCode    = GImguiSrgbVertexShader;
+
+		// Font atlas pages are created and uploaded by the backend inside RenderDrawData.
+		ImGui_ImplVulkan_Init(&imguiVk);
 	}
 
 	Context* Create(WindowVulkan* Window)
@@ -242,22 +609,8 @@ namespace Columbus::DebugUI
 		ImGuiIO& io = ImGui::GetIO();
 		io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
 
-		ApplyDarkTheme();
-
-		ImFontConfig lat, cyr, icons;
-		cyr.MergeMode = true;
-		icons.MergeMode = true;
-
-		const ImWchar icons_ranges[] = { ICON_MIN_FA, ICON_MAX_FA, 0 };
-
-		// TODO: remove hard dependencies
-		std::string fontAwesomePath = GCurrentProject->DataPath + "/FontAwesome5.ttf";
-
-		// TODO: remove hard dependencies
-		io.Fonts->AddFontFromFileTTF("C:/Windows/Fonts/arial.ttf", 14.0f, &lat);
-		io.Fonts->AddFontFromFileTTF("C:/Windows/Fonts/arial.ttf", 14.0f, &cyr, io.Fonts->GetGlyphRangesCyrillic());
-		io.Fonts->AddFontFromFileTTF(fontAwesomePath.c_str(), 12.0f, &icons, icons_ranges);
-		io.Fonts->Build();
+		ApplyTheme();
+		SetupFonts();
 
 		ImGui_ImplSDL2_InitForVulkan(Window->Window);
 		SetupImguiForContext(Ctx);
@@ -272,12 +625,9 @@ namespace Columbus::DebugUI
 		ImGuiIO& io = ImGui::GetIO(); (void)io;
 		io.DisplaySize = { (float)Ctx->Window->Size.X, (float)Ctx->Window->Size.Y };
 
-		if (io.Fonts->IsBuilt())
-		{
-			ImGui::NewFrame();
-			ImGui_ImplVulkan_NewFrame();
-			ImGui_ImplSDL2_NewFrame(Ctx->Window->Window);
-		}
+		ImGui_ImplVulkan_NewFrame();
+		ImGui_ImplSDL2_NewFrame();
+		ImGui::NewFrame();
 	}
 
 	void ProcessInputSDL(Context* Ctx, SDL_Event* Event)
@@ -394,6 +744,9 @@ namespace Columbus::DebugUI
 		{
 			ImGui::DestroyContext();
 		}
+		DestroyIconImages();
+		for (ImFont*& Font : GFonts)
+			Font = nullptr;
 
 		if (Ctx->InternalRenderPass != VK_NULL_HANDLE)
 		{
@@ -410,10 +763,10 @@ namespace Columbus::DebugUI
 		return bEnabled ? Channel : VK_COMPONENT_SWIZZLE_ZERO;
 	}
 
-	static void BuildPreviewBinding(TextureVulkan* vktex, TextureViewVulkan* View, SamplerVulkan* Sampler, ImguiTextureBinding& Binding, const TextureWidgetSettings& Settings)
+	// The preview view selects the mip itself (one level), so the backend's linear sampler is enough.
+	static void BuildPreviewBinding(TextureVulkan* vktex, TextureViewVulkan* View, ImguiTextureBinding& Binding, const TextureWidgetSettings& Settings)
 	{
 		Binding.PreviewView = VK_NULL_HANDLE;
-		Binding.PreviewSampler = VK_NULL_HANDLE;
 
 		const TextureDesc2& Desc = vktex->GetDesc();
 		const int ClampedMipLevel = std::clamp(Settings.MipLevel, 0, (int)Desc.Mips - 1);
@@ -428,7 +781,6 @@ namespace Columbus::DebugUI
 		if (bIdentityPreview)
 		{
 			Binding.PreviewView = View->_View;
-			Binding.PreviewSampler = Sampler->_Sampler;
 			return;
 		}
 
@@ -460,25 +812,6 @@ namespace Columbus::DebugUI
 		ViewInfo.subresourceRange.baseArrayLayer = 0;
 		ViewInfo.subresourceRange.layerCount = Desc.ArrayLayers;
 		VK_CHECK(vkCreateImageView(GDebugUIDevice->_Device, &ViewInfo, nullptr, &Binding.PreviewView));
-
-		VkSamplerCreateInfo SamplerInfo{};
-		SamplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-		SamplerInfo.magFilter = TextureFilterToVk(Sampler->GetDesc().MagFilter);
-		SamplerInfo.minFilter = TextureFilterToVk(Sampler->GetDesc().MinFilter);
-		SamplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-		SamplerInfo.addressModeU = TextureAddressModeToVk(Sampler->GetDesc().AddressU);
-		SamplerInfo.addressModeV = TextureAddressModeToVk(Sampler->GetDesc().AddressV);
-		SamplerInfo.addressModeW = TextureAddressModeToVk(Sampler->GetDesc().AddressW);
-		SamplerInfo.mipLodBias = 0.0f;
-		SamplerInfo.anisotropyEnable = VK_FALSE;
-		SamplerInfo.maxAnisotropy = 1.0f;
-		SamplerInfo.compareEnable = VK_FALSE;
-		SamplerInfo.compareOp = VK_COMPARE_OP_ALWAYS;
-		SamplerInfo.minLod = (float)ClampedMipLevel;
-		SamplerInfo.maxLod = (float)ClampedMipLevel;
-		SamplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-		SamplerInfo.unnormalizedCoordinates = VK_FALSE;
-		VK_CHECK(vkCreateSampler(GDebugUIDevice->_Device, &SamplerInfo, nullptr, &Binding.PreviewSampler));
 	}
 
 	void ReleaseTextureWidget(Texture2* Texture)
@@ -494,8 +827,7 @@ namespace Columbus::DebugUI
 		if (Binding.Set != VK_NULL_HANDLE)
 		{
 			const VkImageView RetiredView = (Binding.PreviewView != Binding.View) ? Binding.PreviewView : VK_NULL_HANDLE;
-			const VkSampler RetiredSampler = (Binding.PreviewSampler != Binding.Sampler) ? Binding.PreviewSampler : VK_NULL_HANDLE;
-			RetireImguiTexture(Binding.Set, RetiredView, RetiredSampler);
+			RetireImguiTexture(Binding.Set, RetiredView);
 		}
 
 		GImguiTexturesMap.erase(It);
@@ -513,12 +845,10 @@ namespace Columbus::DebugUI
 		ImguiTextureBinding& Binding = GImguiTexturesMap[Texture];
 
 		auto* View = static_cast<TextureViewVulkan*>(GDebugUIDevice->GetDefaultTextureView(Texture));
-		auto* Sampler = static_cast<SamplerVulkan*>(GDebugUIDevice->GetStaticSampler(SamplerDesc::Create(TextureFilter2::Linear, Texture->ImportSettings.AddressMode)));
 
 		const bool bDescriptorChanged =
 			Binding.Set == VK_NULL_HANDLE ||
 			Binding.View != View->_View ||
-			Binding.Sampler != Sampler->_Sampler ||
 			Binding.Layout != vktex->GetLayout() ||
 			!(Binding.Settings == Settings);
 
@@ -527,18 +857,15 @@ namespace Columbus::DebugUI
 			if (Binding.Set != VK_NULL_HANDLE)
 			{
 				const VkImageView RetiredView = (Binding.PreviewView != Binding.View) ? Binding.PreviewView : VK_NULL_HANDLE;
-				const VkSampler RetiredSampler = (Binding.PreviewSampler != Binding.Sampler) ? Binding.PreviewSampler : VK_NULL_HANDLE;
-				RetireImguiTexture(Binding.Set, RetiredView, RetiredSampler);
+				RetireImguiTexture(Binding.Set, RetiredView);
 			}
 
-			BuildPreviewBinding(vktex, View, Sampler, Binding, Settings);
+			BuildPreviewBinding(vktex, View, Binding, Settings);
 
 			Binding.Set = ImGui_ImplVulkan_AddTexture(
-				Binding.PreviewSampler != VK_NULL_HANDLE ? Binding.PreviewSampler : Sampler->_Sampler,
 				Binding.PreviewView != VK_NULL_HANDLE ? Binding.PreviewView : View->_View,
 				vktex->GetLayout());
 			Binding.View = View->_View;
-			Binding.Sampler = Sampler->_Sampler;
 			Binding.Layout = vktex->GetLayout();
 			Binding.Settings = Settings;
 		}
@@ -591,7 +918,7 @@ namespace Columbus::DebugUI
 			}
 		}
 
-		ImGui::Image(Binding.Set, ImageSize);
+		ImGui::Image((ImTextureID)Binding.Set, ImageSize);
 	}
 
 	void TextureWidget(Texture2* Texture, Vector2 Size, bool ForceInvalidate)

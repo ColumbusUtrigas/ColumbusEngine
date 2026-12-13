@@ -977,7 +977,7 @@ namespace Columbus
 			ImGui::SetNextWindowSize(popupSize);
 			ImGui::Begin("console_hisory", &isOpenDummy, popupFlags);
 			ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
-			ImGui::PushAllowKeyboardFocus(false);
+			ImGui::PushItemFlag(ImGuiItemFlags_NoTabStop, true);
 
 			if (isHistoryPopup)
 			{
@@ -1002,7 +1002,7 @@ namespace Columbus
 				}
 			}
 
-			ImGui::PopAllowKeyboardFocus();
+			ImGui::PopItemFlag();
 			ImGui::End();
 		}
 	}

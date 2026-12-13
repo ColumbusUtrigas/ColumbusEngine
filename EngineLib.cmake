@@ -76,25 +76,30 @@ add_dir_to_target(${TARGET} Scene)
 add_dir_to_target(${TARGET} System)
 add_dir_to_target(${TARGET} UI)
 
+# Engine resources compiled into the library: UI fonts and icons (Resources/Licenses lists their licences).
+file(GLOB_RECURSE ENGINE_RESOURCE_FILES CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/Resources"
+	"${CMAKE_CURRENT_SOURCE_DIR}/Resources/Fonts/*.ttf"
+	"${CMAKE_CURRENT_SOURCE_DIR}/Resources/Icons/*.svg")
+embed_files(${TARGET} EngineFiles "${CMAKE_CURRENT_SOURCE_DIR}/Resources" ${ENGINE_RESOURCE_FILES})
+
 if (LINUX)
 	target_compile_options(${TARGET} PUBLIC -O0 -g)
 
 	# target_compile_options(${TARGET} PUBLIC -fsanitize=address)
 	# target_link_libraries(${TARGET} asan)
 
-	target_link_libraries(${TARGET} SDL2 SDL2main GL GLEW png tiff jpeg
+	target_link_libraries(${TARGET} SDL2 SDL2main png tiff jpeg
 		${BULLET_LIB} pthread zstd vulkan)
 	target_link_libraries(${TARGET} unwind dw)
 elseif(WIN32)
 	target_link_directories(${TARGET} PUBLIC
-		./Lib/GLEW/lib/Release/x64
 		./Lib/SDL2/lib/x64
 		./Lib/ZSTD/lib
 		./Lib/LibTIFF/lib/x64
 		./Lib/WinPixEVentRuntime/bin/x64
 		$ENV{VULKAN_SDK}/Lib
 	)
-	target_link_libraries(${TARGET} opengl32 SDL2 glew32 zstd tiff bullet WinPixEventRuntime)
+	target_link_libraries(${TARGET} SDL2 zstd tiff bullet WinPixEventRuntime)
 	target_link_libraries(${TARGET} vulkan-1)
 endif()
 

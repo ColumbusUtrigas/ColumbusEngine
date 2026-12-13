@@ -26,6 +26,11 @@ namespace Columbus
 
 	// Button that opens a popup with the view's deferred renderer settings. True when a setting changed.
 	bool DrawRenderSettingsPopupButton(const char* PopupId, RenderView& View);
+	// The settings of that popup, for a menu or popup of one's own.
+	bool DrawRenderSettingsContents(RenderView& View);
+	// Display names, indexed by the deferred settings' VisualisationMode and GlobalIlluminationMode.
+	std::span<const char* const> GetVisualisationModeNames();
+	std::span<const char* const> GetGlobalIlluminationModeNames();
 
 	// Draws a collision shape description as filled and wireframe debug geometry. Mesh is needed
 	// for convex hull and triangle mesh shapes and may be null otherwise.
@@ -162,6 +167,14 @@ namespace Columbus
 
 	// Sky toggle, render settings popup and key light angles, continuing the current line: call
 	// it after ImGui::SameLine.
+	// "Lighting" dropdown: sky, light direction and render settings of the preview.
 	void DrawPreviewLightingControls(HPreviewViewport& Preview, const char* RenderPopupId);
+
+	// The child window a preview image fills (no padding, darkest surface). Call ImGui::EndChild either way.
+	bool BeginPreviewPanel(const char* Id);
+	// Tools floating over the preview panel's top left (or right) corner, after DrawPreviewImage.
+	// Call EndPreviewOverlay either way.
+	bool BeginPreviewOverlay(const char* Id, bool bRight = false);
+	void EndPreviewOverlay();
 
 }

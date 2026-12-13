@@ -17,15 +17,14 @@ add_library(spirv_reflect STATIC ${SPIRV_REFLECT_SRC})
 target_include_directories(spirv_reflect PUBLIC ./SPIRV-Reflect)
 set_target_properties(spirv_reflect PROPERTIES FOLDER "Lib")
 
-########## IMGUI OPENGL3 SDL2 VK ##########
+########## IMGUI SDL2 VK ##########
 file(GLOB IMGUI_SRC
 	imgui/imgui.h
 	imgui/*.cpp
 	imgui/misc/cpp/*.cpp
 	imgui/backends/imgui_impl_sdl2.cpp
-	imgui/backends/imgui_impl_opengl3.cpp
 	imgui/backends/imgui_impl_vulkan.cpp
-	ImGuizmo/*.cpp)
+	ImGuizmo/src/ImGuizmo.cpp)
 
 add_library(imgui STATIC ${IMGUI_SRC})
 target_include_directories(imgui PUBLIC imgui)
@@ -34,7 +33,6 @@ set_target_properties(imgui PROPERTIES FOLDER "Lib")
 if(LINUX)
 	target_include_directories(imgui PUBLIC /usr/include/SDL2/)
 elseif(WIN32)
-	target_include_directories(imgui PUBLIC GLEW/include)
 	target_include_directories(imgui PUBLIC SDL2/include)
 	target_include_directories(imgui PUBLIC $ENV{VULKAN_SDK}/Include)
 endif()

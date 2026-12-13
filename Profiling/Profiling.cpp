@@ -1,7 +1,6 @@
 #include <Profiling/Profiling.h>
 #include <Math/MathUtil.h>
 
-#include <GL/glew.h>
 #include <string.h>
 #include <vector>
 #include <unordered_map>

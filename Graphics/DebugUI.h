@@ -11,6 +11,9 @@
 
 // forward declarations
 union SDL_Event;
+struct ImFont;
+
+#include <Lib/imgui/imgui.h>
 
 namespace Columbus::DebugUI
 {
@@ -56,10 +59,41 @@ namespace Columbus::DebugUI
 	void EndFrame(Context* Ctx);
 	void Destroy(Context* Ctx);
 
+	// Fonts: embedded Inter and JetBrains Mono, each with the UI icons (UIIcons.h) merged in.
+	// Regular is the default; any font can be drawn at any size with ImGui::PushFont(Font, Size).
+	enum class EFont { Regular, Bold, Mono, Count };
+	inline constexpr float DefaultFontSize = 13.0f;
+	ImFont* GetFont(EFont Font);
+
 	// Widgets and UI helpers
 
-	// Base ImGui style, applied by Create; the editor layers its own colours on top.
-	void ApplyDarkTheme();
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Theme
+
+	// ImGui colours are sRGB, as written (the UI vertex shader converts them for the sRGB swapchain):
+	// Srgb reads 0xRRGGBB, SrgbU32 packs it for draw lists.
+	ImVec4 Srgb(u32 Hex, float Alpha = 1.0f);
+	ImU32 SrgbU32(u32 Hex, float Alpha = 1.0f);
+	ImVec4 MixColour(const ImVec4& A, const ImVec4& B, float T);
+
+	// Colours of every ImGui UI (the editor and the game's debug UI), as sRGB ImGui colours.
+	// Surfaces go from darkest (Background: window frame, gaps between panels) to lightest (Hover).
+	struct HTheme
+	{
+		ImVec4 Background, Panel, Header, Field, Hover, Border, Popup, PopupBorder;
+		ImVec4 Text, TextDim, TextFaint;
+		ImVec4 Accent, AccentHover, AccentSoft; // AccentSoft: selected rows, pressed buttons
+		ImVec4 AxisX, AxisY, AxisZ, AxisW;
+		ImVec4 Warning, WarningBg, Error, ErrorBg, ErrorText, Success;
+
+		void SetAccent(const ImVec4& Accent); // also derives AccentHover and AccentSoft
+	};
+
+	const HTheme& GetTheme();
+	// The accent (selection, focus, active tabs, checkboxes) is a setting: changes it and reapplies the style.
+	void SetThemeAccent(const ImVec4& Accent);
+	// Sets the ImGui (and ImPlot) style from the theme. Create applies it.
+	void ApplyTheme();
 
 	// TODO: find a way without external force invalidation
 	void ReleaseTextureWidget(Texture2* Texture);

@@ -1,8 +1,9 @@
 #include "Editor/EditorViewport.h"
 
 #include "Core/CVar.h"
-#include "Lib/FontAwesome/FontAwesome.h"
+#include "Graphics/UIIcons.h"
 #include "Graphics/DebugUI.h"
+#include "Editor/CommonUI.h"
 
 #include <BulletCollision/CollisionShapes/btConvexHullShape.h>
 #include <BulletCollision/CollisionShapes/btShapeHull.h>
@@ -18,39 +19,63 @@ namespace Columbus
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Shared viewport widgets and debug drawing
 
+	// In the order of the visualisation mode enum
+	static const char* const GVisualisationModes[] =
+	{
+		"Lit",
+		"GBuffer Overview",
+		"Albedo",
+		"Normals",
+		"Roughness",
+		"Metallic",
+		"Depth",
+		"Velocity",
+		"Lighting Only",
+		"Shadows",
+		"Reflections",
+		"RTGI",
+		"Radiance Cache",
+		"Volumetric Fog",
+		"Tiled Lights",
+		"Lightmap Density",
+		"Lightmap Diffuse",
+	};
+
+	static const char* const GGlobalIlluminationModes[] = { "None", "RTGI", "Irradiance Volumes" };
+
+	std::span<const char* const> GetVisualisationModeNames()
+	{
+		return GVisualisationModes;
+	}
+
+	std::span<const char* const> GetGlobalIlluminationModeNames()
+	{
+		return GGlobalIlluminationModes;
+	}
+
 	bool DrawRenderSettingsPopupButton(const char* PopupId, RenderView& View)
 	{
 		bool Changed = false;
-		if (ImGui::Button(ICON_FA_SLIDERS_H " Render"))
+		if (ImGui::Button(ICON_SLIDERS " Render"))
 			ImGui::OpenPopup(PopupId);
 
 		if (ImGui::BeginPopup(PopupId))
 		{
-			auto& Settings = View.DeferredSettings;
-			static const char* GiModes[] = { "None", "RTGI", "IV" };
-			static const char* VisualisationModes[] =
-			{
-				"Final",
-				"GBufferOverview",
-				"GBufferAlbedo",
-				"GBufferNormal",
-				"GBufferRoughness",
-				"GBufferMetallic",
-				"GBufferDepth",
-				"Velocity",
-				"LightingOnly",
-				"Shadows",
-				"Reflections",
-				"RTGI",
-				"RadianceCache",
-				"VolumetricFog",
-				"TiledLights",
-				"LightmapDensity",
-				"LightmapDiffuse",
-			};
+			Changed = DrawRenderSettingsContents(View);
+			ImGui::EndPopup();
+		}
 
-			Changed |= ImGui::Combo("GI Mode", (int*)&Settings.GlobalIlluminationMode, GiModes, (int)std::size(GiModes));
-			Changed |= ImGui::Combo("Visualisation", (int*)&Settings.VisualisationMode, VisualisationModes, (int)std::size(VisualisationModes));
+		return Changed;
+	}
+
+	bool DrawRenderSettingsContents(RenderView& View)
+	{
+		bool Changed = false;
+		{
+			auto& Settings = View.DeferredSettings;
+			ImGui::PushItemWidth(170.0f);
+			Changed |= ImGui::Combo("GI Mode", (int*)&Settings.GlobalIlluminationMode, GGlobalIlluminationModes, (int)std::size(GGlobalIlluminationModes));
+			Changed |= ImGui::Combo("Visualisation", (int*)&Settings.VisualisationMode, GVisualisationModes, (int)std::size(GVisualisationModes));
 			ImGui::Separator();
 			{
 				bool bShowIrradianceProbes = CVar_DebugOverlayIrradiance.GetValue();
@@ -95,7 +120,7 @@ namespace Columbus
 			Changed |= ImGui::Checkbox("RTGI Radiance Cache", &Settings.RTGIUseRadianceCache);
 			Changed |= ImGui::SliderFloat("RTGI Diffuse Boost", &Settings.RTGIDiffuseBoost, 1.0f, 5.0f, "%.2f");
 			Changed |= ImGui::SliderInt("RTGI Downsample", &Settings.RTGIDownsampleFactor, 1, 4);
-			ImGui::EndPopup();
+			ImGui::PopItemWidth();
 		}
 
 		return Changed;
@@ -211,8 +236,8 @@ namespace Columbus
 		const ImVec2 HintSize  = ImGui::CalcTextSize(Hint);
 
 		ImDrawList* DrawList = ImGui::GetWindowDrawList();
-		DrawList->AddText(ImVec2(Center.x - TitleSize.x * 0.5f, Center.y - TitleSize.y), IM_COL32(176, 182, 191, 255), Title);
-		DrawList->AddText(ImVec2(Center.x - HintSize.x * 0.5f, Center.y + 4.0f), IM_COL32(108, 114, 120, 255), Hint);
+		DrawList->AddText(ImVec2(Center.x - TitleSize.x * 0.5f, Center.y - TitleSize.y), ImGui::GetColorU32(DebugUI::GetTheme().TextDim), Title);
+		DrawList->AddText(ImVec2(Center.x - HintSize.x * 0.5f, Center.y + 4.0f), ImGui::GetColorU32(DebugUI::GetTheme().TextFaint), Hint);
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
@@ -576,15 +601,49 @@ namespace Columbus
 
 	void DrawPreviewLightingControls(HPreviewViewport& Preview, const char* RenderPopupId)
 	{
-		ImGui::Checkbox("Sky", &Preview.bShowSky);
-		ImGui::SameLine();
-		DrawRenderSettingsPopupButton(RenderPopupId, Preview.View);
-		ImGui::SameLine();
-		ImGui::SetNextItemWidth(120.0f);
-		ImGui::SliderFloat("Light Yaw", &Preview.LightYaw, -180.0f, 180.0f, "%.0f");
-		ImGui::SameLine();
-		ImGui::SetNextItemWidth(120.0f);
-		ImGui::SliderFloat("Light Pitch", &Preview.LightPitch, -89.0f, 89.0f, "%.0f");
+		if (Editor::BeginDropdown(RenderPopupId, ICON_SUN, "Lighting", "Preview lighting and render settings"))
+		{
+			Editor::MenuSection("Lighting");
+			ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+			if (Editor::MenuItem(nullptr, "Sky", nullptr, Preview.bShowSky))
+				Preview.bShowSky = !Preview.bShowSky;
+			ImGui::PopItemFlag();
+			ImGui::PushItemWidth(150.0f);
+			ImGui::SliderFloat("Light Yaw", &Preview.LightYaw, -180.0f, 180.0f, "%.0f\xC2\xB0");
+			ImGui::SliderFloat("Light Pitch", &Preview.LightPitch, -89.0f, 89.0f, "%.0f\xC2\xB0");
+			ImGui::PopItemWidth();
+			ImGui::Separator();
+			if (Editor::BeginMenu(ICON_SLIDERS, "Render Settings"))
+			{
+				DrawRenderSettingsContents(Preview.View);
+				ImGui::EndMenu();
+			}
+			Editor::EndDropdown();
+		}
+	}
+
+	bool BeginPreviewPanel(const char* Id)
+	{
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, DebugUI::GetTheme().Background);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f);
+		const bool bVisible = ImGui::BeginChild(Id, ImVec2(0.0f, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+		ImGui::PopStyleVar(2);
+		ImGui::PopStyleColor();
+		return bVisible;
+	}
+
+	bool BeginPreviewOverlay(const char* Id, bool bRight)
+	{
+		const ImVec2 Pos = ImGui::GetWindowPos();
+		const ImVec2 Size = ImGui::GetWindowSize();
+		return Editor::BeginOverlayPanel(Id, bRight ? ImVec2(Pos.x + Size.x - 10.0f, Pos.y + 10.0f) : ImVec2(Pos.x + 10.0f, Pos.y + 10.0f),
+			bRight ? ImVec2(1.0f, 0.0f) : ImVec2(0.0f, 0.0f));
+	}
+
+	void EndPreviewOverlay()
+	{
+		Editor::EndOverlayPanel();
 	}
 
 }

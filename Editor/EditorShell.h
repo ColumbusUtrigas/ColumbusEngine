@@ -11,7 +11,7 @@
 
 #include "Core/Core.h"
 #include "Core/Reflection.h"
-#include "Lib/FontAwesome/FontAwesome.h"
+#include "Graphics/UIIcons.h"
 #include "Graphics/World.h"
 
 #include "Lib/imgui/imgui.h"
@@ -33,15 +33,15 @@ namespace Columbus
 	// Stable ImGui identifiers: saved layouts and focus requests refer to these.
 	namespace EditorUI
 	{
-		inline constexpr const char* WorkspaceWindow       = ICON_FA_TH_LARGE " Workspace##EditorWorkspace";
+		inline constexpr const char* WorkspaceWindow       = ICON_GRID " Workspace##EditorWorkspace";
 		inline constexpr const char* ContentWindow         = "EditorContent##EditorContent";
 
-		inline constexpr const char* ViewportWindow        = ICON_FA_EYE " Viewport##EditorViewport";
-		inline constexpr const char* ThingsWindow          = ICON_FA_SITEMAP " Things##EditorThings";
-		inline constexpr const char* PropertiesWindow      = ICON_FA_SLIDERS_H " Properties##EditorProperties";
-		inline constexpr const char* LevelPropertiesWindow = ICON_FA_LAYER_GROUP " Level##EditorLevelProperties";
-		inline constexpr const char* AssetsWindow          = ICON_FA_FOLDER_OPEN " Assets##EditorAssets";
-		inline constexpr const char* LogWindow             = ICON_FA_LIST " Log##EditorLog";
+		inline constexpr const char* ViewportWindow        = ICON_EYE " Viewport##EditorViewport";
+		inline constexpr const char* ThingsWindow          = ICON_LIST_TREE " Things##EditorThings";
+		inline constexpr const char* PropertiesWindow      = ICON_SLIDERS " Properties##EditorProperties";
+		inline constexpr const char* LevelPropertiesWindow = ICON_LAYERS " Level##EditorLevelProperties";
+		inline constexpr const char* AssetsWindow          = ICON_FOLDER_OPEN " Assets##EditorAssets";
+		inline constexpr const char* LogWindow             = ICON_LIST " Log##EditorLog";
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -66,6 +66,7 @@ namespace Columbus
 		bool bShowLoadedAssets = false;
 		bool bShowStats = false;
 		bool bShowRenderGraphViz = false;
+		bool bShowKeyboardShortcuts = false; // Help menu
 
 		bool bUiThemeApplied = false;
 		bool bMainDockBuilt = false;
@@ -110,6 +111,7 @@ namespace Columbus
 
 		std::string Menu; // menu bar menu, such as "Edit"; empty for a shortcut-only action
 		std::string Name; // menu item text
+		const char* Icon = nullptr; // menu item icon (UIIcons.h), optional
 		std::vector<HEditorShortcut> Shortcuts; // the first one is shown in the menu
 		EEditorShortcutScope Scope = EEditorShortcutScope::Workspace;
 		bool bRepeat = false;           // also runs on key auto-repeat
@@ -119,6 +121,7 @@ namespace Columbus
 		Callback Execute;
 		Predicate CanExecute; // greyed out, and its shortcuts ignored, when false
 		std::function<std::string(HEditorState&, EngineWorld&)> Label; // menu text instead of Name, such as "Undo Move Lamp"
+		Predicate IsChecked; // a toggle: ticked in its menu while true
 	};
 
 	void RegisterEditorAction(HEditorAction Action);
@@ -162,9 +165,6 @@ namespace Columbus
 
 		// Opens an asset of one of AssetTypes. Returns whether to switch to the workspace.
 		std::function<bool(HEditorState&, EngineWorld&, const std::string& RelativePath)> OpenAsset;
-
-		// Text at the end of the workspace bar while active, after FPS and memory.
-		std::function<std::string(HEditorState&, EngineWorld&)> StatusText;
 
 		// The document the workspace edits, for the window title and ConfirmUnsavedChanges. A name
 		// (empty: none) and whether it has unsaved changes. SaveDocument returns false when it was not
