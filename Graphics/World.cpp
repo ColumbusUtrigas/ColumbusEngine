@@ -434,13 +434,14 @@ namespace Columbus
 		return Json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 	}
 
-	AThing* EngineWorld::DeserialiseThing(const std::string& Text)
+	// Parses SerialiseThing output; false, with an error, unless it names a constructible thing type.
+	static bool ParseThingJson(const std::string& Text, nlohmann::json& Json)
 	{
-		nlohmann::json Json = nlohmann::json::parse(Text, nullptr, false);
+		Json = nlohmann::json::parse(Text, nullptr, false);
 		if (Json.is_discarded() || !Json.is_object() || !Json.contains("0_type_guid") || !Json["0_type_guid"].is_string())
 		{
 			Log::Error("Thing JSON is invalid or has no type GUID");
-			return nullptr;
+			return false;
 		}
 
 		const std::string TypeGuid = Json["0_type_guid"].get<std::string>();
@@ -448,8 +449,16 @@ namespace Columbus
 		if (Type == nullptr || Type->Constructor == nullptr || !Reflection::HasParentType(Type, Reflection::FindStruct<AThing>()))
 		{
 			Log::Error("Thing JSON type GUID is not a constructible thing type: %s", TypeGuid.c_str());
-			return nullptr;
+			return false;
 		}
+		return true;
+	}
+
+	AThing* EngineWorld::DeserialiseThing(const std::string& Text)
+	{
+		nlohmann::json Json;
+		if (!ParseThingJson(Text, Json))
+			return nullptr;
 
 		return DeserialiseThingJson(this, Json);
 	}
@@ -816,6 +825,60 @@ namespace Columbus
 				RebindThingReferencesInField(this, Thing, (char*)Thing + Field.Offset, Field);
 			}
 		}
+	}
+
+	static void RemapCopiedThingReferencesInField(char* FieldData, const Reflection::Field& Field, const std::unordered_map<u64, u64>& GuidRemap)
+	{
+		if (Field.Type == Reflection::FieldType::ThingRef)
+		{
+			HRuntimeThingRef* Ref = (HRuntimeThingRef*)FieldData;
+			const auto Found = GuidRemap.find((u64)Ref->Guid);
+			if (Found != GuidRemap.end())
+			{
+				Ref->Guid = Found->second;
+				Ref->Thing = nullptr;
+			}
+			return;
+		}
+
+		if (Field.Type == Reflection::FieldType::Struct && Field.Struct != nullptr && !Field.Struct->IsNativeBinary)
+		{
+			for (const Reflection::Field& StructField : Field.Struct->Fields)
+			{
+				RemapCopiedThingReferencesInField(FieldData + StructField.Offset, StructField, GuidRemap);
+			}
+			return;
+		}
+
+		if (Field.Type == Reflection::FieldType::Array && Field.Array != nullptr)
+		{
+			std::vector<char>* ArrayData = (std::vector<char>*)FieldData;
+			const int ElementSize = Field.Array->ElementField.Size;
+			if (ElementSize <= 0)
+				return;
+
+			for (size_t Offset = 0; Offset + ElementSize <= ArrayData->size(); Offset += ElementSize)
+			{
+				RemapCopiedThingReferencesInField(ArrayData->data() + Offset, Field.Array->ElementField, GuidRemap);
+			}
+		}
+	}
+
+	AThing* EngineWorld::DeserialiseThingCopy(const std::string& Text, HGuid NewGuid, const std::unordered_map<u64, u64>& GuidRemap)
+	{
+		nlohmann::json Json;
+		if (!ParseThingJson(Text, Json))
+			return nullptr;
+
+		// Before the prefab instance is rebuilt: its children's GUIDs derive from its own.
+		Json["1_Guid"] = (u64)NewGuid;
+		AThing* Copy = DeserialiseThingJson(this, Json);
+
+		for (const Reflection::Field& Field : Copy->GetTypeVirtual()->Fields)
+		{
+			RemapCopiedThingReferencesInField((char*)Copy + Field.Offset, Field, GuidRemap);
+		}
+		return Copy;
 	}
 
 	static void RemapPrefabThingReferencesInField(char* FieldData, const Reflection::Field& Field, const std::unordered_map<u64, AThing*>& GuidRemap)

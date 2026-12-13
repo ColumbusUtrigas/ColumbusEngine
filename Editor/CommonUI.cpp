@@ -1,6 +1,7 @@
 #include <Editor/CommonUI.h>
 #include "Lib/FontAwesome/FontAwesome.h"
 #include <Core/Reflection.h>
+#include <Core/Serialisation.h>
 #include <Core/Util.h>
 #include <Math/InterpolationCurve.h>
 #include <Math/Quaternion.h>
@@ -1195,7 +1196,254 @@ namespace Columbus::Editor
 		return Pressed;
 	}
 
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Field clipboard
+
+	static constexpr const char* FieldClipboardKey = "ColumbusField";
+
+	// A copied value pastes into fields with the same signature: the same kind of field, and for
+	// structs, enums, asset and thing references the same type.
+	static std::string GetFieldTypeSignature(const Reflection::Field& Field)
+	{
+		switch (Field.Type)
+		{
+		case Reflection::FieldType::Bool:     return "bool";
+		case Reflection::FieldType::Int:      return "int";
+		case Reflection::FieldType::Float:    return "float";
+		case Reflection::FieldType::String:   return "string";
+		case Reflection::FieldType::Enum:     return std::string("enum:") + (Field.Enum && Field.Enum->Guid ? Field.Enum->Guid : Field.Typename);
+		case Reflection::FieldType::Struct:   return std::string("struct:") + (Field.Struct ? Field.Struct->Guid : Field.Typename);
+		case Reflection::FieldType::AssetRef: return std::string("asset:") + Field.Typeguid;
+		case Reflection::FieldType::ThingRef: return std::string("thing:") + Field.Typeguid;
+		case Reflection::FieldType::Array:    return Field.Array ? "array<" + GetFieldTypeSignature(Field.Array->ElementField) + ">" : std::string();
+		default:                              return std::string();
+		}
+	}
+
+	static bool IsFieldCopyable(const Reflection::Field& Field)
+	{
+		switch (Field.Type)
+		{
+		case Reflection::FieldType::Blob:
+			return false;
+		case Reflection::FieldType::Struct:
+			if (Field.Struct == nullptr)
+				return false;
+			for (const Reflection::Field& StructField : Field.Struct->Fields)
+			{
+				if (!IsFieldCopyable(StructField))
+					return false;
+			}
+			return true;
+		case Reflection::FieldType::Array:
+			return Field.Array != nullptr && IsFieldCopyable(Field.Array->ElementField);
+		default:
+			return true;
+		}
+	}
+
+	// "TypeGuid===Value", as reference fields save; thing GUIDs must parse as u64.
+	static bool IsTypedRefText(const nlohmann::json& Json, const char* TypeGuid, bool bThingGuid)
+	{
+		if (!Json.is_string())
+			return false;
+
+		const std::string& Text = Json.get_ref<const std::string&>();
+		const size_t Delimiter = Text.find("===");
+		if (Delimiter == std::string::npos || Text.compare(0, Delimiter, TypeGuid) != 0)
+			return false;
+		if (!bThingGuid)
+			return true;
+
+		const std::string Digits = Text.substr(Delimiter + 3);
+		if (Digits.empty() || Digits.size() > 20 || Digits.find_first_not_of("0123456789") != std::string::npos)
+			return false;
+		return Digits.size() < 20 || Digits <= "18446744073709551615";
+	}
+
+	// The loader converts values without checking them, and a mismatch would abort: check first.
+	static bool IsJsonValueOfField(const nlohmann::json& Json, const Reflection::Field& Field)
+	{
+		switch (Field.Type)
+		{
+		case Reflection::FieldType::Bool:     return Json.is_boolean();
+		case Reflection::FieldType::Int:
+		case Reflection::FieldType::Enum:     return Json.is_number_integer();
+		case Reflection::FieldType::Float:    return Json.is_number();
+		case Reflection::FieldType::String:   return Json.is_string();
+		case Reflection::FieldType::AssetRef: return IsTypedRefText(Json, Field.Typeguid, false);
+		case Reflection::FieldType::ThingRef: return IsTypedRefText(Json, Field.Typeguid, true);
+		case Reflection::FieldType::Struct:
+			if (!Json.is_object() || Field.Struct == nullptr)
+				return false;
+			for (const Reflection::Field& StructField : Field.Struct->Fields)
+			{
+				const auto Value = Json.find(StructField.Name);
+				if (Value != Json.end() && !IsJsonValueOfField(*Value, StructField))
+					return false;
+			}
+			return true;
+		case Reflection::FieldType::Array:
+			if (!Json.is_array() || Field.Array == nullptr)
+				return false;
+			for (const nlohmann::json& Element : Json)
+			{
+				if (!IsJsonValueOfField(Element, Field.Array->ElementField))
+					return false;
+			}
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	static bool ParseFieldClipboardText(const Reflection::Field& Field, const std::string& Text, nlohmann::json& OutValue)
+	{
+		if (!IsFieldCopyable(Field))
+			return false;
+
+		const nlohmann::json Json = nlohmann::json::parse(Text, nullptr, false);
+		if (Json.is_discarded() || !Json.is_object())
+			return false;
+
+		const auto Entry = Json.find(FieldClipboardKey);
+		if (Entry == Json.end() || !Entry->is_object())
+			return false;
+
+		const auto Type = Entry->find("Type");
+		const auto Value = Entry->find("Value");
+		if (Type == Entry->end() || Value == Entry->end() || !Type->is_string() || Type->get_ref<const std::string&>() != GetFieldTypeSignature(Field))
+			return false;
+		if (!IsJsonValueOfField(*Value, Field))
+			return false;
+
+		OutValue = *Value;
+		return true;
+	}
+
+	// Pasted references point at the things with their GUIDs in the open world, if any.
+	static void RebindPastedThingReferences(char* FieldData, const Reflection::Field& Field)
+	{
+		if (Field.Type == Reflection::FieldType::ThingRef)
+		{
+			ThingRef<AThing>* Ref = reinterpret_cast<ThingRef<AThing>*>(FieldData);
+			EngineWorld* World = GCurrentProject ? GCurrentProject->World : nullptr;
+			AThing* Target = World && Ref->Guid.IsValid() ? World->FindThingByGuid(Ref->Guid) : nullptr;
+			const Reflection::Struct* ExpectedType = Reflection::FindStructByGuid(Field.Typeguid);
+			Ref->Thing = Target && ExpectedType && Reflection::HasParentType(Target->GetTypeVirtual(), ExpectedType) ? Target : nullptr;
+			return;
+		}
+
+		if (Field.Type == Reflection::FieldType::Struct && Field.Struct != nullptr)
+		{
+			for (const Reflection::Field& StructField : Field.Struct->Fields)
+				RebindPastedThingReferences(FieldData + StructField.Offset, StructField);
+			return;
+		}
+
+		if (Field.Type == Reflection::FieldType::Array && Field.Array != nullptr && Field.Array->ElementField.Size > 0)
+		{
+			std::vector<char>* ArrayData = (std::vector<char>*)FieldData;
+			const size_t ElementSize = (size_t)Field.Array->ElementField.Size;
+			for (size_t Offset = 0; Offset + ElementSize <= ArrayData->size(); Offset += ElementSize)
+				RebindPastedThingReferences(ArrayData->data() + Offset, Field.Array->ElementField);
+		}
+	}
+
+	std::string Reflection_CopyFieldText(char* Object, const Reflection::Field& Field)
+	{
+		if (!IsFieldCopyable(Field))
+			return std::string();
+
+		nlohmann::json Saved;
+		Reflection_SerialiseFieldJson(Object, Field, Saved);
+
+		nlohmann::json Entry;
+		Entry["Type"] = GetFieldTypeSignature(Field);
+		Entry["Value"] = Saved[Field.Name];
+
+		nlohmann::json Json;
+		Json[FieldClipboardKey] = Entry;
+		return Json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+	}
+
+	bool Reflection_CanPasteFieldText(const Reflection::Field& Field, const std::string& Text)
+	{
+		nlohmann::json Value;
+		return ParseFieldClipboardText(Field, Text, Value);
+	}
+
+	bool Reflection_PasteFieldText(char* Object, const Reflection::Field& Field, const std::string& Text)
+	{
+		nlohmann::json Value;
+		if (!ParseFieldClipboardText(Field, Text, Value))
+			return false;
+
+		char* FieldData = Object + Field.Offset;
+		Reflection_DeserialiseFieldInternalJson(FieldData, Field, Value);
+		RebindPastedThingReferences(FieldData, Field);
+		return true;
+	}
+
+	// One right-click menu per click: nested fields are drawn, and checked, before the struct around them.
+	static int GFieldMenuOpenedFrame = -1;
+
+	// For the field just drawn as the last item (its group). Leaves the click to a widget that opened
+	// its own popup with it, such as a colour picker.
+	static bool DrawFieldClipboardMenu(char* Object, const Reflection::Field& Field, int PopupsBeforeField)
+	{
+		ImGui::PushID(Field.Name);
+		const ImGuiID PopupId = ImGui::GetID("##FieldClipboard");
+
+		const bool bWidgetOpenedPopup = ImGui::GetCurrentContext()->OpenPopupStack.Size > PopupsBeforeField;
+		if (!bWidgetOpenedPopup && GFieldMenuOpenedFrame != ImGui::GetFrameCount()
+			&& ImGui::IsMouseReleased(ImGuiMouseButton_Right) && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup))
+		{
+			ImGui::OpenPopupEx(PopupId);
+			GFieldMenuOpenedFrame = ImGui::GetFrameCount();
+		}
+
+		bool bPasted = false;
+		if (ImGui::BeginPopupEx(PopupId, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings))
+		{
+			ImGui::TextDisabled("%s", Field.Name);
+			ImGui::Separator();
+
+			const bool bCopyable = IsFieldCopyable(Field);
+			if (ImGui::MenuItem(ICON_FA_COPY " Copy", nullptr, false, bCopyable))
+				ImGui::SetClipboardText(Reflection_CopyFieldText(Object, Field).c_str());
+
+			const char* Clipboard = ImGui::GetClipboardText();
+			const bool bEditable = !ParseFieldMetadata(Field.Meta).NoEdit;
+			const bool bCanPaste = bCopyable && bEditable && Clipboard != nullptr && Reflection_CanPasteFieldText(Field, Clipboard);
+			if (ImGui::MenuItem(ICON_FA_PASTE " Paste", nullptr, false, bCanPaste))
+				bPasted = Reflection_PasteFieldText(Object, Field, Clipboard);
+
+			ImGui::EndPopup();
+		}
+
+		ImGui::PopID();
+		return bPasted;
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Field widgets
+
+	static bool EditObjectFieldWidget(char* Object, const Reflection::Field& Field, int Depth);
+
 	bool Reflection_EditObjectField(char* Object, const Reflection::Field& Field, int Depth)
+	{
+		const int PopupsBeforeField = ImGui::GetCurrentContext()->OpenPopupStack.Size;
+
+		ImGui::BeginGroup();
+		bool bChanged = EditObjectFieldWidget(Object, Field, Depth);
+		ImGui::EndGroup();
+
+		bChanged |= DrawFieldClipboardMenu(Object, Field, PopupsBeforeField);
+		return bChanged;
+	}
+
+	static bool EditObjectFieldWidget(char* Object, const Reflection::Field& Field, int Depth)
 	{
 		char* FieldData = Object + Field.Offset;
 

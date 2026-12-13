@@ -414,6 +414,10 @@ namespace Columbus
 		// rebuilt from their template. Not added to the world. Null, with an error, for invalid text.
 		AThing* DeserialiseThing(const std::string& Text);
 
+		// As DeserialiseThing, for pasting and duplicating: the thing gets NewGuid, and references to
+		// things in GuidRemap (original GUID to copy GUID) point at those copies. Not added to the world.
+		AThing* DeserialiseThingCopy(const std::string& Text, HGuid NewGuid, const std::unordered_map<u64, u64>& GuidRemap);
+
 		// Lighting
 		void ApplyLevelLightingData(AssetRef<HLevelLightingData> LightingData);
 

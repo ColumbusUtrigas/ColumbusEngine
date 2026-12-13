@@ -80,15 +80,17 @@ namespace Columbus
 	// Interactive edits
 
 	// Makes one step of one interactive edit, such as a gizmo drag or typing into a field, however many
-	// frames it changes the object for. Each frame: Begin before the editing UI, MarkChanged when that
-	// UI reports a change, End after it.
+	// frames it changes its objects for. Each frame: Begin before the editing UI, MarkChanged when that
+	// UI reports a change, End after it. Begin can also come only once the edit starts, as long as that
+	// is before anything is changed (the gizmo, whose drag changes nothing until its result is applied).
 	class HUndoGesture
 	{
 	public:
 		using CaptureFn = std::function<std::optional<std::string>(u64 Key)>;
 
-		// Before the editing UI. While no edit is pending, takes the state the next edit undoes to.
-		// No key (nothing to edit) stops watching, unless an edit is pending.
+		// Before the editing UI. While no edit is pending, takes the states the next edit undoes to.
+		// No keys (nothing to edit) stops watching, unless an edit is pending.
+		void Begin(const std::vector<u64>& Keys, const CaptureFn& Capture);
 		void Begin(std::optional<u64> Key, const CaptureFn& Capture);
 		// The first name given to a pending edit names its step.
 		void MarkChanged(const std::string& StepName);
@@ -102,8 +104,8 @@ namespace Columbus
 		bool IsPending() const { return bPending; }
 
 	private:
-		std::optional<u64> Key;
-		std::optional<std::string> Before;
+		std::vector<u64> Keys;
+		std::vector<std::optional<std::string>> Befores; // per key
 		std::string Name;
 		bool bPending = false;
 	};

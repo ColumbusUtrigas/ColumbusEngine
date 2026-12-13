@@ -41,6 +41,7 @@ namespace Columbus::Editor
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Editing of reflected objects
 
+	// Draws one field. Right-clicking it copies its value, or pastes a copied value of the same type.
 	bool Reflection_EditObjectField(char* Object, const Reflection::Field& Field, int Depth = 0);
 	// EditableFieldsFrom: when set, only fields that also exist in this (base) struct are editable;
 	// the rest are shown read-only. Used for prefab instances, whose own fields come from the template.
@@ -56,6 +57,17 @@ namespace Columbus::Editor
 	{
 		return Reflection_EditStructContents((char*)&Object, Reflection::FindStructTypeForObject<T>(Object));
 	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Field clipboard
+
+	// Clipboard text of one field's value (JSON, as levels save it, with the field's type). It pastes
+	// into any field of the same type: a Vector3 into another Vector3, a Transform into a Transform,
+	// an array into an array of the same elements. Empty for types without a JSON form (blobs).
+	std::string Reflection_CopyFieldText(char* Object, const Reflection::Field& Field);
+	bool Reflection_CanPasteFieldText(const Reflection::Field& Field, const std::string& Text);
+	// Replaces the field's value. False, changing nothing, unless the text holds a value of its type.
+	bool Reflection_PasteFieldText(char* Object, const Reflection::Field& Field, const std::string& Text);
 }
 
 namespace ImGui

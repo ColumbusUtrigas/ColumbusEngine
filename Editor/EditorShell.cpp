@@ -167,7 +167,7 @@ namespace Columbus
 
 	// Runs the action bound to a key press. Returns whether an action took the key, which it does even
 	// when it cannot run now, so that the key does not reach a lower-priority action.
-	static bool RunActionShortcut(std::vector<HEditorAction>& Actions, HEditorState& Editor, EngineWorld& World, const SDL_KeyboardEvent& Key)
+	static bool RunActionShortcut(std::vector<HEditorAction>& Actions, HEditorState& Editor, EngineWorld& World, const SDL_KeyboardEvent& Key, bool bTextInput)
 	{
 		const u16 Mods = Key.keysym.mod;
 		const u8 Pressed = ((Mods & KMOD_CTRL) ? ShortcutCtrl : 0) | ((Mods & KMOD_SHIFT) ? ShortcutShift : 0) | ((Mods & KMOD_ALT) ? ShortcutAlt : 0);
@@ -178,7 +178,7 @@ namespace Columbus
 			{
 				return Shortcut.Key == (i32)Key.keysym.sym && Shortcut.Modifiers == Pressed;
 			});
-			if (!bBound)
+			if (!bBound || (bTextInput && !Action.bAllowInTextInput))
 				continue;
 
 			if (Action.Scope == EEditorShortcutScope::Viewport && !Editor.bViewportFocused)
@@ -192,14 +192,147 @@ namespace Columbus
 		return false;
 	}
 
-	// The active workspace's actions first, then global ones. Text fields keep their own keys.
+	// The active workspace's actions first, then global ones. Text fields keep their own keys, except
+	// for actions that allow them; a modal window (such as the unsaved changes prompt) takes every key.
 	static bool RunEditorShortcut(HEditorState& Editor, EngineWorld& World, const SDL_Event& Event)
 	{
-		if (Event.type != SDL_KEYDOWN || ImGui::GetIO().WantTextInput)
+		if (Event.type != SDL_KEYDOWN || ImGui::GetTopMostPopupModal() != nullptr)
 			return false;
 
-		return RunActionShortcut(GWorkspaces[Editor.ActiveWorkspace].Actions, Editor, World, Event.key)
-			|| RunActionShortcut(GGlobalActions, Editor, World, Event.key);
+		const bool bTextInput = ImGui::GetIO().WantTextInput;
+		return RunActionShortcut(GWorkspaces[Editor.ActiveWorkspace].Actions, Editor, World, Event.key, bTextInput)
+			|| RunActionShortcut(GGlobalActions, Editor, World, Event.key, bTextInput);
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Unsaved changes
+
+	// One request at a time: the documents it covers are asked about in workspace order.
+	struct HUnsavedChangesPrompt
+	{
+		bool bActive = false;
+		int Scope = -1;             // the workspace the request covers, -1 for all
+		int Workspace = -1;         // the one being asked about
+		std::vector<int> Discarded; // answered Don't Save
+		HEditorWorkspace::Callback Continue;
+	};
+
+	static HUnsavedChangesPrompt GUnsavedPrompt;
+
+	static bool HasUnsavedDocument(int Index, HEditorState& Editor, EngineWorld& World)
+	{
+		const HEditorWorkspace& Workspace = GWorkspaces[Index];
+		return Workspace.HasUnsavedChanges && Workspace.HasUnsavedChanges(Editor, World);
+	}
+
+	static std::string GetDocumentName(int Index, HEditorState& Editor, EngineWorld& World)
+	{
+		const HEditorWorkspace& Workspace = GWorkspaces[Index];
+		return Workspace.DocumentName ? Workspace.DocumentName(Editor, World) : std::string();
+	}
+
+	// Asks about the next unsaved document of the request, or runs its continuation when none is left.
+	static void AdvanceUnsavedChangesPrompt(HEditorState& Editor, EngineWorld& World)
+	{
+		for (int Index = 0; Index < (int)GWorkspaces.size(); Index++)
+		{
+			const bool bInScope = GUnsavedPrompt.Scope < 0 || GUnsavedPrompt.Scope == Index;
+			const bool bDiscarded = std::find(GUnsavedPrompt.Discarded.begin(), GUnsavedPrompt.Discarded.end(), Index) != GUnsavedPrompt.Discarded.end();
+			if (bInScope && !bDiscarded && HasUnsavedDocument(Index, Editor, World))
+			{
+				GUnsavedPrompt.Workspace = Index;
+				return;
+			}
+		}
+
+		HEditorWorkspace::Callback Continue = std::move(GUnsavedPrompt.Continue);
+		GUnsavedPrompt = {};
+		if (Continue)
+			Continue(Editor, World);
+	}
+
+	void ConfirmUnsavedChanges(HEditorState& Editor, EngineWorld& World, int Workspace, HEditorWorkspace::Callback Continue)
+	{
+		if (GUnsavedPrompt.bActive)
+			return; // already asking; the user answers that first
+
+		GUnsavedPrompt = {};
+		GUnsavedPrompt.bActive = true;
+		GUnsavedPrompt.Scope = Workspace;
+		GUnsavedPrompt.Continue = std::move(Continue);
+		AdvanceUnsavedChangesPrompt(Editor, World);
+	}
+
+	// " - " separated window title part: the first document a workspace has open, * when modified.
+	static std::string GetDocumentTitle(HEditorState& Editor, EngineWorld& World)
+	{
+		for (int Index = 0; Index < (int)GWorkspaces.size(); Index++)
+		{
+			const std::string Name = GetDocumentName(Index, Editor, World);
+			if (!Name.empty())
+				return Name + (HasUnsavedDocument(Index, Editor, World) ? "*" : "");
+		}
+		return std::string();
+	}
+
+	static void DrawUnsavedChangesPrompt(HEditorState& Editor, EngineWorld& World)
+	{
+		if (!GUnsavedPrompt.bActive)
+			return;
+
+		const char* PopupName = "Unsaved Changes##Prompt";
+		if (!ImGui::IsPopupOpen(PopupName))
+			ImGui::OpenPopup(PopupName);
+
+		enum class EChoice { None, Save, Discard, Cancel };
+		EChoice Choice = EChoice::None;
+
+		const ImGuiViewport* Viewport = ImGui::GetMainViewport();
+		ImGui::SetNextWindowPos(ImVec2(Viewport->Pos.x + Viewport->Size.x * 0.5f, Viewport->Pos.y + Viewport->Size.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+		if (ImGui::BeginPopupModal(PopupName, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking))
+		{
+			std::string Name = GetDocumentName(GUnsavedPrompt.Workspace, Editor, World);
+			if (Name.empty())
+				Name = "this document";
+
+			ImGui::Text(ICON_FA_EXCLAMATION_TRIANGLE "  Save changes to %s?", Name.c_str());
+			ImGui::TextDisabled("Your changes are lost if you don't save them.");
+			ImGui::Spacing();
+
+			if (ImGui::Button(ICON_FA_SAVE " Save", ImVec2(110.0f, 0.0f)))
+				Choice = EChoice::Save;
+			ImGui::SetItemDefaultFocus();
+			ImGui::SameLine();
+			if (ImGui::Button("Don't Save", ImVec2(110.0f, 0.0f)))
+				Choice = EChoice::Discard;
+			ImGui::SameLine();
+			if (ImGui::Button("Cancel", ImVec2(110.0f, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+				Choice = EChoice::Cancel;
+
+			if (Choice != EChoice::None)
+				ImGui::CloseCurrentPopup();
+			ImGui::EndPopup();
+		}
+
+		const HEditorWorkspace& Workspace = GWorkspaces[GUnsavedPrompt.Workspace];
+		switch (Choice)
+		{
+		case EChoice::Save:
+			if (Workspace.SaveDocument && Workspace.SaveDocument(Editor, World))
+				AdvanceUnsavedChangesPrompt(Editor, World);
+			else
+				GUnsavedPrompt = {}; // not saved: as Cancel
+			break;
+		case EChoice::Discard:
+			GUnsavedPrompt.Discarded.push_back(GUnsavedPrompt.Workspace);
+			AdvanceUnsavedChangesPrompt(Editor, World);
+			break;
+		case EChoice::Cancel:
+			GUnsavedPrompt = {};
+			break;
+		default:
+			break;
+		}
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -222,6 +355,7 @@ namespace Columbus
 			Texture2* TitleFontTexture = nullptr;
 			VkDescriptorSet TitleFontDescriptor = VK_NULL_HANDLE;
 			std::string WindowTitle;
+			std::string DocumentTitle; // before the project name, such as "01_office*"
 			EWindowAction PendingAction = EWindowAction::None;
 #ifdef _WIN32
 			HWND NativeWindow = nullptr;
@@ -421,7 +555,7 @@ namespace Columbus
 		}
 
 		// Projects and level import. The level editor appends its New/Open/Save Level actions.
-		static void DrawFileMenu()
+		static void DrawFileMenu(HEditorState& EditorState, EngineWorld& World)
 		{
 			if (ImGui::BeginMainMenuBar())
 			{
@@ -431,7 +565,7 @@ namespace Columbus
 						ImGui::Spacing();
 						if (ImGui::MenuItem("New Project..."))
 						{
-							Editor::ShowModalWindow("New Project", []()->bool
+							ConfirmUnsavedChanges(EditorState, World, -1, [](HEditorState&, EngineWorld&) { Editor::ShowModalWindow("New Project", []()->bool
 							{
 								static char Name[256]{};
 								static char Path[512]{};
@@ -458,17 +592,21 @@ namespace Columbus
 								ImGui::EndDisabled();
 
 								return false;
-							});
+							}); });
 						}
 
 						ImGui::Spacing();
 						if (ImGui::MenuItem("Open Project..."))
 						{
-							char* Path;
-							if (NFD_OpenDialog("json", NULL, &Path) == NFD_OKAY)
+							ConfirmUnsavedChanges(EditorState, World, -1, [](HEditorState&, EngineWorld&)
 							{
-								GCurrentProject = EngineProject::LoadProject(Path);
-							}
+								char* Path = nullptr;
+								if (NFD_OpenDialog("json", NULL, &Path) == NFD_OKAY)
+								{
+									GCurrentProject = EngineProject::LoadProject(Path);
+									free(Path);
+								}
+							});
 						}
 
 						ImGui::Spacing();
@@ -534,7 +672,7 @@ namespace Columbus
 		}
 
 		// Full-viewport host window for the main dockspace.
-		static void DrawMainLayout()
+		static void DrawMainLayout(HEditorState& EditorState, EngineWorld& World)
 		{
 			ImGuiViewport* viewport = ImGui::GetMainViewport();
 			ImGui::SetNextWindowPos(viewport->Pos);
@@ -556,7 +694,7 @@ namespace Columbus
 				ImGui::DockSpace(dockspace_id, ImVec2(0.0f, 0.0f), dockspace_flags);
 
 				ImGui::PopStyleVar(3);
-				DrawFileMenu();
+				DrawFileMenu(EditorState, World);
 				ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
 				ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
 				ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
@@ -630,7 +768,7 @@ namespace Columbus
 			const size_t NameStart = ProjectName.find_first_not_of(" \t\r\n");
 			ProjectName = NameStart == std::string::npos ? "Untitled Project"
 				: ProjectName.substr(NameStart, ProjectName.find_last_not_of(" \t\r\n") - NameStart + 1);
-			const std::string Title = ProjectName + " - Columbus Engine";
+			const std::string Title = (Frame.DocumentTitle.empty() ? std::string() : Frame.DocumentTitle + " - ") + ProjectName + " - Columbus Engine";
 			if (Frame.WindowTitle != Title)
 			{
 				SDL_SetWindowTitle(Window, Title.c_str());
@@ -691,7 +829,7 @@ namespace Columbus
 			ImGui::EndMainMenuBar();
 		}
 
-		static void ApplyWindowAction(SDL_Window* Window, HWindowFrame& Frame, bool& bRunning)
+		static void ApplyWindowAction(SDL_Window* Window, HWindowFrame& Frame, bool& bCloseRequested)
 		{
 			// Apply after presentation so a resize cannot invalidate the acquired swapchain image.
 			switch (Frame.PendingAction)
@@ -701,7 +839,7 @@ namespace Columbus
 					if (SDL_GetWindowFlags(Window) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(Window);
 					else SDL_MaximizeWindow(Window);
 					break;
-				case EWindowAction::Close: bRunning = false; break;
+				case EWindowAction::Close: bCloseRequested = true; break;
 				default: break;
 			}
 			Frame.PendingAction = EWindowAction::None;
@@ -1120,15 +1258,16 @@ namespace Columbus
 				{
 					DebugUI::ProcessInputSDL(UiContext, &event);
 
+					const auto CloseEditor = [&bRunning](HEditorState&, EngineWorld&) { bRunning = false; };
 					if (event.type == SDL_QUIT)
 					{
-						bRunning = false;
+						ConfirmUnsavedChanges(Editor, World, -1, CloseEditor);
 					}
 
 					if (event.type == SDL_WINDOWEVENT && event.window.windowID == SDL_GetWindowID(Window.Window))
 					{
 						if (event.window.event == SDL_WINDOWEVENT_CLOSE)
-							bRunning = false;
+							ConfirmUnsavedChanges(Editor, World, -1, CloseEditor);
 						if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED
 							|| event.window.event == SDL_WINDOWEVENT_RESTORED
 							|| event.window.event == SDL_WINDOWEVENT_MAXIMIZED)
@@ -1230,9 +1369,10 @@ namespace Columbus
 					EditorUI::ApplyEditorTheme(Editor);
 					EditorUI::DrawToolbarIcon(WindowFrame);
 					EditorUI::UpdateWorkspaceBarLayout();
-					EditorUI::DrawMainLayout();
+					EditorUI::DrawMainLayout(Editor, World);
 					EditorUI::DrawActionMenus(Editor, World);
 					EditorUI::DrawToolsMenu(Editor);
+					WindowFrame.DocumentTitle = GetDocumentTitle(Editor, World);
 					EditorUI::DrawWindowFrame(Window.Window, WindowFrame);
 					Editor.bViewportFocused = false; // the active workspace sets it while drawing
 					DrawEditorUI(World, Editor);
@@ -1242,6 +1382,7 @@ namespace Columbus
 						ShowDebugStats(&Editor.bShowStats);
 					if (Editor.bShowRenderGraphViz)
 						ShowRenderGraphVisualiser(renderGraph, &Editor.bShowRenderGraphViz);
+					DrawUnsavedChangesPrompt(Editor, World);
 					Editor::TickAllModalWindows();
 					WindowFrame.bAllowDrag = !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
 				}
@@ -1262,7 +1403,10 @@ namespace Columbus
 				World.EndFrame();
 				device->EndFrame();
 			}
-			EditorUI::ApplyWindowAction(Window.Window, WindowFrame, bRunning);
+			bool bCloseRequested = false;
+			EditorUI::ApplyWindowAction(Window.Window, WindowFrame, bCloseRequested);
+			if (bCloseRequested)
+				ConfirmUnsavedChanges(Editor, World, -1, [&bRunning](HEditorState&, EngineWorld&) { bRunning = false; });
 		}
 
 		device->QueueWaitIdle();

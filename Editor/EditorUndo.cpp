@@ -97,18 +97,25 @@ namespace Columbus
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Interactive edits
 
-	void HUndoGesture::Begin(std::optional<u64> NewKey, const CaptureFn& Capture)
+	void HUndoGesture::Begin(const std::vector<u64>& NewKeys, const CaptureFn& Capture)
 	{
 		if (bPending)
 			return;
 
-		Key = NewKey;
-		Before = Key ? Capture(*Key) : std::nullopt;
+		Keys = NewKeys;
+		Befores.clear();
+		for (u64 Key : Keys)
+			Befores.push_back(Capture(Key));
+	}
+
+	void HUndoGesture::Begin(std::optional<u64> NewKey, const CaptureFn& Capture)
+	{
+		Begin(NewKey ? std::vector<u64>{ *NewKey } : std::vector<u64>{}, Capture);
 	}
 
 	void HUndoGesture::MarkChanged(const std::string& StepName)
 	{
-		if (!Key)
+		if (Keys.empty())
 			return;
 
 		if (!bPending)
@@ -126,24 +133,30 @@ namespace Columbus
 
 	bool HUndoGesture::Flush(const CaptureFn& Capture, HUndoTransaction& OutStep)
 	{
-		if (!bPending || !Key)
+		if (!bPending || Keys.empty())
 			return false;
 
 		bPending = false;
-		std::optional<std::string> After = Capture(*Key);
-		std::optional<std::string> EditBefore = std::move(Before);
-		Before = After;
-		if (EditBefore == After)
+		HUndoTransaction Step{ Name, {} };
+		for (size_t i = 0; i < Keys.size(); i++)
+		{
+			std::optional<std::string> After = Capture(Keys[i]);
+			if (Befores[i] != After)
+				Step.Changes.push_back(HUndoChange{ Keys[i], Befores[i], After });
+			Befores[i] = std::move(After); // what a following edit undoes to
+		}
+
+		if (Step.Changes.empty())
 			return false;
 
-		OutStep = HUndoTransaction{ Name, { HUndoChange{ *Key, std::move(EditBefore), std::move(After) } } };
+		OutStep = std::move(Step);
 		return true;
 	}
 
 	void HUndoGesture::Reset()
 	{
-		Key.reset();
-		Before.reset();
+		Keys.clear();
+		Befores.clear();
 		Name.clear();
 		bPending = false;
 	}

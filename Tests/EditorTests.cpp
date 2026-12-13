@@ -1,17 +1,20 @@
 #include "TestFramework.h"
 
 #include "Core/Reflection.h"
+#include "Editor/CommonUI.h"
 #include "Editor/EditorUndo.h"
 #include "Graphics/World.h"
 #include "Scene/Project.h"
 
+#include <cstring>
 #include <filesystem>
+#include <unordered_map>
 
 using namespace Columbus;
 using Testing::GetTestWorld;
 
-// Editor undo: the history's bookkeeping and edit grouping (Undo, no GPU), and restoring things and
-// level settings through a real editor world (UndoWorld).
+// Editor documents without the UI: undo history and edit grouping and the property clipboard (Editor,
+// no GPU); restoring and copying things and level settings through a real editor world (EditorWorld).
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Test types
@@ -35,6 +38,33 @@ CREFLECT_STRUCT_BEGIN(AUndoTestThing, "")
 	CREFLECT_STRUCT_FIELD_THINGREF(ALight, Target, "")
 CREFLECT_STRUCT_END()
 
+namespace
+{
+	struct HFieldClipboardTestStruct
+	{
+		int Count = 0;
+		float Weight = 0.0f;
+		Vector3 Offset;
+		Vector3 Scale = Vector3(1.0f);
+		Transform Placement;
+		Transform OtherPlacement;
+		std::vector<float> Weights;
+		ThingRef<ALight> Light;
+	};
+}
+
+CREFLECT_DECLARE_STRUCT(HFieldClipboardTestStruct, 1, "A713F59D-767B-4EE0-BC9D-71BA902E7E16")
+CREFLECT_STRUCT_BEGIN(HFieldClipboardTestStruct, "")
+	CREFLECT_STRUCT_FIELD(int, Count, "")
+	CREFLECT_STRUCT_FIELD(float, Weight, "")
+	CREFLECT_STRUCT_FIELD(Columbus::Vector3, Offset, "")
+	CREFLECT_STRUCT_FIELD(Columbus::Vector3, Scale, "")
+	CREFLECT_STRUCT_FIELD(Columbus::Transform, Placement, "")
+	CREFLECT_STRUCT_FIELD(Columbus::Transform, OtherPlacement, "")
+	CREFLECT_STRUCT_FIELD_ARRAY(float, Weights, "")
+	CREFLECT_STRUCT_FIELD_THINGREF(ALight, Light, "")
+CREFLECT_STRUCT_END()
+
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // History
 
@@ -43,7 +73,7 @@ static HUndoTransaction MakeStep(const char* Name, u64 Key, std::optional<std::s
 	return HUndoTransaction{ Name, { HUndoChange{ Key, std::move(Before), std::move(After) } } };
 }
 
-TEST_CASE(Undo, HistoryUndoRedo)
+TEST_CASE(Editor, HistoryUndoRedo)
 {
 	HUndoHistory History;
 	CHECK(!History.CanUndo() && !History.CanRedo());
@@ -68,7 +98,7 @@ TEST_CASE(Undo, HistoryUndoRedo)
 	CHECK(History.Redo() == nullptr);
 }
 
-TEST_CASE(Undo, HistoryMergesAndDropsNoOps)
+TEST_CASE(Editor, HistoryMergesAndDropsNoOps)
 {
 	HUndoHistory History;
 	CHECK_MSG(!History.Push(MakeStep("Nothing", 1, "same", "same")), "a change that ends where it started is not a step");
@@ -83,7 +113,7 @@ TEST_CASE(Undo, HistoryMergesAndDropsNoOps)
 	CHECK(Merged->Changes[0].Key == 1 && Merged->Changes[0].Before == "x0" && Merged->Changes[0].After == "x2");
 }
 
-TEST_CASE(Undo, HistorySavedPointAndLimit)
+TEST_CASE(Editor, HistorySavedPointAndLimit)
 {
 	HUndoHistory History;
 	CHECK(!History.HasUnsavedChanges());
@@ -110,7 +140,7 @@ TEST_CASE(Undo, HistorySavedPointAndLimit)
 	CHECK(History.GetUndoCount() == HUndoHistory::MaxSteps);
 }
 
-TEST_CASE(Undo, GestureOneStepPerInteraction)
+TEST_CASE(Editor, GestureOneStepPerInteraction)
 {
 	std::string State = "start";
 	const HUndoGesture::CaptureFn Capture = [&State](u64) { return std::optional<std::string>(State); };
@@ -143,6 +173,99 @@ TEST_CASE(Undo, GestureOneStepPerInteraction)
 	Gesture.MarkChanged("Edit");
 	REQUIRE_MSG(Gesture.Flush(Capture, Step), "flushing outputs a pending edit during the interaction");
 	CHECK(Step.Changes[0].Before == "dropped" && Step.Changes[0].After == "typed");
+}
+
+TEST_CASE(Editor, GestureSeveralThings)
+{
+	std::unordered_map<u64, std::string> States = { { 1, "a" }, { 2, "b" }, { 3, "c" } };
+	const HUndoGesture::CaptureFn Capture = [&States](u64 Key) { return std::optional<std::string>(States[Key]); };
+	HUndoGesture Gesture;
+	HUndoTransaction Step;
+
+	Gesture.Begin(std::vector<u64>{ 1, 2, 3 }, Capture);
+	States[1] = "a moved";
+	States[3] = "c moved";
+	Gesture.MarkChanged("Move 3 Things");
+	REQUIRE(Gesture.End(false, Capture, Step));
+	REQUIRE_MSG(Step.Changes.size() == 2, "one change per thing that changed");
+	CHECK(Step.Name == "Move 3 Things");
+	CHECK(Step.Changes[0].Key == 1 && Step.Changes[0].Before == "a" && Step.Changes[0].After == "a moved");
+	CHECK(Step.Changes[1].Key == 3 && Step.Changes[1].Before == "c" && Step.Changes[1].After == "c moved");
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Property clipboard
+
+static const Reflection::Field& GetClipboardTestField(const char* Name)
+{
+	for (const Reflection::Field& Field : Reflection::FindStruct<HFieldClipboardTestStruct>()->Fields)
+	{
+		if (strcmp(Field.Name, Name) == 0)
+			return Field;
+	}
+	static const Reflection::Field Missing{};
+	return Missing;
+}
+
+static std::string CopyTestField(HFieldClipboardTestStruct& Object, const char* Name)
+{
+	return Editor::Reflection_CopyFieldText((char*)&Object, GetClipboardTestField(Name));
+}
+
+static bool PasteTestField(HFieldClipboardTestStruct& Object, const char* Name, const std::string& Text)
+{
+	return Editor::Reflection_PasteFieldText((char*)&Object, GetClipboardTestField(Name), Text);
+}
+
+TEST_CASE(Editor, FieldClipboardPastesSameType)
+{
+	HFieldClipboardTestStruct Source;
+	Source.Offset = Vector3(1.0f, 2.0f, 3.0f);
+	Source.Placement.Position = Vector3(4.0f, 5.0f, 6.0f);
+	Source.Placement.Scale = Vector3(2.0f);
+	Source.Weights = { 0.5f, 0.25f };
+	Source.Light.Guid = 1234;
+
+	HFieldClipboardTestStruct Target;
+	const std::string VectorText = CopyTestField(Source, "Offset");
+	REQUIRE(!VectorText.empty());
+	CHECK_MSG(Editor::Reflection_CanPasteFieldText(GetClipboardTestField("Scale"), VectorText), "a Vector3 pastes into another Vector3 field");
+	REQUIRE(PasteTestField(Target, "Scale", VectorText));
+	CHECK(Target.Scale.X == 1.0f && Target.Scale.Y == 2.0f && Target.Scale.Z == 3.0f);
+
+	REQUIRE_MSG(PasteTestField(Target, "OtherPlacement", CopyTestField(Source, "Placement")), "a whole Transform pastes into another Transform");
+	CHECK(Target.OtherPlacement.Position.Y == 5.0f && Target.OtherPlacement.Scale.X == 2.0f);
+
+	Target.Weights = { 9.0f, 9.0f, 9.0f };
+	REQUIRE(PasteTestField(Target, "Weights", CopyTestField(Source, "Weights")));
+	CHECK_MSG(Target.Weights == std::vector<float>({ 0.5f, 0.25f }), "an array paste replaces the elements");
+
+	REQUIRE(PasteTestField(Target, "Light", CopyTestField(Source, "Light")));
+	CHECK((u64)Target.Light.Guid == 1234ull && Target.Light.Thing == nullptr);
+}
+
+TEST_CASE(Editor, FieldClipboardRejectsOtherValues)
+{
+	HFieldClipboardTestStruct Source;
+	Source.Count = 7;
+	HFieldClipboardTestStruct Target;
+	Target.Count = 3;
+
+	const std::string VectorText = CopyTestField(Source, "Offset");
+	CHECK_MSG(!PasteTestField(Target, "Count", VectorText), "a Vector3 does not paste into an int");
+	CHECK_MSG(!PasteTestField(Target, "Placement", VectorText), "a Vector3 does not paste into a Transform");
+	CHECK_MSG(!PasteTestField(Target, "Weights", VectorText), "a Vector3 does not paste into an array");
+	CHECK_MSG(!PasteTestField(Target, "Weight", CopyTestField(Source, "Count")), "an int does not paste into a float");
+
+	// Text that claims the right type but holds something else is rejected before loading.
+	CHECK(!PasteTestField(Target, "Count", R"({"ColumbusField":{"Type":"int","Value":"seven"}})"));
+	const std::string VectorType = std::string("struct:") + Reflection::FindStruct<Vector3>()->Guid;
+	CHECK(!PasteTestField(Target, "Offset", R"({"ColumbusField":{"Type":")" + VectorType + R"(","Value":{"X":"left"}}})"));
+	const std::string LightType = GetClipboardTestField("Light").Typeguid;
+	CHECK(!PasteTestField(Target, "Light", R"({"ColumbusField":{"Type":"thing:)" + LightType + R"(","Value":")" + LightType + R"(===12ab"}})"));
+	CHECK(!PasteTestField(Target, "Light", R"({"ColumbusField":{"Type":"thing:)" + LightType + R"(","Value":")" + LightType + R"(===99999999999999999999"}})"));
+	CHECK(!PasteTestField(Target, "Count", "not json"));
+	CHECK_MSG(Target.Count == 3 && Target.Offset.X == 0.0f, "rejected pastes change nothing");
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -180,7 +303,7 @@ static int CountTransientThings(EngineWorld& World)
 	return Count;
 }
 
-TEST_CASE(UndoWorld, EditRestoresInPlace)
+TEST_CASE(EditorWorld, EditRestoresInPlace)
 {
 	EngineWorld& World = GetTestWorld();
 	World.ClearWorld();
@@ -219,7 +342,7 @@ TEST_CASE(UndoWorld, EditRestoresInPlace)
 	World.ClearWorld();
 }
 
-TEST_CASE(UndoWorld, DeleteRecreatesAndRebindsReferences)
+TEST_CASE(EditorWorld, DeleteRecreatesAndRebindsReferences)
 {
 	EngineWorld& World = GetTestWorld();
 	World.ClearWorld();
@@ -256,7 +379,7 @@ TEST_CASE(UndoWorld, DeleteRecreatesAndRebindsReferences)
 	World.ClearWorld();
 }
 
-TEST_CASE(UndoWorld, CreateUndoRedo)
+TEST_CASE(EditorWorld, CreateUndoRedo)
 {
 	EngineWorld& World = GetTestWorld();
 	World.ClearWorld();
@@ -279,7 +402,7 @@ TEST_CASE(UndoWorld, CreateUndoRedo)
 	World.ClearWorld();
 }
 
-TEST_CASE(UndoWorld, PrefabInstanceDeleteUndo)
+TEST_CASE(EditorWorld, PrefabInstanceDeleteUndo)
 {
 	EngineWorld& World = GetTestWorld();
 	CloseCurrentLevelDocument();
@@ -321,7 +444,7 @@ TEST_CASE(UndoWorld, PrefabInstanceDeleteUndo)
 	World.ClearWorld();
 }
 
-TEST_CASE(UndoWorld, LevelSettingsUndoRedo)
+TEST_CASE(EditorWorld, LevelSettingsUndoRedo)
 {
 	EngineWorld& World = GetTestWorld();
 	HLevel Level;
@@ -344,4 +467,81 @@ TEST_CASE(UndoWorld, LevelSettingsUndoRedo)
 	CHECK(Level.Lightmaps.TexelsPerMetre == 32.0f);
 	REQUIRE(Level.InstanceTemplate != nullptr);
 	CHECK(Level.InstanceTemplate->Name == "UndoRoot" && Level.InstanceTemplate->GetTypeVirtual() == Reflection::FindStruct<ALevelThing>());
+}
+
+static ALevelThing* PlaceUndoTestPrefab(EngineWorld& World)
+{
+	const std::filesystem::path Directory = std::filesystem::path(GCurrentProject->DataPath) / "UndoTests";
+	std::filesystem::create_directories(Directory);
+	AddTestLight(World, "UndoPrefabLight", 5.0f);
+	World.SaveWorldLevel((Directory / "undo_prefab.clvl").string().c_str());
+	World.ClearWorld();
+	return World.AddLevelInstance(AssetRef<HLevel>("UndoTests/undo_prefab.clvl"));
+}
+
+TEST_CASE(EditorWorld, CopiesGetNewGuidsAndReferenceEachOther)
+{
+	EngineWorld& World = GetTestWorld();
+	World.ClearWorld();
+
+	ALight* Light = AddTestLight(World, "CopiedLight", 2.0f);
+	ALight* Outside = AddTestLight(World, "OutsideLight", 3.0f);
+
+	AUndoTestThing* Owner = new AUndoTestThing();
+	Owner->World = &World;
+	Owner->Name = "CopiedOwner";
+	Owner->Target.Guid = Light->Guid;
+	World.AddThing(Owner);
+
+	AUndoTestThing* OutsideOwner = new AUndoTestThing();
+	OutsideOwner->World = &World;
+	OutsideOwner->Name = "CopiedOutsideOwner";
+	OutsideOwner->Target.Guid = Outside->Guid;
+	World.AddThing(OutsideOwner);
+
+	// Copy the light and both owners, as pasting does: GUIDs for the copies first.
+	const HGuid LightCopyGuid, OwnerCopyGuid, OutsideOwnerCopyGuid;
+	const std::unordered_map<u64, u64> Remap = { { (u64)Light->Guid, (u64)LightCopyGuid }, { (u64)Owner->Guid, (u64)OwnerCopyGuid }, { (u64)OutsideOwner->Guid, (u64)OutsideOwnerCopyGuid } };
+	AThing* LightCopy = World.DeserialiseThingCopy(World.SerialiseThing(Light), LightCopyGuid, Remap);
+	AThing* OwnerCopy = World.DeserialiseThingCopy(World.SerialiseThing(Owner), OwnerCopyGuid, Remap);
+	AThing* OutsideOwnerCopy = World.DeserialiseThingCopy(World.SerialiseThing(OutsideOwner), OutsideOwnerCopyGuid, Remap);
+	REQUIRE(LightCopy != nullptr && OwnerCopy != nullptr && OutsideOwnerCopy != nullptr);
+	World.AddThing(OwnerCopy);
+	World.AddThing(LightCopy);
+	World.AddThing(OutsideOwnerCopy);
+	World.RefreshThingReferences();
+
+	CHECK(LightCopy->Guid == LightCopyGuid && LightCopy->Name == "CopiedLight" && ((ALight*)LightCopy)->Energy == 2.0f);
+	CHECK_MSG(((AUndoTestThing*)OwnerCopy)->Target.Thing == LightCopy, "a reference to a copied thing points at its copy");
+	CHECK_MSG(((AUndoTestThing*)OutsideOwnerCopy)->Target.Thing == Outside, "a reference to a thing that was not copied is kept");
+	CHECK_MSG(Owner->Target.Thing == Light, "the originals are untouched");
+	CHECK(World.AllThings.Size() == 7);
+
+	World.ClearWorld();
+}
+
+TEST_CASE(EditorWorld, PrefabInstanceCopyHasItsOwnChildren)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+
+	ALevelThing* Instance = PlaceUndoTestPrefab(World);
+	REQUIRE(Instance != nullptr);
+	Instance->Name = "CopiedPrefab";
+	Instance->Trans.Position = Vector3(2.0f, 0.0f, 0.0f);
+	Instance->Trans.Update();
+	REQUIRE(World.AllThings.Size() == 2);
+
+	const HGuid CopyGuid;
+	AThing* Copy = World.DeserialiseThingCopy(World.SerialiseThing(Instance), CopyGuid, {});
+	REQUIRE(Copy != nullptr);
+	World.AddThing(Copy, false, true);
+
+	CHECK(Copy->Guid == CopyGuid && Copy->Trans.Position.X == 2.0f);
+	CHECK_MSG(World.AllThings.Size() == 4 && CountTransientThings(World) == 2, "the copy instantiates the prefab's children again");
+	CHECK(Copy->Children.size() == 1 && Instance->Children.size() == 1 && Copy->Children[0] != Instance->Children[0]);
+	CHECK_MSG(Copy->Children[0]->Guid != Instance->Children[0]->Guid, "the copy's children have their own GUIDs");
+
+	World.ClearWorld();
 }

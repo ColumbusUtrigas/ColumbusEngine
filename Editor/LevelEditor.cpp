@@ -19,11 +19,14 @@
 #include "Lib/imgui/imgui_internal.h"
 #include "Lib/ImGuizmo/ImGuizmo.h"
 #include "Lib/nativefiledialog/src/include/nfd.h"
+#include "Lib/json/single_include/nlohmann/json.hpp"
 
 #include <algorithm>
 #include <cfloat>
+#include <cstring>
 #include <filesystem>
 #include <memory>
+#include <unordered_map>
 
 extern ConsoleVariable<int> CVar_LightmapBakeSamplesPerFrame;
 
@@ -48,12 +51,29 @@ namespace Columbus
 		bool bPathTracing = false;
 		bool bShowDebug = true;
 		bool bIsViewportFocused = false;
+		bool bIsOutlinerFocused = false;
 		ImGuizmo::OPERATION GizmoOperation = ImGuizmo::OPERATION::TRANSLATE;
+
+		// Gizmo snapping, in increments from where a drag starts. Holding Ctrl while dragging inverts bSnap.
+		bool  bSnap = false;
+		float SnapTranslate = 0.5f; // metres, also for resizing
+		float SnapRotate = 15.0f;   // degrees
+		float SnapScale = 0.1f;
 
 		// Undo history of the open level document, cleared when another one is opened
 		HUndoHistory History;
-		HUndoGesture ThingEdit;    // the selected thing, through the gizmo and the Properties window
+		HUndoGesture ThingEdit;    // the primary selected thing, through the Properties window
+		HUndoGesture GizmoEdit;    // the selected things, through the gizmo
 		HUndoGesture SettingsEdit; // the level's settings, through the Level window
+
+		// A gizmo drag moves every selected thing by the primary thing's change since the drag started.
+		struct HGizmoDrag
+		{
+			bool bActive = false;
+			Matrix PrimaryStart;
+			std::vector<std::pair<HStableThingId, Matrix>> Movers; // world matrices at the start
+		};
+		HGizmoDrag GizmoDrag;
 
 		// Dock layout
 		bool   bLevelDockBuilt = false;
@@ -68,47 +88,106 @@ namespace Columbus
 		RenderGraphTextureRef FinalTexture = -1;
 		Texture2* RenderTexture = nullptr;
 
-		// Kept by stable id: the pointer is refreshed from it, and cleared when the thing is deleted.
+		// Selection, kept by stable id: the pointers are refreshed from the ids, and deleted things drop
+		// out. The primary thing, the last one selected, is SelectedThing: Properties edits it and the
+		// gizmo is drawn on it.
+		std::vector<HStableThingId> SelectionIds;
+		std::vector<AThing*> Selection;
 		AThing* SelectedThing = nullptr;
-		HStableThingId SelectedThingId{};
+		HStableThingId SelectionAnchorId{}; // where an outliner Shift+click range starts
 
 		void ClearSelectedThing()
 		{
+			SelectionIds.clear();
+			Selection.clear();
 			SelectedThing = nullptr;
-			SelectedThingId = {};
 		}
 
+		bool IsThingSelected(const AThing* Thing) const
+		{
+			return Thing != nullptr && std::find(Selection.begin(), Selection.end(), Thing) != Selection.end();
+		}
+
+		void RemoveSelectedThing(const AThing* Thing)
+		{
+			for (size_t i = 0; i < Selection.size(); i++)
+			{
+				if (Selection[i] == Thing)
+				{
+					Selection.erase(Selection.begin() + i);
+					SelectionIds.erase(SelectionIds.begin() + i);
+					break;
+				}
+			}
+			SelectedThing = Selection.empty() ? nullptr : Selection.back();
+		}
+
+		// Adds the thing as the primary one; a selected thing becomes the primary one.
+		void AddSelectedThing(AThing* Thing)
+		{
+			if (Thing == nullptr)
+				return;
+
+			RemoveSelectedThing(Thing);
+			Selection.push_back(Thing);
+			SelectionIds.push_back(Thing->StableId);
+			SelectedThing = Thing;
+		}
+
+		void ToggleSelectedThing(AThing* Thing)
+		{
+			if (IsThingSelected(Thing))
+				RemoveSelectedThing(Thing);
+			else
+				AddSelectedThing(Thing);
+		}
+
+		// Selects only the thing; null clears the selection.
 		void SetSelectedThing(AThing* Thing)
 		{
-			SelectedThing = Thing;
-			SelectedThingId = Thing ? Thing->StableId : HStableThingId{};
+			ClearSelectedThing();
+			AddSelectedThing(Thing);
+		}
+
+		// The last thing is the primary one.
+		void SetSelection(const std::vector<AThing*>& Things)
+		{
+			ClearSelectedThing();
+			for (AThing* Thing : Things)
+				AddSelectedThing(Thing);
 		}
 
 		void ValidateSelectedThing(EngineWorld& World)
 		{
-			if (SelectedThing == nullptr)
+			size_t Kept = 0;
+			for (size_t i = 0; i < SelectionIds.size(); i++)
 			{
-				SelectedThingId = {};
-				return;
+				AThing** ppThing = World.AllThings.IsValid(SelectionIds[i]) ? World.AllThings.Get(SelectionIds[i]) : nullptr;
+				if (ppThing != nullptr && *ppThing != nullptr)
+				{
+					SelectionIds[Kept] = SelectionIds[i];
+					Selection[Kept] = *ppThing;
+					Kept++;
+				}
 			}
-
-			AThing** ppThing = World.AllThings.IsValid(SelectedThingId) ? World.AllThings.Get(SelectedThingId) : nullptr;
-			if (ppThing == nullptr || *ppThing == nullptr)
-			{
-				ClearSelectedThing();
-				return;
-			}
-
-			SelectedThing = *ppThing;
+			SelectionIds.resize(Kept);
+			Selection.resize(Kept);
+			SelectedThing = Selection.empty() ? nullptr : Selection.back();
 		}
 
-		// Moves the camera 5 units back from the thing along its current view direction.
-		void FocusOnThing(Camera& camera, const AThing* Thing)
+		// Moves the camera 5 units back from the selection's centre along its current view direction.
+		void FocusOnSelection(Camera& camera)
 		{
-			if (!Thing) return;
+			if (Selection.empty())
+				return;
+
+			Vector3 Centre(0.0f);
+			for (AThing* Thing : Selection)
+				Centre += Thing->GetWorldTransform().Position;
+			Centre = Centre * (1.0f / (float)Selection.size());
 
 			const Vector3 CurrentDir = camera.Direction().Normalized();
-			camera.Pos = Thing->Trans.Position - CurrentDir * 5.0f;
+			camera.Pos = Centre - CurrentDir * 5.0f;
 			camera.Update();
 		}
 	};
@@ -159,6 +238,8 @@ namespace Columbus
 		HUndoTransaction Step;
 		if (Level.ThingEdit.Flush(Capture, Step))
 			Level.History.Push(std::move(Step));
+		if (Level.GizmoEdit.Flush(Capture, Step))
+			Level.History.Push(std::move(Step));
 		if (Level.SettingsEdit.Flush(Capture, Step))
 			Level.History.Push(std::move(Step));
 	}
@@ -180,43 +261,89 @@ namespace Columbus
 		HUndoTransaction Step;
 		if (Level.ThingEdit.End(bInteracting, Capture, Step))
 			Level.History.Push(std::move(Step));
+		if (Level.GizmoEdit.End(bInteracting, Capture, Step))
+			Level.History.Push(std::move(Step));
 		if (Level.SettingsEdit.End(bInteracting, Capture, Step))
 			Level.History.Push(std::move(Step));
+	}
+
+	static bool HasUnsavedLevelChanges(const HLevelEditorState& Level)
+	{
+		return Level.History.HasUnsavedChanges() || Level.ThingEdit.IsPending() || Level.GizmoEdit.IsPending() || Level.SettingsEdit.IsPending();
 	}
 
 	static void ResetLevelHistory(HLevelEditorState& Level)
 	{
 		Level.History.Clear();
 		Level.ThingEdit.Reset();
+		Level.GizmoEdit.Reset();
 		Level.SettingsEdit.Reset();
+		Level.GizmoDrag = {};
 	}
 
-	// One step for a new thing; call once it is placed and named.
+	// "Delete Lamp", or "Delete 3 Things".
+	static std::string MakeThingsStepName(const char* Verb, const std::vector<AThing*>& Things)
+	{
+		if (Things.size() == 1)
+			return std::string(Verb) + " " + Things[0]->Name;
+		return std::string(Verb) + " " + std::to_string(Things.size()) + " Things";
+	}
+
+	// One step for new things; call once they are placed and named.
+	static void RecordThingsCreated(HLevelEditorState& Level, EngineWorld& World, const std::vector<AThing*>& Things, const char* Verb)
+	{
+		if (Things.empty())
+			return;
+
+		FlushLevelEdits(Level, World);
+		HUndoTransaction Step{ MakeThingsStepName(Verb, Things), {} };
+		for (AThing* Thing : Things)
+			Step.Changes.push_back({ (u64)Thing->Guid, std::nullopt, CaptureThingState(World, Thing->Guid) });
+		Level.History.Push(std::move(Step));
+	}
+
 	static void RecordThingCreated(HLevelEditorState& Level, EngineWorld& World, AThing* Thing, const char* Verb)
 	{
-		if (Thing == nullptr)
+		if (Thing != nullptr)
+			RecordThingsCreated(Level, World, { Thing }, Verb);
+	}
+
+	// The selected things that the level saves. Prefab children are left out: they come and go with
+	// their prefab instance, so they are not deleted, copied or duplicated on their own.
+	static std::vector<AThing*> GetSavedSelection(const HLevelEditorState& Level)
+	{
+		std::vector<AThing*> Things;
+		for (AThing* Thing : Level.Selection)
+		{
+			if (!Thing->bTransientThing)
+				Things.push_back(Thing);
+		}
+		return Things;
+	}
+
+	static bool HasSavedSelection(const HLevelEditorState& Level)
+	{
+		return std::any_of(Level.Selection.begin(), Level.Selection.end(), [](const AThing* Thing) { return !Thing->bTransientThing; });
+	}
+
+	static void DeleteSelectedThings(HLevelEditorState& Level, EngineWorld& World, const char* Verb = "Delete")
+	{
+		const std::vector<AThing*> Things = GetSavedSelection(Level);
+		if (Things.empty())
 			return;
 
 		FlushLevelEdits(Level, World);
-		Level.History.Push({ std::string(Verb) + " " + Thing->Name, { { (u64)Thing->Guid, std::nullopt, CaptureThingState(World, Thing->Guid) } } });
-	}
+		HUndoTransaction Step{ MakeThingsStepName(Verb, Things), {} };
+		for (AThing* Thing : Things)
+			Step.Changes.push_back({ (u64)Thing->Guid, CaptureThingState(World, Thing->Guid), std::nullopt });
 
-	static bool CanDeleteThing(const AThing* Thing)
-	{
-		return Thing != nullptr && !Thing->bTransientThing;
-	}
+		// By GUID: deleting a thing deletes its children too.
+		for (const HUndoChange& Change : Step.Changes)
+		{
+			if (AThing* Thing = World.FindThingByGuid(Change.Key))
+				World.DeleteThing(Thing->StableId);
+		}
 
-	static void DeleteSelectedThing(HLevelEditorState& Level, EngineWorld& World)
-	{
-		AThing* Thing = Level.SelectedThing;
-		if (!CanDeleteThing(Thing))
-			return;
-
-		FlushLevelEdits(Level, World);
-		const u64 Guid = Thing->Guid;
-		HUndoTransaction Step{ "Delete " + Thing->Name, { { Guid, CaptureThingState(World, Guid), std::nullopt } } };
-
-		World.DeleteThing(Level.SelectedThingId);
 		World.RefreshThingReferences();
 		Level.ClearSelectedThing();
 		Level.History.Push(std::move(Step));
@@ -231,19 +358,21 @@ namespace Columbus
 
 		ApplyLevelUndoStep(World, *EnsureCurrentLevelDocument(), *Step, bUndo);
 		Level.ThingEdit.Reset();
+		Level.GizmoEdit.Reset();
 		Level.SettingsEdit.Reset();
 
-		// Select what the step changed while it exists; otherwise keep a selection that survived.
+		// Select the things the step changed that exist now; otherwise keep the selection that survived.
+		std::vector<AThing*> Changed;
 		for (const HUndoChange& Change : Step->Changes)
 		{
-			AThing* Thing = Change.Key != LevelSettingsUndoKey ? World.FindThingByGuid(Change.Key) : nullptr;
-			if (Thing != nullptr)
-			{
-				Level.SetSelectedThing(Thing);
-				return;
-			}
+			if (AThing* Thing = Change.Key != LevelSettingsUndoKey ? World.FindThingByGuid(Change.Key) : nullptr)
+				Changed.push_back(Thing);
 		}
-		Level.ValidateSelectedThing(World);
+
+		if (!Changed.empty())
+			Level.SetSelection(Changed);
+		else
+			Level.ValidateSelectedThing(World);
 	}
 
 	static const char* GetGizmoStepVerb(ImGuizmo::OPERATION Operation)
@@ -460,7 +589,8 @@ namespace Columbus
 	}
 
 	// Asks for a path the first time. The saved point of the history is what counts as unmodified.
-	static void SaveLevel(HLevelEditorState& State, EngineWorld& World)
+	// False when it did not save (the file dialog was cancelled).
+	static bool SaveLevel(HLevelEditorState& State, EngineWorld& World)
 	{
 		FlushLevelEdits(State, World);
 
@@ -470,7 +600,7 @@ namespace Columbus
 
 			char* Path = nullptr;
 			if (NFD_SaveDialog("clvl", LevelsDefaultPath.make_preferred().string().c_str(), &Path) != NFD_OKAY)
-				return;
+				return false;
 
 			std::string PathStr = Path;
 			free(Path);
@@ -482,6 +612,7 @@ namespace Columbus
 		HLevel* LevelDocument = EnsureCurrentLevelDocument();
 		World.SaveWorldLevel(GCurrentLevelPath.c_str(), LevelDocument->LightingData, LevelDocument);
 		State.History.MarkSaved();
+		return true;
 	}
 
 	void SpawnLevelInstanceInFrontOfCamera(EngineWorld& World, Camera& Cam, const std::string& AbsolutePath)
@@ -602,110 +733,176 @@ namespace Columbus
 		}
 	}
 
-	static void DuplicateThingChild(EngineWorld& World, HLevelEditorState& Level, AThing* ThingToDuplicate)
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Copy, paste and duplicate
+
+	// Copied things on the clipboard: {"ColumbusThings": [...]}, each as the level saves it.
+	static constexpr const char* ThingClipboardKey = "ColumbusThings";
+
+	// The name, or "Name (N)" with the next free N when a thing has it: "Lamp (2)" after "Lamp (1)".
+	static std::string MakeUniqueThingName(EngineWorld& World, const std::string& Name)
 	{
-		// Ensure parent is an ALevelThing
-		ALevelThing* LevelThing = Reflection::Cast<ALevelThing>(ThingToDuplicate);
-		if (!LevelThing)
+		const auto IsNameUsed = [&World](const std::string& Candidate)
 		{
-			return; // Parent must be an ALevelThing
-		}
-
-		// Helper: produce next available numbered duplicate name.
-		auto MakeNumberedDuplicateName = [&](const std::string& SrcName) -> std::string
-		{
-			// Derive base name by stripping a trailing " (Copy)" or " (N)" where N is digits.
-			std::string Base = SrcName;
-			if (Base.size() >= 7 && Base.substr(Base.size() - 7) == " (Copy)")
+			for (AThing* Thing : World.AllThings)
 			{
-				Base.erase(Base.size() - 7);
+				if (Thing->Name == Candidate)
+					return true;
 			}
-			else
-			{
-				size_t pos = Base.rfind(" (");
-				if (pos != std::string::npos && Base.back() == ')')
-				{
-					bool allDigits = true;
-					for (size_t i = pos + 2; i + 1 < Base.size(); ++i) // between '(' and ')'
-					{
-						char c = Base[i];
-						if (c < '0' || c > '9') { allDigits = false; break; }
-					}
-					if (allDigits)
-						Base.erase(pos);
-				}
-			}
-
-			// Find max index used by Base, and whether Base exists as-is.
-			int maxIndex = 0;
-			bool baseExists = false;
-			for (AThing* T : World.AllThings)
-			{
-				const std::string& name = T->Name;
-				if (name == Base)
-				{
-					baseExists = true;
-					continue;
-				}
-				// match "Base (N)"
-				if (name.size() > Base.size() + 3 && name.compare(0, Base.size(), Base) == 0 && name[Base.size()] == ' ' && name[Base.size() + 1] == '(' && name.back() == ')')
-				{
-					size_t start = Base.size() + 2;
-					size_t end = name.size() - 1;
-					bool allDigits = start < end;
-					for (size_t i = start; i < end; ++i)
-					{
-						char c = name[i];
-						if (c < '0' || c > '9') { allDigits = false; break; }
-					}
-					if (allDigits)
-					{
-						int val = std::stoi(name.substr(start, end - start));
-						if (val > maxIndex) maxIndex = val;
-					}
-				}
-			}
-
-			int nextIndex = maxIndex + 1;
-			// If base does not exist and no numbered duplicates found, still start with 1.
-			// Format: "Base (N)"
-			std::string Candidate = Base + " (" + std::to_string(nextIndex) + ")";
-			// Ensure uniqueness (in case of races / odd names)
-			bool collision = true;
-			while (collision)
-			{
-				collision = false;
-				for (AThing* T : World.AllThings)
-				{
-					if (T->Name == Candidate)
-					{
-						collision = true;
-						++nextIndex;
-						Candidate = Base + " (" + std::to_string(nextIndex) + ")";
-						break;
-					}
-				}
-			}
-			return Candidate;
+			return false;
 		};
 
-		ALevelThing* DuplicatedThing = World.AddLevelInstance(LevelThing->LevelAsset);
-		if (DuplicatedThing == nullptr)
+		if (!IsNameUsed(Name))
+			return Name;
+
+		// "Name (N)" and "Name (Copy)" number from Name.
+		std::string Base = Name;
+		if (Base.size() >= 7 && Base.compare(Base.size() - 7, 7, " (Copy)") == 0)
 		{
-			return;
+			Base.erase(Base.size() - 7);
+		}
+		else if (const size_t Open = Base.rfind(" ("); Open != std::string::npos && Base.back() == ')' && Open + 3 < Base.size()
+			&& Base.find_first_not_of("0123456789", Open + 2) == Base.size() - 1)
+		{
+			Base.erase(Open);
 		}
 
-		DuplicatedThing->Name = MakeNumberedDuplicateName(ThingToDuplicate->Name);
-		DuplicatedThing->SetWorldTransform(LevelThing->GetWorldTransform());
+		int Index = 1;
+		for (AThing* Thing : World.AllThings)
+		{
+			const std::string& Other = Thing->Name;
+			if (Other.size() > Base.size() + 3 && Other.compare(0, Base.size(), Base) == 0 && Other.compare(Base.size(), 2, " (") == 0 && Other.back() == ')'
+				&& Other.find_first_not_of("0123456789", Base.size() + 2) == Other.size() - 1)
+			{
+				Index = std::max(Index, atoi(Other.c_str() + Base.size() + 2) + 1);
+			}
+		}
 
-		// Select the duplicated thing
-		Level.SetSelectedThing(DuplicatedThing);
-		RecordThingCreated(Level, World, DuplicatedThing, "Duplicate");
+		std::string Candidate = Base + " (" + std::to_string(Index) + ")";
+		while (IsNameUsed(Candidate))
+			Candidate = Base + " (" + std::to_string(++Index) + ")";
+		return Candidate;
 	}
 
-	static bool CanDuplicateThing(AThing* Thing)
+	// Adds copies of saved things with new GUIDs and unique names. References between the copied
+	// things point at the copies; references to other things are kept.
+	static std::vector<AThing*> AddThingCopies(EngineWorld& World, const std::vector<std::string>& States)
 	{
-		return Thing != nullptr && !Thing->bTransientThing && Reflection::Cast<ALevelThing>(Thing) != nullptr;
+		std::unordered_map<u64, u64> GuidRemap;
+		std::vector<HGuid> NewGuids;
+		for (const std::string& State : States)
+		{
+			const HGuid NewGuid;
+			NewGuids.push_back(NewGuid);
+
+			const nlohmann::json Json = nlohmann::json::parse(State, nullptr, false);
+			if (Json.is_object() && Json.contains("1_Guid") && Json["1_Guid"].is_number_unsigned())
+				GuidRemap[Json["1_Guid"].get<u64>()] = (u64)NewGuid;
+		}
+
+		std::vector<AThing*> Copies;
+		for (size_t i = 0; i < States.size(); i++)
+		{
+			AThing* Copy = World.DeserialiseThingCopy(States[i], NewGuids[i], GuidRemap);
+			if (Copy == nullptr)
+				continue;
+
+			Copy->Name = MakeUniqueThingName(World, Copy->Name);
+			const bool bPrefabInstance = Reflection::Cast<ALevelThing>(Copy) != nullptr;
+			World.AddThing(Copy, !bPrefabInstance, true);
+			Copies.push_back(Copy);
+		}
+
+		World.RefreshThingReferences(); // copies referencing copies added after them
+		return Copies;
+	}
+
+	static void AddThingCopiesAsStep(HLevelEditorState& Level, EngineWorld& World, const std::vector<std::string>& States, const char* Verb)
+	{
+		if (States.empty())
+			return;
+
+		FlushLevelEdits(Level, World);
+		const std::vector<AThing*> Copies = AddThingCopies(World, States);
+		Level.SetSelection(Copies);
+		RecordThingsCreated(Level, World, Copies, Verb);
+	}
+
+	static void CopySelectedThings(HLevelEditorState& Level, EngineWorld& World)
+	{
+		nlohmann::json States = nlohmann::json::array();
+		for (AThing* Thing : GetSavedSelection(Level))
+		{
+			nlohmann::json State = nlohmann::json::parse(World.SerialiseThing(Thing), nullptr, false);
+			if (!State.is_discarded())
+				States.push_back(std::move(State));
+		}
+
+		if (States.empty())
+			return;
+
+		nlohmann::json Clipboard;
+		Clipboard[ThingClipboardKey] = std::move(States);
+		ImGui::SetClipboardText(Clipboard.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str());
+	}
+
+	static void CutSelectedThings(HLevelEditorState& Level, EngineWorld& World)
+	{
+		CopySelectedThings(Level, World);
+		DeleteSelectedThings(Level, World, "Cut");
+	}
+
+	// A cheap check for menus; PasteThings reads the clipboard properly.
+	static bool ClipboardMayHoldThings()
+	{
+		const char* Text = ImGui::GetClipboardText();
+		return Text != nullptr && strstr(Text, ThingClipboardKey) != nullptr;
+	}
+
+	// Pastes where the things were copied from, so that they line up with what they were next to.
+	static void PasteThings(HLevelEditorState& Level, EngineWorld& World)
+	{
+		const char* Text = ImGui::GetClipboardText();
+		if (Text == nullptr)
+			return;
+
+		const nlohmann::json Clipboard = nlohmann::json::parse(Text, nullptr, false);
+		if (Clipboard.is_discarded() || !Clipboard.is_object())
+			return;
+
+		const auto Things = Clipboard.find(ThingClipboardKey);
+		if (Things == Clipboard.end() || !Things->is_array())
+			return;
+
+		std::vector<std::string> States;
+		for (const nlohmann::json& State : *Things)
+		{
+			if (State.is_object())
+				States.push_back(State.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+		}
+
+		AddThingCopiesAsStep(Level, World, States, "Paste");
+	}
+
+	// Copies in place, selected instead of the originals.
+	static void DuplicateSelectedThings(HLevelEditorState& Level, EngineWorld& World)
+	{
+		std::vector<std::string> States;
+		for (AThing* Thing : GetSavedSelection(Level))
+			States.push_back(World.SerialiseThing(Thing));
+
+		AddThingCopiesAsStep(Level, World, States, "Duplicate");
+	}
+
+	static void SelectAllThings(HLevelEditorState& Level, EngineWorld& World)
+	{
+		std::vector<AThing*> Things;
+		for (AThing* Thing : World.AllThings)
+		{
+			if (!Thing->bTransientThing)
+				Things.push_back(Thing);
+		}
+		Level.SetSelection(Things);
 	}
 
 	static float LerpAngle(float a, float b, float t)
@@ -745,6 +942,98 @@ namespace Columbus
 		ImGui::SameLine();
 		if (ImGui::Button(ICON_FA_TIMES " Cancel Bake"))
 			Bake.Cancel(World);
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Gizmo
+
+	// What a gizmo drag moves: the selected things, except those whose parent moves with them.
+	static std::vector<AThing*> GetGizmoMovers(const HLevelEditorState& Level)
+	{
+		std::vector<AThing*> Movers;
+		for (AThing* Thing : Level.Selection)
+		{
+			bool bParentMoves = false;
+			for (AThing* Parent = Thing->Parent; Parent != nullptr && !bParentMoves; Parent = Parent->Parent)
+				bParentMoves = Level.IsThingSelected(Parent);
+			if (!bParentMoves)
+				Movers.push_back(Thing);
+		}
+		return Movers;
+	}
+
+	// Before the drag changes anything: the start matrices, and the states its undo step restores.
+	static void BeginGizmoDrag(HLevelEditorState& Level, EngineWorld& World, const Matrix& PrimaryStart)
+	{
+		Level.GizmoDrag = {};
+		Level.GizmoDrag.bActive = true;
+		Level.GizmoDrag.PrimaryStart = PrimaryStart;
+
+		std::vector<u64> Keys;
+		for (AThing* Thing : GetGizmoMovers(Level))
+		{
+			Level.GizmoDrag.Movers.push_back({ Thing->StableId, Thing->GetWorldTransform().GetMatrix() });
+			if (!Thing->bTransientThing)
+				Keys.push_back(Thing->Guid);
+		}
+		Level.GizmoEdit.Begin(Keys, MakeLevelCapture(World));
+	}
+
+	// Gives every moving thing the primary thing's change since the start: the primary thing ends at
+	// PrimaryWorld, and the others keep their placement relative to it (rotating and scaling about it).
+	static void ApplyGizmoDrag(HLevelEditorState& Level, EngineWorld& World, const Matrix& PrimaryWorld)
+	{
+		const Matrix Delta = PrimaryWorld * Level.GizmoDrag.PrimaryStart.GetInverted();
+		for (const auto& [Id, Start] : Level.GizmoDrag.Movers)
+		{
+			AThing** ppThing = World.AllThings.IsValid(Id) ? World.AllThings.Get(Id) : nullptr;
+			if (ppThing == nullptr || *ppThing == nullptr)
+				continue;
+
+			Transform WorldTransform;
+			WorldTransform.SetFromMatrix(Delta * Start);
+			(*ppThing)->SetWorldTransform(WorldTransform);
+			(*ppThing)->OnUiPropertyChange();
+		}
+	}
+
+	static void DrawSnapToolbar(HLevelEditorState& Level)
+	{
+		if (ImGui::Button(ICON_FA_MAGNET, Level.bSnap))
+			Level.bSnap = !Level.bSnap;
+		if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+			ImGui::SetTooltip("Snap gizmo edits (hold Ctrl while dragging to invert)");
+		ImGui::SameLine(0.0f, 0.0f);
+		if (ImGui::ArrowButton("##SnapSettings", ImGuiDir_Down))
+			ImGui::OpenPopup("SnapSettings");
+		if (ImGui::BeginPopup("SnapSettings"))
+		{
+			ImGui::SetNextItemWidth(120.0f);
+			ImGui::DragFloat("Move (m)", &Level.SnapTranslate, 0.01f, 0.001f, 100.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+			ImGui::SetNextItemWidth(120.0f);
+			ImGui::DragFloat("Rotate (degrees)", &Level.SnapRotate, 0.5f, 0.1f, 180.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+			ImGui::SetNextItemWidth(120.0f);
+			ImGui::DragFloat("Scale", &Level.SnapScale, 0.01f, 0.001f, 10.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+			ImGui::EndPopup();
+		}
+		ImGui::SameLine();
+	}
+
+	// Click: select only the thing (or nothing). Ctrl+click: add or remove it. Shift+click: add it.
+	static void ApplyViewportClick(HLevelEditorState& Level, AThing* Clicked)
+	{
+		const ImGuiIO& IO = ImGui::GetIO();
+		if (Clicked == nullptr)
+		{
+			if (!IO.KeyCtrl && !IO.KeyShift)
+				Level.ClearSelectedThing();
+		}
+		else if (IO.KeyCtrl)
+			Level.ToggleSelectedThing(Clicked);
+		else if (IO.KeyShift)
+			Level.AddSelectedThing(Clicked);
+		else
+			Level.SetSelectedThing(Clicked);
 	}
 
 	static void DrawGameViewportWindow(HEditorState& Editor, HLevelEditorState& Level, EngineWorld& World, Camera& camera, bool& OutWindowHover, bool& OutViewportFocus, Vector2& OutRelativeMousePosition)
@@ -798,6 +1087,7 @@ namespace Columbus
 			ICON_RADIO(ICON_FA_EXPAND, ImGuizmo::OPERATION::SCALE);
 			ICON_RADIO(ICON_FA_CUBE, ImGuizmo::OPERATION::BOUNDS);
 			#undef ICON_RADIO
+			DrawSnapToolbar(Level);
 
 			if (ImGui::Button(ICON_FA_SAVE " Save"))
 				SaveLevel(Level, World);
@@ -876,7 +1166,8 @@ namespace Columbus
 
 				if (Level.SelectedThing)
 				{
-					const Transform CurrentWorldTransform = Level.SelectedThing->GetWorldTransform();
+					AThing* Primary = Level.SelectedThing;
+					const Transform CurrentWorldTransform = Primary->GetWorldTransform();
 
 					Vector3 Bounds[2]{
 						-Vector3(0.5f),
@@ -884,15 +1175,21 @@ namespace Columbus
 					};
 					float* BoundsPtr = nullptr;
 
-					if (Reflection::HasParentType<AVolume>(Level.SelectedThing->GetTypeVirtual()) || Level.GizmoOperation == ImGuizmo::OPERATION::BOUNDS)
+					if (Reflection::HasParentType<AVolume>(Primary->GetTypeVirtual()) || Level.GizmoOperation == ImGuizmo::OPERATION::BOUNDS)
 					{
 						// If it's a volume, we enable the volume bounds editor
 						BoundsPtr = (float*)&Bounds;
 					}
 
+					const bool bSnap = Level.bSnap != ImGui::GetIO().KeyCtrl;
+					const float SnapStep = Level.GizmoOperation == ImGuizmo::OPERATION::ROTATE ? Level.SnapRotate
+						: Level.GizmoOperation == ImGuizmo::OPERATION::SCALE ? Level.SnapScale : Level.SnapTranslate;
+					const float Snap[3] = { SnapStep, SnapStep, SnapStep };
+					const float BoundsSnap[3] = { Level.SnapTranslate, Level.SnapTranslate, Level.SnapTranslate };
+
 					Matrix Mat = CurrentWorldTransform.GetMatrix().GetTransposed();
 					bool Changed = ImGuizmo::Manipulate(&ViewMatrix.M[0][0], &ProjectionMatrix.M[0][0], Level.GizmoOperation, ImGuizmo::MODE::LOCAL, &Mat.M[0][0],
-						nullptr, nullptr, BoundsPtr, nullptr);
+						nullptr, bSnap ? Snap : nullptr, BoundsPtr, bSnap && BoundsPtr ? BoundsSnap : nullptr);
 
 					const bool bUsingGizmo = ImGuizmo::IsUsing();
 					bBlockViewportSelectionByGizmo |= ImGuizmo::IsOver() || bUsingGizmo;
@@ -901,13 +1198,17 @@ namespace Columbus
 
 					if (Changed)
 					{
+						if (!Level.GizmoDrag.bActive)
+							BeginGizmoDrag(Level, World, CurrentWorldTransform.GetMatrix());
+
 						Mat.Transpose();
-						Transform UpdatedWorldTransform;
-						UpdatedWorldTransform.SetFromMatrix(Mat);
-						Level.SelectedThing->SetWorldTransform(UpdatedWorldTransform);
-						Level.SelectedThing->OnUiPropertyChange();
-						Level.ThingEdit.MarkChanged(std::string(GetGizmoStepVerb(Level.GizmoOperation)) + " " + Level.SelectedThing->Name);
+						ApplyGizmoDrag(Level, World, Mat);
+						const std::vector<AThing*> Movers = GetGizmoMovers(Level);
+						Level.GizmoEdit.MarkChanged(MakeThingsStepName(GetGizmoStepVerb(Level.GizmoOperation), Movers.empty() ? std::vector<AThing*>{ Primary } : Movers));
 					}
+
+					if (!bUsingGizmo)
+						Level.GizmoDrag.bActive = false;
 				}
 			}
 			ImGui::EndChild();
@@ -952,7 +1253,7 @@ namespace Columbus
 					{
 						ThingToSelect = ThingToSelect->Parent;
 					}
-					Level.SetSelectedThing(ThingToSelect);
+					ApplyViewportClick(Level, ThingToSelect);
 				}
 			}
 		}
@@ -970,15 +1271,16 @@ namespace Columbus
 		return ICON_FA_CIRCLE;
 	}
 
-	// return thing that was clicked
-	static AThing* DrawThingRecursiveOutliner(EngineWorld& World, HLevelEditorState& Level, AThing* Thing)
+	// Returns the thing that was clicked. VisibleOrder receives the drawn things, top to bottom.
+	static AThing* DrawThingRecursiveOutliner(EngineWorld& World, HLevelEditorState& Level, AThing* Thing, std::vector<AThing*>& VisibleOrder)
 	{
 		static ImGuiTreeNodeFlags base_flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick | ImGuiTreeNodeFlags_SpanAvailWidth;
 
 		ImGuiTreeNodeFlags node_flags = base_flags;
 
-		if (Thing == Level.SelectedThing)
+		if (Level.IsThingSelected(Thing))
 			node_flags |= ImGuiTreeNodeFlags_Selected;
+		VisibleOrder.push_back(Thing);
 
 		AThing* ClickedThing = nullptr;
 
@@ -1008,7 +1310,7 @@ namespace Columbus
 		{
 			for (AThing* Child : Thing->Children)
 			{
-				AThing* Clicked = DrawThingRecursiveOutliner(World, Level, Child);
+				AThing* Clicked = DrawThingRecursiveOutliner(World, Level, Child, VisibleOrder);
 				if (Clicked)
 					ClickedThing = Clicked;
 			}
@@ -1025,11 +1327,42 @@ namespace Columbus
 		return ClickedThing;
 	}
 
+	// Click: select only the thing. Ctrl+click: add or remove it. Shift+click: select the things from the
+	// last clicked one to it (Ctrl+Shift+click: add them).
+	static void ApplyOutlinerClick(HLevelEditorState& Level, EngineWorld& World, AThing* Clicked, const std::vector<AThing*>& VisibleOrder)
+	{
+		const ImGuiIO& IO = ImGui::GetIO();
+		AThing** ppAnchor = World.AllThings.IsValid(Level.SelectionAnchorId) ? World.AllThings.Get(Level.SelectionAnchorId) : nullptr;
+		const auto AnchorIt = ppAnchor != nullptr ? std::find(VisibleOrder.begin(), VisibleOrder.end(), *ppAnchor) : VisibleOrder.end();
+		const auto ClickedIt = std::find(VisibleOrder.begin(), VisibleOrder.end(), Clicked);
+
+		if (IO.KeyShift && AnchorIt != VisibleOrder.end() && ClickedIt != VisibleOrder.end())
+		{
+			std::vector<AThing*> Range(std::min(AnchorIt, ClickedIt), std::max(AnchorIt, ClickedIt) + 1);
+			Range.erase(std::find(Range.begin(), Range.end(), Clicked));
+			Range.push_back(Clicked); // the primary thing
+
+			if (!IO.KeyCtrl)
+				Level.ClearSelectedThing();
+			for (AThing* Thing : Range)
+				Level.AddSelectedThing(Thing);
+			return;
+		}
+
+		if (IO.KeyCtrl)
+			Level.ToggleSelectedThing(Clicked);
+		else
+			Level.SetSelectedThing(Clicked);
+		Level.SelectionAnchorId = Clicked->StableId;
+	}
+
 	static void DrawThingsOutliner(EngineWorld& World, HEditorState& EditorState, HLevelEditorState& Level)
 	{
+		Level.bIsOutlinerFocused = false;
 		if (ImGui::Begin(EditorUI::ThingsWindow))
 		{
-			if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
+			Level.bIsOutlinerFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+			if (Level.bIsOutlinerFocused)
 				EditorState.ActiveWorkspace = GLevelWorkspace;
 
 			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
@@ -1037,14 +1370,12 @@ namespace Columbus
 				ImGui::OpenPopup("CreateThingPopup");
 			DrawCreateThingPopup(World, Level);
 			ImGui::SameLine();
-			ImGui::BeginDisabled(!CanDuplicateThing(Level.SelectedThing));
+			ImGui::BeginDisabled(!HasSavedSelection(Level));
 			if (ImGui::Button(ICON_FA_PROJECT_DIAGRAM " Duplicate"))
-				DuplicateThingChild(World, Level, Level.SelectedThing);
-			ImGui::EndDisabled();
+				DuplicateSelectedThings(Level, World);
 			ImGui::SameLine();
-			ImGui::BeginDisabled(!CanDeleteThing(Level.SelectedThing));
 			if (ImGui::Button(ICON_FA_TRASH " Delete"))
-				DeleteSelectedThing(Level, World);
+				DeleteSelectedThings(Level, World);
 			ImGui::EndDisabled();
 			ImGui::PopStyleVar();
 
@@ -1052,6 +1383,7 @@ namespace Columbus
 			ImGui::BeginChild("things_list", ImVec2(0, 0), false);
 
 			AThing* ClickedThing = nullptr;
+			std::vector<AThing*> VisibleOrder;
 			for (int i = 0; i < World.AllThings.Size(); i++)
 			{
 				AThing* Thing = World.AllThings.Data()[i];
@@ -1059,7 +1391,7 @@ namespace Columbus
 				// start from parents and go down recursively
 				if (Thing->Parent == nullptr)
 				{
-					AThing* Clicked = DrawThingRecursiveOutliner(World, Level, Thing);
+					AThing* Clicked = DrawThingRecursiveOutliner(World, Level, Thing, VisibleOrder);
 					if (Clicked)
 						ClickedThing = Clicked;
 				}
@@ -1067,7 +1399,7 @@ namespace Columbus
 
 			if (ClickedThing)
 			{
-				Level.SetSelectedThing(ClickedThing);
+				ApplyOutlinerClick(Level, World, ClickedThing, VisibleOrder);
 			}
 
 			ImGui::EndChild();
@@ -1085,6 +1417,8 @@ namespace Columbus
 			if (Level.SelectedThing)
 			{
 				ImGui::Text("%s %s", GetThingTypeIcon(Level.SelectedThing), Level.SelectedThing->Name.c_str());
+				if (Level.Selection.size() > 1)
+					ImGui::TextDisabled("%d things selected: editing the last one selected", (int)Level.Selection.size());
 				ImGui::LabelText("Type", "%s", Level.SelectedThing->GetTypeVirtual()->Name);
 				ImGui::LabelText("Thing Guid", "%llu", (u64)Level.SelectedThing->Guid);
 				ImGui::Separator();
@@ -1544,8 +1878,9 @@ namespace Columbus
 			}
 		}
 
-		// Visualise meshes on the selected thing and all of its descendants.
-		DrawSelectedThingMeshHighlights(World.MainView.DebugRender, Level.SelectedThing);
+		// Visualise meshes on the selected things and all of their descendants.
+		for (AThing* Thing : Level.Selection)
+			DrawSelectedThingMeshHighlights(World.MainView.DebugRender, Thing);
 	}
 
 	// Share the editor's actual geometry drawers without exposing its UI state to the CLI.
@@ -1664,15 +1999,18 @@ namespace Columbus
 		DrawLogWindow(Editor);
 
 		EndLevelEdits(Level, World);
-		Editor.bViewportFocused = Level.bIsViewportFocused;
+		Editor.bViewportFocused = Level.bIsViewportFocused || Level.bIsOutlinerFocused;
 	}
 
 	static std::string GetLevelStatusText(const HLevelEditorState& Level)
 	{
 		char Speed[64];
 		snprintf(Speed, sizeof(Speed), ICON_FA_MOUSE_POINTER " %.1f speed  |  ", Level.CameraSpeed);
-		std::string Status = std::string(Speed) + (Level.SelectedThing ? Level.SelectedThing->Name : std::string("Nothing selected"));
-		if (Level.History.HasUnsavedChanges())
+		std::string Selected = Level.SelectedThing ? Level.SelectedThing->Name : std::string("Nothing selected");
+		if (Level.Selection.size() > 1)
+			Selected = std::to_string(Level.Selection.size()) + " selected";
+		std::string Status = std::string(Speed) + Selected;
+		if (HasUnsavedLevelChanges(Level))
 			Status += "  |  " ICON_FA_PEN " Modified";
 		return Status;
 	}
@@ -1699,14 +2037,18 @@ namespace Columbus
 		New.bSeparatorBefore = true;
 		HEditorAction Open = MakeLevelAction(State, "File", "Open Level...", {}, OpenLevelWithDialog);
 		HEditorAction Save = MakeLevelAction(State, "File", "Save Level", { { SDLK_s, ShortcutCtrl } }, SaveLevel);
+		Save.bAllowInTextInput = true;
 
-		// Opening a level shows it.
+		// After asking about unsaved changes; opening a level shows it.
 		for (HEditorAction* Action : { &New, &Open })
 		{
 			Action->Execute = [Execute = Action->Execute](HEditorState& Editor, EngineWorld& World)
 			{
-				Execute(Editor, World);
-				QueueWorkspaceFocus(Editor, GLevelWorkspace);
+				ConfirmUnsavedChanges(Editor, World, GLevelWorkspace, [Execute](HEditorState& Editor, EngineWorld& World)
+				{
+					Execute(Editor, World);
+					QueueWorkspaceFocus(Editor, GLevelWorkspace);
+				});
 			};
 		}
 
@@ -1732,25 +2074,44 @@ namespace Columbus
 		Redo.Label = [State](HEditorState&, EngineWorld&) { return State->History.CanRedo() ? "Redo " + State->History.GetRedoName() : std::string("Redo"); };
 		Actions.push_back(std::move(Redo));
 
-		HEditorAction Duplicate = MakeLevelAction(State, "Edit", "Duplicate", { { SDLK_d, ShortcutCtrl } }, [](HLevelEditorState& Level, EngineWorld& World) { DuplicateThingChild(World, Level, Level.SelectedThing); });
-		Duplicate.bSeparatorBefore = true;
-		Duplicate.CanExecute = [State](HEditorState&, EngineWorld&) { return CanDuplicateThing(State->SelectedThing); };
+		// Clipboard and selection. Not during a drag or while typing (text fields keep these keys).
+		const HEditorAction::Predicate CanEditSelection = [State](HEditorState&, EngineWorld&) { return HasSavedSelection(*State) && !IsLevelInteractionActive(); };
+
+		HEditorAction Cut = MakeLevelAction(State, "Edit", "Cut", { { SDLK_x, ShortcutCtrl } }, CutSelectedThings);
+		Cut.bSeparatorBefore = true;
+		Cut.CanExecute = CanEditSelection;
+		Actions.push_back(std::move(Cut));
+
+		HEditorAction Copy = MakeLevelAction(State, "Edit", "Copy", { { SDLK_c, ShortcutCtrl } }, CopySelectedThings);
+		Copy.CanExecute = [State](HEditorState&, EngineWorld&) { return HasSavedSelection(*State); };
+		Actions.push_back(std::move(Copy));
+
+		HEditorAction Paste = MakeLevelAction(State, "Edit", "Paste", { { SDLK_v, ShortcutCtrl } }, PasteThings);
+		Paste.CanExecute = [](HEditorState&, EngineWorld&) { return ClipboardMayHoldThings() && !IsLevelInteractionActive(); };
+		Actions.push_back(std::move(Paste));
+
+		HEditorAction Duplicate = MakeLevelAction(State, "Edit", "Duplicate", { { SDLK_d, ShortcutCtrl } }, DuplicateSelectedThings);
+		Duplicate.CanExecute = CanEditSelection;
 		Actions.push_back(std::move(Duplicate));
 
-		HEditorAction Delete = MakeLevelAction(State, "Edit", "Delete", { { SDLK_DELETE, 0 } }, DeleteSelectedThing);
+		HEditorAction Delete = MakeLevelAction(State, "Edit", "Delete", { { SDLK_DELETE, 0 } }, [](HLevelEditorState& Level, EngineWorld& World) { DeleteSelectedThings(Level, World); });
 		Delete.Scope = EEditorShortcutScope::Viewport;
-		Delete.CanExecute = [State](HEditorState&, EngineWorld&) { return CanDeleteThing(State->SelectedThing); };
+		Delete.CanExecute = CanEditSelection;
 		Actions.push_back(std::move(Delete));
 
-		HEditorAction Focus = MakeLevelAction(State, "Edit", "Focus Selection", { { SDLK_f, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.FocusOnThing(Level.ViewportCamera, Level.SelectedThing); });
-		Focus.Scope = EEditorShortcutScope::Viewport;
-		Focus.CanExecute = [State](HEditorState&, EngineWorld&) { return State->SelectedThing != nullptr; };
-		Actions.push_back(std::move(Focus));
+		HEditorAction SelectAll = MakeLevelAction(State, "Edit", "Select All", { { SDLK_a, ShortcutCtrl } }, SelectAllThings);
+		SelectAll.bSeparatorBefore = true;
+		Actions.push_back(std::move(SelectAll));
 
 		HEditorAction Deselect = MakeLevelAction(State, "Edit", "Deselect", { { SDLK_ESCAPE, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.ClearSelectedThing(); });
 		Deselect.Scope = EEditorShortcutScope::Viewport;
 		Deselect.CanExecute = [State](HEditorState&, EngineWorld&) { return State->SelectedThing != nullptr; };
 		Actions.push_back(std::move(Deselect));
+
+		HEditorAction Focus = MakeLevelAction(State, "Edit", "Focus Selection", { { SDLK_f, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.FocusOnSelection(Level.ViewportCamera); });
+		Focus.Scope = EEditorShortcutScope::Viewport;
+		Focus.CanExecute = [State](HEditorState&, EngineWorld&) { return State->SelectedThing != nullptr; };
+		Actions.push_back(std::move(Focus));
 
 		HEditorAction Debug = MakeLevelAction(State, "View", "Toggle Debug Drawing", { { SDLK_g, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.bShowDebug = !Level.bShowDebug; });
 		Debug.Scope = EEditorShortcutScope::Viewport;
@@ -1799,10 +2160,15 @@ namespace Columbus
 		Level.AfterRenderGraph = [State](HEditorState&, EngineWorld&, RenderGraph& Graph) { FetchLevelRenderTexture(*State, Graph); };
 		Level.DrawWindows      = [State](HEditorState& Editor, EngineWorld& World) { DrawLevelWindows(Editor, *State, World); };
 		Level.StatusText       = [State](HEditorState&, EngineWorld&) { return GetLevelStatusText(*State); };
-		Level.OpenAsset        = [State](HEditorState&, EngineWorld& World, const std::string& RelativePath)
+		Level.OpenAsset        = [State](HEditorState& Editor, EngineWorld& World, const std::string& RelativePath)
 		{
-			return OpenLevelForEdit(*State, World, std::filesystem::path(GCurrentProject->DataPath) / RelativePath);
+			const std::filesystem::path Path = std::filesystem::path(GCurrentProject->DataPath) / RelativePath;
+			ConfirmUnsavedChanges(Editor, World, GLevelWorkspace, [State, Path](HEditorState&, EngineWorld& World) { OpenLevelForEdit(*State, World, Path); });
+			return true;
 		};
+		Level.DocumentName      = [](HEditorState&, EngineWorld&) { return GCurrentLevelPath.empty() ? std::string("Untitled Level") : std::filesystem::path(GCurrentLevelPath).stem().string(); };
+		Level.HasUnsavedChanges = [State](HEditorState&, EngineWorld&) { return HasUnsavedLevelChanges(*State); };
+		Level.SaveDocument      = [State](HEditorState&, EngineWorld& World) { return SaveLevel(*State, World); };
 		Level.Actions = MakeLevelActions(State);
 		Level.Destroy = [State](HEditorState&, EngineWorld&)
 		{

@@ -98,7 +98,7 @@ namespace Columbus
 	enum class EEditorShortcutScope
 	{
 		Workspace, // while the workspace is active and no text field is being edited
-		Viewport,  // also only while the workspace's viewport has focus
+		Viewport,  // also only while the workspace's scene view has focus (HEditorState::bViewportFocused: the level editor's viewport or Things outliner)
 	};
 
 	// A command with optional menu entry and keyboard shortcuts. Workspace actions apply while their
@@ -112,8 +112,9 @@ namespace Columbus
 		std::string Name; // menu item text
 		std::vector<HEditorShortcut> Shortcuts; // the first one is shown in the menu
 		EEditorShortcutScope Scope = EEditorShortcutScope::Workspace;
-		bool bRepeat = false;          // also runs on key auto-repeat
-		bool bSeparatorBefore = false; // in its menu
+		bool bRepeat = false;           // also runs on key auto-repeat
+		bool bSeparatorBefore = false;  // in its menu
+		bool bAllowInTextInput = false; // its shortcuts also work while a text field has focus (Save)
 
 		Callback Execute;
 		Predicate CanExecute; // greyed out, and its shortcuts ignored, when false
@@ -165,6 +166,13 @@ namespace Columbus
 		// Text at the end of the workspace bar while active, after FPS and memory.
 		std::function<std::string(HEditorState&, EngineWorld&)> StatusText;
 
+		// The document the workspace edits, for the window title and ConfirmUnsavedChanges. A name
+		// (empty: none) and whether it has unsaved changes. SaveDocument returns false when it was not
+		// saved, such as when its file dialog was cancelled.
+		std::function<std::string(HEditorState&, EngineWorld&)> DocumentName;
+		std::function<bool(HEditorState&, EngineWorld&)> HasUnsavedChanges;
+		std::function<bool(HEditorState&, EngineWorld&)> SaveDocument;
+
 		// Menu entries and shortcuts while active.
 		std::vector<HEditorAction> Actions;
 	};
@@ -177,6 +185,11 @@ namespace Columbus
 
 	// Routes an asset to the workspace that registered its type. AssetType is detected from the file when null.
 	bool OpenAssetInEditor(HEditorState& Editor, EngineWorld& World, const std::string& RelativePath, const Reflection::Struct* AssetType = nullptr);
+
+	// Runs Continue once the unsaved changes of the workspace's document (every workspace's for -1) are
+	// saved or discarded: at once when there are none, otherwise after asking Save / Don't Save / Cancel.
+	// Cancel, or a save that does not happen, drops Continue. Call before replacing or closing documents.
+	void ConfirmUnsavedChanges(HEditorState& Editor, EngineWorld& World, int Workspace, HEditorWorkspace::Callback Continue);
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Application
