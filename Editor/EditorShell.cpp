@@ -1275,6 +1275,10 @@ namespace Columbus
 			PROFILE_CPU(CpuCounter_Scene_Total);
 			float DeltaTime = 0.0f;
 
+			// The asset index follows the open project
+			if (GCurrentProject && Editor.AssetIndexer.GetDataPath() != GCurrentProject->DataPath)
+				Editor.AssetIndexer.Start(GCurrentProject->DataPath, HAssetIndex::GetDefaultDatabasePath(GCurrentProject->BasePath));
+
 			// begin frame
 			{
 				GFrameNumber++;

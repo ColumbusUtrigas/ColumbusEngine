@@ -9,6 +9,8 @@ using namespace Columbus;
 #include "Lib/json/single_include/nlohmann/json.hpp"
 #include <iostream>
 #include <type_traits>
+#include <functional>
+#include <string_view>
 
 static void Reflection_SerialiseFieldJson(char* Object, const Reflection::Field& Field, nlohmann::json& json)
 {
@@ -315,6 +317,25 @@ static T* Reflection_DeserialiseStructJson_NewInstance(nlohmann::json& json)
 
 bool Reflection_SerialiseStructBinary(DataStream& Stream, char* Object, const Reflection::Struct* Struct);
 bool Reflection_DeserialiseStructBinary(DataStream& Stream, char* Object, const Reflection::Struct* Struct);
+
+// A value met by Reflection_VisitStructBinary. Path is the dotted field path (Source.Width);
+// array elements add no index, so every element of an array reports the same path.
+struct ReflectionBinaryValue
+{
+	enum class EKind { Number, Text, AssetRef, ArrayCount };
+
+	EKind Kind = EKind::Number;
+	const std::string& Path;
+	int ArrayDepth = 0;      // arrays enclosing the value; 0 for fields of the object itself
+	double Number = 0.0;     // Bool, Int, Float, Enum, or the array's element count
+	std::string_view Text;   // String, the enum value's short name, or the asset ref's path
+};
+
+// Walks a binary reflected object (positioned at its header) without loading it: blobs and
+// arrays of native elements are skipped over, so this reads little more than the field headers
+// of even a large mesh or texture. Fields missing from reflection are skipped. Outputs the
+// object's registered type; false when the stream is not a readable reflected object.
+bool Reflection_VisitStructBinary(DataStream& Stream, const Reflection::Struct*& OutStruct, const std::function<void(const ReflectionBinaryValue&)>& Visitor);
 
 template <typename T>
 static bool Reflection_SerialiseStructBinary(DataStream& Stream, T& Object)

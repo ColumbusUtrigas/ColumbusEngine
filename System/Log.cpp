@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <mutex>
+#include <thread>
 
 #ifdef PLATFORM_WINDOWS
 	#include <windows.h>
@@ -58,66 +60,83 @@ namespace Columbus
 		#endif
 	}
 
-#define AddToBuffer(Type) \
-	Msg m; \
-	m.type = Type; \
-	m.text = msg; \
-	g_LogBuffer.push_back(m);
+	// Any thread may log. Console and file output happen at once, under the lock; the message
+	// buffer is only changed on the main thread, which GetData's callers iterate without a lock,
+	// so messages from other threads wait in g_PendingMessages until the main thread asks for them.
+	static std::recursive_mutex g_LogMutex;
+	static std::vector<Log::Msg> g_PendingMessages;
+	static const std::thread::id g_MainThread = std::this_thread::get_id(); // static init runs on the main thread
 
-#define LogToFile() \
-	if (g_LogFile == nullptr) \
-	{ \
-		g_LogFile = fopen("EngineLog.txt", "wt"); \
-		time_t curtime = time(NULL); \
-		fprintf(g_LogFile, "ColumbusEngine Log, %s\n", ctime(&curtime)); \
-	} \
-	fprintf(g_LogFile, "%s\n", msg.c_str()); \
-	fflush(g_LogFile);
+	static void WriteLog(const char* Prefix, Color PrefixColor, Log::Type Type, const char* Fmt, va_list Args)
+	{
+		va_list ArgsCopy;
+		va_copy(ArgsCopy, Args);
+		const int Size = vsnprintf(nullptr, 0, Fmt, Args) + 1;
+		std::string Text(Size > 0 ? Size : 1, ' ');
+		vsnprintf(&Text.front(), Text.size(), Fmt, ArgsCopy);
+		va_end(ArgsCopy);
+		Text.resize(strlen(Text.c_str()));
 
-#define Log(Text, AColor, BColor, Type) \
-	va_list Args, ArgsCopy; \
+		std::lock_guard<std::recursive_mutex> Lock(g_LogMutex);
+
+		SetConsoleColor(PrefixColor);
+		printf("%s", Prefix);
+		SetConsoleColor(Color_White);
+		printf("%s\n", Text.c_str());
+
+		if (g_LogFile == nullptr)
+		{
+			g_LogFile = fopen("EngineLog.txt", "wt");
+			if (g_LogFile != nullptr)
+			{
+				time_t CurrentTime = time(NULL);
+				fprintf(g_LogFile, "ColumbusEngine Log, %s\n", ctime(&CurrentTime));
+			}
+		}
+		if (g_LogFile != nullptr)
+		{
+			fprintf(g_LogFile, "%s%s\n", Prefix, Text.c_str());
+			fflush(g_LogFile);
+		}
+
+		std::vector<Log::Msg>& Buffer = std::this_thread::get_id() == g_MainThread ? g_LogBuffer : g_PendingMessages;
+		Buffer.push_back(Log::Msg{ std::move(Text), Type });
+	}
+
+#define Log(Prefix, PrefixColor, Type) \
+	va_list Args; \
 	va_start(Args, Fmt); \
-	va_copy(ArgsCopy, Args); \
-	SetConsoleColor(AColor); \
-	printf(Text); \
-	SetConsoleColor(BColor); \
-	auto size = vsnprintf(nullptr, 0, Fmt, Args) + 1; \
-	std::string msg(size, ' '); \
-	vsnprintf(&msg.front(), size, Fmt, ArgsCopy); \
-	printf("%s\n", msg.c_str()); \
-	AddToBuffer(Type); \
-	msg = Text + msg; \
-	LogToFile(); \
+	WriteLog(Prefix, PrefixColor, Type, Fmt, Args); \
 	va_end(Args);
-	
+
 	void Log::Initialization(const char* Fmt, ...)
 	{
-		Log("[INITIALIZATION]: ", Color_Cyan, Color_White, Type_Initialization);
+		Log("[INITIALIZATION]: ", Color_Cyan, Type_Initialization);
 	}
 	
 	void Log::Success(const char* Fmt, ...)
 	{
-		Log("[SUCCESS]: ", Color_Green, Color_White, Type_Success);
+		Log("[SUCCESS]: ", Color_Green, Type_Success);
 	}
 	
 	void Log::Message(const char* Fmt, ...)
 	{
-		Log("[INFO]: ", Color_White, Color_White, Type_Message);
+		Log("[INFO]: ", Color_White, Type_Message);
 	}
 	
 	void Log::Warning(const char* Fmt, ...)
 	{
-		Log("[WARNING]: ", Color_Yellow, Color_White, Type_Warning);
+		Log("[WARNING]: ", Color_Yellow, Type_Warning);
 	}
 	
 	void Log::Error(const char* Fmt, ...)
 	{
-		Log("[ERROR]: ", Color_Red, Color_White, Type_Error);
+		Log("[ERROR]: ", Color_Red, Type_Error);
 	}
 	
 	void Log::Fatal(const char* Fmt, ...)
 	{
-		Log("[FATAL]: ", Color_Purple, Color_White, Type_Fatal);
+		Log("[FATAL]: ", Color_Purple, Type_Fatal);
 
 		Crash_ProcessCustom();
 
@@ -128,20 +147,30 @@ namespace Columbus
 
 	void Log::_InternalStack(const char *Fmt, ...)
 	{
-		Log("[STACKTRACE]: ", Color_Purple, Color_White, Type_Message);
+		Log("[STACKTRACE]: ", Color_Purple, Type_Message);
 	}
 
 	std::vector<Log::Msg>& Log::GetData()
 	{
+		if (std::this_thread::get_id() == g_MainThread)
+		{
+			std::lock_guard<std::recursive_mutex> Lock(g_LogMutex);
+			for (Msg& Pending : g_PendingMessages)
+				g_LogBuffer.push_back(std::move(Pending));
+			g_PendingMessages.clear();
+		}
 		return g_LogBuffer;
 	}
 
 	std::string Log::GetDataAsString()
 	{
+		// Called by the crash handler on any thread: reads both lists without moving messages.
+		std::lock_guard<std::recursive_mutex> Lock(g_LogMutex);
+
 		std::string result;
 		result.reserve(256 * 1024); // reserve 256KB for the log string
 
-		for (const Msg& msg : g_LogBuffer)
+		auto AppendMessage = [&result](const Msg& msg)
 		{
 			const char* typeStr = "Unknown";
 			switch (msg.type)
@@ -159,7 +188,12 @@ namespace Columbus
 			result += "] ";
 			result += msg.text;
 			result += '\n';
-		}
+		};
+
+		for (const Msg& msg : g_LogBuffer)
+			AppendMessage(msg);
+		for (const Msg& msg : g_PendingMessages)
+			AppendMessage(msg);
 
 		return result;
 	}

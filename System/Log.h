@@ -33,6 +33,7 @@ namespace Columbus
 		static void Fatal(const char* Fmt, ...);
 		static void _InternalStack(const char* Fmt, ...);
 
+		// Main thread only: also takes in messages logged on other threads since the last call.
 		static std::vector<Msg>& GetData();
 		static std::string GetDataAsString();
 	};

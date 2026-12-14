@@ -402,4 +402,217 @@ bool Reflection_DeserialiseStructBinary(DataStream& Stream, char* Object, const 
 	return Reflection_DeserialiseStructBinaryPayload(Stream, Object, Struct, (unsigned int)(Stream.GetSize() - Stream.Tell()));
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Visiting binary objects without loading them
+
+namespace
+{
+	// Unlike the loader above, the visitor reads files it knows nothing about (an asset index
+	// scans whole folders), so a malformed object fails quietly instead of asserting.
+	struct HBinaryVisit
+	{
+		Columbus::DataStream& Stream;
+		const std::function<void(const ReflectionBinaryValue&)>& Visitor;
+	};
+
+	static bool VisitReadString(HBinaryVisit& Visit, u64 End, std::string& Out)
+	{
+		unsigned int Length = 0;
+		if (!Visit.Stream.Read(Length) || Length > End - Visit.Stream.Tell())
+			return false;
+		Out.resize(Length);
+		return Length == 0 || Visit.Stream.ReadBytes(Out.data(), Length);
+	}
+
+	static std::string VisitChildPath(const std::string& Path, const char* Name)
+	{
+		return Path.empty() ? std::string(Name) : Path + "." + Name;
+	}
+
+	static void VisitNumber(HBinaryVisit& Visit, const std::string& Path, int ArrayDepth, double Number, std::string_view Text = {})
+	{
+		Visit.Visitor(ReflectionBinaryValue{ ReflectionBinaryValue::EKind::Number, Path, ArrayDepth, Number, Text });
+	}
+
+	static void VisitScalar(HBinaryVisit& Visit, const char* Data, const Reflection::Field& Field, const std::string& Path, int ArrayDepth)
+	{
+		switch (Field.Type)
+		{
+		case Reflection::FieldType::Bool:
+			VisitNumber(Visit, Path, ArrayDepth, *(const bool*)Data ? 1.0 : 0.0);
+			break;
+		case Reflection::FieldType::Int:
+			if (strcmp(Field.Typename, "u32") == 0 || strcmp(Field.Typename, "unsigned int") == 0)
+				VisitNumber(Visit, Path, ArrayDepth, (double)*(const unsigned int*)Data);
+			else
+				VisitNumber(Visit, Path, ArrayDepth, (double)*(const int*)Data);
+			break;
+		case Reflection::FieldType::Float:
+			VisitNumber(Visit, Path, ArrayDepth, (double)*(const float*)Data);
+			break;
+		case Reflection::FieldType::Enum:
+		{
+			const int Value = *(const int*)Data;
+			const auto* Entry = Field.Enum ? Field.Enum->FindFieldByValue(Value) : nullptr;
+			std::string_view Name = Entry ? std::string_view(Entry->Name) : std::string_view();
+			const size_t Separator = Name.rfind("::");
+			if (Separator != std::string_view::npos)
+				Name = Name.substr(Separator + 2);
+			VisitNumber(Visit, Path, ArrayDepth, (double)Value, Name);
+			break;
+		}
+		case Reflection::FieldType::Struct:
+			// Fields of a native struct, read from its raw bytes
+			if (Field.Struct && Field.Struct->IsNativeBinary)
+			{
+				for (const Reflection::Field& Child : Field.Struct->Fields)
+				{
+					if (Child.Offset + Child.Size <= (size_t)Field.Size)
+						VisitScalar(Visit, Data + Child.Offset, Child, VisitChildPath(Path, Child.Name), ArrayDepth);
+				}
+			}
+			break;
+		default:
+			break;
+		}
+	}
+
+	static bool VisitStructPayload(HBinaryVisit& Visit, const Reflection::Struct* Struct, const std::string& Path, int ArrayDepth, u64 End, const Reflection::Struct** OutStoredType);
+
+	// Reads one field's payload, which ends at End; the caller seeks to End afterwards.
+	static bool VisitFieldPayload(HBinaryVisit& Visit, const Reflection::Field& Field, const std::string& Path, int ArrayDepth, u64 End)
+	{
+		Columbus::DataStream& Stream = Visit.Stream;
+		const u64 PayloadSize = End - Stream.Tell();
+
+		switch (Field.Type)
+		{
+		case Reflection::FieldType::Bool:
+		case Reflection::FieldType::Int:
+		case Reflection::FieldType::Float:
+		case Reflection::FieldType::Enum:
+		{
+			char Value[sizeof(int)] = {};
+			const u64 Size = Field.Type == Reflection::FieldType::Bool ? sizeof(bool) : sizeof(int);
+			if (PayloadSize != Size || !Stream.ReadBytes(Value, Size))
+				return false;
+			VisitScalar(Visit, Value, Field, Path, ArrayDepth);
+			return true;
+		}
+		case Reflection::FieldType::String:
+		{
+			std::string Value;
+			if (!VisitReadString(Visit, End, Value))
+				return false;
+			Visit.Visitor(ReflectionBinaryValue{ ReflectionBinaryValue::EKind::Text, Path, ArrayDepth, 0.0, Value });
+			return true;
+		}
+		case Reflection::FieldType::Struct:
+			if (!Field.Struct)
+				return false;
+			if (Field.Struct->IsNativeBinary)
+			{
+				if (PayloadSize != (u64)Field.Size || PayloadSize > 4096)
+					return false;
+				std::vector<char> Bytes(PayloadSize);
+				if (!Stream.ReadBytes(Bytes.data(), PayloadSize))
+					return false;
+				VisitScalar(Visit, Bytes.data(), Field, Path, ArrayDepth);
+				return true;
+			}
+			return VisitStructPayload(Visit, Field.Struct, Path, ArrayDepth, End, nullptr);
+		case Reflection::FieldType::Array:
+		{
+			unsigned int Count = 0;
+			if (!Field.Array || !Stream.Read(Count))
+				return false;
+			Visit.Visitor(ReflectionBinaryValue{ ReflectionBinaryValue::EKind::ArrayCount, Path, ArrayDepth, (double)Count, {} });
+
+			// Native elements are one contiguous block, and there is nothing to report inside them
+			const Reflection::Field& Element = Field.Array->ElementField;
+			if (Count == 0 || ReflectionBinary_IsFieldNativeBinary(Element) || Element.Type == Reflection::FieldType::Blob)
+				return true;
+
+			for (unsigned int i = 0; i < Count; ++i)
+			{
+				unsigned int ElementSize = 0;
+				if (!Stream.Read(ElementSize) || ElementSize > End - Stream.Tell())
+					return false;
+				const u64 ElementEnd = Stream.Tell() + ElementSize;
+				if (!VisitFieldPayload(Visit, Element, Path, ArrayDepth + 1, ElementEnd))
+					return false;
+				Stream.SeekSet(ElementEnd);
+			}
+			return true;
+		}
+		case Reflection::FieldType::AssetRef:
+		{
+			std::string TypeGuid, AssetPath;
+			if (!VisitReadString(Visit, End, TypeGuid) || !VisitReadString(Visit, End, AssetPath))
+				return false;
+			Visit.Visitor(ReflectionBinaryValue{ ReflectionBinaryValue::EKind::AssetRef, Path, ArrayDepth, 0.0, AssetPath });
+			return true;
+		}
+		case Reflection::FieldType::Blob:
+		case Reflection::FieldType::ThingRef:
+			return true;
+		}
+		return true;
+	}
+
+	static bool VisitStructPayload(HBinaryVisit& Visit, const Reflection::Struct* Struct, const std::string& Path, int ArrayDepth, u64 End, const Reflection::Struct** OutStoredType)
+	{
+		Columbus::DataStream& Stream = Visit.Stream;
+
+		ReflectionBinaryObjectHeader Header;
+		if (End - Stream.Tell() < sizeof(Header) || !Stream.Read(Header) || Header.Magic != 'ROBJ' || Header.FormatVersion != 1)
+			return false;
+
+		std::string StoredGuid;
+		if (!VisitReadString(Visit, End, StoredGuid))
+			return false;
+		if (Struct == nullptr)
+			Struct = Reflection::FindStructByGuid(StoredGuid.c_str());
+		else if (Struct->Guid != nullptr && StoredGuid != Struct->Guid)
+			return false;
+		if (OutStoredType)
+			*OutStoredType = Struct;
+		if (Struct == nullptr)
+			return false;
+
+		std::string FieldName;
+		for (unsigned int i = 0; i < Header.FieldCount; ++i)
+		{
+			ReflectionBinaryFieldHeader StoredField;
+			if (End - Stream.Tell() < sizeof(StoredField) || !Stream.Read(StoredField) || StoredField.FieldNameLength > End - Stream.Tell())
+				return false;
+			FieldName.resize(StoredField.FieldNameLength);
+			if (StoredField.FieldNameLength > 0 && !Stream.ReadBytes(FieldName.data(), StoredField.FieldNameLength))
+				return false;
+			if (StoredField.PayloadSize > End - Stream.Tell())
+				return false;
+
+			const u64 PayloadEnd = Stream.Tell() + StoredField.PayloadSize;
+			const Reflection::Field* Field = ReflectionBinary_FindFieldByName(Struct, FieldName);
+			if (Field != nullptr && StoredField.FieldType == (unsigned int)Field->Type)
+			{
+				if (!VisitFieldPayload(Visit, *Field, VisitChildPath(Path, Field->Name), ArrayDepth, PayloadEnd))
+					return false;
+			}
+			Stream.SeekSet(PayloadEnd);
+		}
+		return true;
+	}
+}
+
+bool Reflection_VisitStructBinary(DataStream& Stream, const Reflection::Struct*& OutStruct, const std::function<void(const ReflectionBinaryValue&)>& Visitor)
+{
+	OutStruct = nullptr;
+	if (!Stream.IsValid())
+		return false;
+
+	HBinaryVisit Visit{ Stream, Visitor };
+	return VisitStructPayload(Visit, nullptr, std::string(), 0, Stream.GetSize(), &OutStruct);
+}
+
 #undef REFLECTION_BINARY_ENSURE

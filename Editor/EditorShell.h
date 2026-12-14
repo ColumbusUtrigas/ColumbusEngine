@@ -13,6 +13,7 @@
 #include "Core/Reflection.h"
 #include "Graphics/UIIcons.h"
 #include "Graphics/World.h"
+#include "Scene/AssetIndex.h"
 
 #include "Lib/imgui/imgui.h"
 
@@ -77,6 +78,9 @@ namespace Columbus
 
 		int ActiveWorkspace = 0;
 		std::string PendingFocusWindow;
+
+		// Keeps the current project's asset index (Intermediate/AssetIndex.db) up to date
+		HAssetIndexer AssetIndexer;
 	};
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////

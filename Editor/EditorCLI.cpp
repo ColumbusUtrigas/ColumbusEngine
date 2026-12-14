@@ -6,6 +6,7 @@
 #include "Core/Asset.h"
 #include "Scene/TextureAsset.h"
 #include "Scene/AssetImport.h"
+#include "Scene/AssetIndex.h"
 #include "Scene/LightmapUVs.h"
 #include "Graphics/Mesh.h"
 
@@ -38,7 +39,7 @@ namespace
 	using Json = nlohmann::ordered_json;
 	constexpr size_t ArrayPreviewCount = 4;
 
-	enum class CliCommand { Inspect, Reflection, ImportTexture, EditTexture, ImportGltf, EditMesh, GenerateLightmapUVs };
+	enum class CliCommand { Inspect, Reflection, ImportTexture, EditTexture, ImportGltf, EditMesh, GenerateLightmapUVs, Assets };
 
 	struct CliOptions
 	{
@@ -47,6 +48,8 @@ namespace
 		std::filesystem::path Asset;
 		std::filesystem::path Output;
 		std::string TypeSelector;
+		std::string AssetsAction;   // assets: reindex, query, info or sql
+		std::string AssetsArgument; // its filter, path or SQL
 		std::vector<std::string> Settings;
 		bool Full = false;
 		bool Force = false;
@@ -66,6 +69,10 @@ namespace
 			"       TestGameEditor.exe [--project=<directory>] --cli import-gltf <source.gltf|source.glb> <new-output-folder>\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli generate-lightmap-uvs <mesh.cas|folder>\n"
 			"                         [--force] [--set LightmapUVResolution=N]\n"
+			"       TestGameEditor.exe [--project=<directory>] --cli assets reindex [--full]\n"
+			"       TestGameEditor.exe [--project=<directory>] --cli assets query \"<filter>\"\n"
+			"       TestGameEditor.exe [--project=<directory>] --cli assets info <asset>\n"
+			"       TestGameEditor.exe [--project=<directory>] --cli assets sql \"<SELECT ...>\"\n"
 			"       TestGameEditor.exe --cli --help\n\n"
 			"       TestGameEditor.exe --cli render-schema | cvars [--cvar Name=Value ...]\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli render <level.clvl>\n"
@@ -119,6 +126,21 @@ namespace
 			"and regenerates meshes whose value changed. Generation splits vertices along chart\n"
 			"seams. Each file is verified before replacing the original. Stdout lists every mesh\n"
 			"with its status; the exit code is 1 if any mesh failed.\n"
+			"\nassets searches the asset index, Intermediate/AssetIndex.db in the project\n"
+			"(default: the working directory). It is a disposable SQLite database of facts read\n"
+			"from every file under Data/; each command first brings it up to date (only new and\n"
+			"changed files are read; progress goes to stderr). reindex --full rebuilds it.\n"
+			"query filters: words match the path; type:mesh matches the type name; Key>N, Key>=N,\n"
+			"Key<N, Key<=N, Key=V, Key!=V and Key:V (V within a text) compare facts, N takes k/m/g\n"
+			"suffixes, size is the file size; uses:Path and usedby:Path follow references. All\n"
+			"terms must match, e.g. query \"type:mesh Vertices>1m\" or \"type:texture Width>=4096\".\n"
+			"Facts are reflected fields outside arrays by dotted path (Source.Width), array\n"
+			"element counts summed over enclosing arrays (Primitives.CPU.Vertices), and aliases:\n"
+			"Mesh2 Vertices, Triangles; Texture2 Width, Height, Compression; HLevel Things.\n"
+			"info lists one asset's facts, what it uses and what uses it (paths follow inspect).\n"
+			"sql runs one read-only statement on tables assets(id, path, type, size, mtime, error),\n"
+			"facts(asset, key, number, text), dependencies(asset, path) and thumbnails, or views\n"
+			"asset_facts(path, type, key, number, text) and asset_dependencies(path, uses).\n"
 			"Exit codes: 0 success, 1 command failed, 2 invalid arguments.");
 	}
 
@@ -209,6 +231,19 @@ namespace
 			Options.Command = CliCommand::GenerateLightmapUVs;
 			Options.Asset = Positional[1];
 		}
+		else if (!Positional.empty() && Positional[0] == "assets")
+		{
+			const bool bValid = Positional.size() >= 2 &&
+				((Positional[1] == "reindex" && Positional.size() == 2) ||
+				((Positional[1] == "query" || Positional[1] == "info" || Positional[1] == "sql") && Positional.size() == 3 && !Positional[2].empty()));
+			if (!bValid || (Options.Full && Positional[1] != "reindex"))
+			{
+				return CLI::Invalid("Expected: --cli assets reindex [--full] | query \"<filter>\" | info <asset> | sql \"<SELECT ...>\"");
+			}
+			Options.Command = CliCommand::Assets;
+			Options.AssetsAction = Positional[1];
+			if (Positional.size() == 3) Options.AssetsArgument = Positional[2];
+		}
 		else if (!Positional.empty() && Positional[0] == "reflection")
 		{
 			if (Positional.size() > 2 || (Positional.size() == 2 && Positional[1].empty()) || Options.Full)
@@ -222,7 +257,7 @@ namespace
 		{
 			if (Positional.size() != 2 || Positional[0] != "inspect" || Positional[1].empty())
 			{
-				return CLI::Invalid("Expected a CLI command: inspect, reflection, import-texture, edit-texture, import-gltf, edit-mesh or generate-lightmap-uvs.");
+				return CLI::Invalid("Expected a CLI command: inspect, reflection, import-texture, edit-texture, import-gltf, edit-mesh, generate-lightmap-uvs or assets.");
 			}
 			Options.Asset = Positional[1];
 		}
@@ -1128,6 +1163,126 @@ namespace
 		std::fprintf(stderr, "[import-texture] Saved and verified.\n");
 		return Result;
 	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Asset index
+
+	Json AssetIndexFactValue(const HAssetIndexFact& Fact)
+	{
+		if (Fact.bHasNumber && Fact.bHasText)
+			return Json{{"number", Fact.Number}, {"text", Fact.Text}};
+		if (Fact.bHasNumber)
+			return Fact.Number == std::floor(Fact.Number) && std::abs(Fact.Number) < 9.0e15 ? Json((long long)Fact.Number) : Json(Fact.Number);
+		return Fact.Text;
+	}
+
+	CLI::Result<Json> AssetsCommand(const CliOptions& Options)
+	{
+		std::filesystem::path ProjectPath = Options.Project;
+		if (ProjectPath.empty()) { CLI_TRY(Current, CLI::FS::CurrentPath()); ProjectPath = std::move(Current); }
+		CLI_TRY(Project, CLI::FS::Canonical(ProjectPath));
+		CLI_TRY(DataExists, CLI::FS::IsDirectory(Project / "Data"));
+		if (!DataExists)
+		{
+			return CLI::Failed("Project has no Data directory: " + Project.string());
+		}
+		const std::filesystem::path DataRoot = Project / "Data";
+		const std::string DatabasePath = HAssetIndex::GetDefaultDatabasePath(Project.string());
+
+		// Always bring the index up to date first
+		HAssetIndex Index;
+		if (!Index.Open(DataRoot.string(), DatabasePath))
+		{
+			return CLI::Failed(Index.GetError());
+		}
+		HAssetIndexScanStats Stats;
+		const bool bFull = Options.AssetsAction == "reindex" && Options.Full;
+		const bool bScanned = Index.Scan(Stats, bFull, nullptr, [](u32 Done, u32 Total)
+		{
+			if (Done == Total || Done % 250 == 0)
+				std::fprintf(stderr, "[assets] Read %u of %u new or changed files\n", Done, Total);
+		});
+		if (!bScanned)
+		{
+			return CLI::Failed("Asset index scan failed: " + Index.GetError());
+		}
+		std::fprintf(stderr, "[assets] %u files; %u read, %u removed, %u unreadable\n", Stats.Files, Stats.Indexed, Stats.Removed, Stats.Failed);
+
+		if (Options.AssetsAction == "reindex")
+		{
+			return Json{{"database", DatabasePath}, {"files", Stats.Files}, {"indexed", Stats.Indexed}, {"removed", Stats.Removed}, {"unreadable", Stats.Failed}};
+		}
+
+		if (Options.AssetsAction == "query")
+		{
+			std::vector<HAssetIndexAsset> Assets;
+			if (!Index.Query(Options.AssetsArgument, Assets))
+			{
+				return CLI::Invalid(Index.GetError());
+			}
+			Json Items = Json::array();
+			for (const HAssetIndexAsset& Asset : Assets)
+				Items.push_back(Json{{"path", Asset.Path}, {"type", Asset.Type}, {"size_bytes", Asset.Size}});
+			return Json{{"filter", Options.AssetsArgument}, {"count", Assets.size()}, {"assets", std::move(Items)}};
+		}
+
+		if (Options.AssetsAction == "info")
+		{
+			// Index paths are relative to Data; accept the same forms as inspect
+			std::filesystem::path Path = Options.AssetsArgument;
+			if (Path.is_absolute())
+				Path = Path.lexically_normal().lexically_relative(DataRoot);
+			else if (!Path.empty() && *Path.begin() == "Data")
+				Path = Path.lexically_relative("Data");
+			const std::string Relative = Path.lexically_normal().generic_string();
+
+			HAssetIndexAsset Asset;
+			std::string ReadError;
+			if (!Index.GetAsset(Relative, Asset, &ReadError))
+			{
+				return CLI::Failed(Index.GetError());
+			}
+			std::vector<HAssetIndexFact> Facts;
+			std::vector<std::string> Uses, UsedBy;
+			if (!Index.GetFacts(Asset.Path, Facts) || !Index.GetDependencies(Asset.Path, false, Uses) || !Index.GetDependencies(Asset.Path, true, UsedBy))
+			{
+				return CLI::Failed(Index.GetError());
+			}
+			Json FactsJson = Json::object();
+			for (const HAssetIndexFact& Fact : Facts)
+				FactsJson[Fact.Key] = AssetIndexFactValue(Fact);
+			return Json{
+				{"path", Asset.Path}, {"type", Asset.Type}, {"size_bytes", Asset.Size},
+				{"error", ReadError.empty() ? Json(nullptr) : Json(ReadError)},
+				{"facts", std::move(FactsJson)}, {"uses", Uses}, {"used_by", UsedBy}
+			};
+		}
+
+		// sql: on a second, read-only connection
+		HAssetIndex ReadOnly;
+		HAssetIndexSqlResult Result;
+		if (!ReadOnly.Open(DataRoot.string(), DatabasePath, true) || !ReadOnly.RunReadOnlySql(Options.AssetsArgument, Result))
+		{
+			return CLI::Failed(ReadOnly.GetError());
+		}
+		Json Rows = Json::array();
+		for (const auto& Row : Result.Rows)
+		{
+			Json Values = Json::array();
+			for (const HAssetIndexSqlValue& Value : Row)
+			{
+				switch (Value.Kind)
+				{
+				case HAssetIndexSqlValue::EKind::Null: Values.push_back(nullptr); break;
+				case HAssetIndexSqlValue::EKind::Integer: Values.push_back(Value.Integer); break;
+				case HAssetIndexSqlValue::EKind::Real: Values.push_back(Value.Real); break;
+				default: Values.push_back(Value.Text); break;
+				}
+			}
+			Rows.push_back(std::move(Values));
+		}
+		return Json{{"columns", Result.Columns}, {"row_count", Result.Rows.size()}, {"rows", std::move(Rows)}};
+	}
 }
 
 // A disengaged result leaves normal editor startup completely unchanged.
@@ -1186,6 +1341,7 @@ std::optional<int> Columbus::RunEditorCLI(int argc, char** argv)
 		case CliCommand::EditMesh: return EditMesh(Options, Path);
 		case CliCommand::ImportGltf: return ImportGltf(Options);
 		case CliCommand::GenerateLightmapUVs: return GenerateLightmapUVsCommand(Options, Path);
+		case CliCommand::Assets: return AssetsCommand(Options);
 		}
 
 		return CLI::Failed("Unknown CLI command.");

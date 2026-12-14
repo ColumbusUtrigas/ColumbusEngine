@@ -7,6 +7,7 @@
 # - xatlas
 # - nfd
 # - bullet
+# - sqlite3
 
 ########## SPIRV-REFLECT ############
 file(GLOB SPIRV_REFLECT_SRC
@@ -81,6 +82,24 @@ elseif(WIN32)
 	target_link_libraries(nfd comctl32)
 endif()
 set_target_properties(nfd PROPERTIES FOLDER "Lib")
+
+########## SQLITE ##########
+# Used by the editor and CLI for the asset index (Scene/AssetIndex.h); include as <sqlite/sqlite3.h>.
+add_library(sqlite3 STATIC sqlite/sqlite3.c sqlite/sqlite3.h)
+target_compile_definitions(sqlite3 PRIVATE
+	SQLITE_DQS=0
+	SQLITE_DEFAULT_MEMSTATUS=0
+	SQLITE_DEFAULT_WAL_SYNCHRONOUS=1
+	SQLITE_OMIT_DEPRECATED
+	SQLITE_OMIT_LOAD_EXTENSION
+	SQLITE_ENABLE_FTS5)
+if(MSVC)
+	target_compile_options(sqlite3 PRIVATE /W0)
+endif()
+if(LINUX)
+	target_link_libraries(sqlite3 pthread)
+endif()
+set_target_properties(sqlite3 PROPERTIES FOLDER "Lib")
 
 ########## BC7ENC ##########
 file(GLOB BC7ENC_SRC

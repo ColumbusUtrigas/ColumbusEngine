@@ -3,9 +3,11 @@
 #include "Core/Reflection.h"
 #include "Core/Serialisation.h"
 #include "Graphics/World.h"
+#include "System/Log.h"
 
 #include <cmath>
 #include <fstream>
+#include <thread>
 #include <vector>
 
 using namespace Columbus;
@@ -376,4 +378,22 @@ TEST_CASE(Core, VolumeContainmentUnderParentTransforms)
 
 	ConfigureTransform(LocalVolume, Vector3(0.25f, 0.0f, 1.0f), Vector3(0.0f, 15.0f, 0.0f), Vector3(1.0f, 2.0f, 0.4f));
 	CheckVolumeContainment("ParentYaw45_NonUniformParent_ChildYaw15", RotatedScaledParent, LocalVolume, true);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Log
+
+// Messages from other threads reach the buffer when the main thread next reads it
+TEST_CASE(Core, LogFromWorkerThreads)
+{
+	const size_t Before = Log::GetData().size();
+	std::vector<std::thread> Workers;
+	for (int Worker = 0; Worker < 4; Worker++)
+		Workers.emplace_back([Worker]() { for (int i = 0; i < 50; i++) Log::Message("log test worker %d message %d", Worker, i); });
+	for (std::thread& Worker : Workers)
+		Worker.join();
+
+	const std::vector<Log::Msg>& Messages = Log::GetData();
+	CHECK_MSG(Messages.size() == Before + 200, "every worker message arrives");
+	CHECK(Messages.back().text.starts_with("log test worker") && Messages.back().type == Log::Type_Message);
 }

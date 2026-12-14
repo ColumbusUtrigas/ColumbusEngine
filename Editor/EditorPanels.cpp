@@ -549,6 +549,7 @@ namespace Columbus
 				{
 					RefreshCurrentFolder();
 					ScanAllLevels(GCurrentProject->DataPath, s_CurrentEntriesFull);
+					EditorState.AssetIndexer.RequestScan();
 				}
 				ImGui::SameLine();
 				if (Editor::IconButton("##ImportAsset", ICON_IMPORT, "Import a texture or level"))
@@ -576,6 +577,19 @@ namespace Columbus
 						s_AssetFilter = s_AssetFilter == Filter ? EAssetFilter::All : Filter;
 				}
 				ImGui::PopStyleVar();
+			}
+
+			// Asset index progress, only while it reads files
+			{
+				const HAssetIndexer::HStatus IndexStatus = EditorState.AssetIndexer.GetStatus();
+				if (!IndexStatus.Error.empty())
+				{
+					ImGui::PushStyleColor(ImGuiCol_Text, Theme.Warning);
+					ImGui::TextWrapped("Asset index: %s", IndexStatus.Error.c_str());
+					ImGui::PopStyleColor();
+				}
+				else if (IndexStatus.bScanning && IndexStatus.Total > 0)
+					ImGui::TextDisabled("Indexing assets %u / %u", IndexStatus.Done, IndexStatus.Total);
 			}
 
 			ImGui::Spacing();

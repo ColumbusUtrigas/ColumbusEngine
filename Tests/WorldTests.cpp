@@ -7,6 +7,7 @@
 #include "Graphics/Material.h"
 #include "Graphics/World.h"
 #include "Scene/AssetImport.h"
+#include "Scene/AssetIndex.h"
 #include "Scene/TextureAsset.h"
 #include "Scene/Project.h"
 
@@ -1203,4 +1204,207 @@ TEST_CASE(World, GltfImportKeepsNodeTree)
 
 	World.ClearWorld();
 	DeleteLoadedLevelShellAfterWorldClear(Level);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Asset index
+
+namespace
+{
+	void WriteTestTextFile(const std::filesystem::path& Path, const std::string& Text)
+	{
+		std::filesystem::create_directories(Path.parent_path());
+		std::ofstream File(Path, std::ios::binary);
+		File << Text;
+	}
+
+	// Two primitives (3 + 5 vertices, 3 + 6 indices) using one material, so array counts sum
+	bool WriteTestIndexMesh(const std::filesystem::path& Path, int ExtraVertices = 0)
+	{
+		std::filesystem::create_directories(Path.parent_path());
+		Mesh2 Mesh;
+		Mesh.SourcePath = "Source/Crate.gltf";
+		Mesh.Primitives.resize(2);
+		Mesh.Primitives[0].DefaultMaterial = AssetRef<Material>("Index/Materials/Wood.mat");
+		Mesh.Primitives[0].CPU.Vertices.resize(3);
+		Mesh.Primitives[0].CPU.Indices = { 0, 1, 2 };
+		Mesh.Primitives[1].DefaultMaterial = AssetRef<Material>("Index/Materials/Wood.mat");
+		Mesh.Primitives[1].CPU.Vertices.resize(5 + ExtraVertices);
+		Mesh.Primitives[1].CPU.Indices = { 0, 1, 2, 2, 3, 4 };
+
+		DataStream Stream = DataStream::CreateFromFile(Path.string().c_str(), "wb");
+		return Stream.IsValid() && Reflection_SerialiseStructBinary(Stream, Mesh);
+	}
+
+	const HAssetIndexFact* FindIndexFact(const std::vector<HAssetIndexFact>& Facts, const char* Key)
+	{
+		auto Found = std::find_if(Facts.begin(), Facts.end(), [Key](const HAssetIndexFact& Fact) { return Fact.Key == Key; });
+		return Found == Facts.end() ? nullptr : &*Found;
+	}
+
+	size_t CountIndexQuery(HAssetIndex& Index, const char* Filter)
+	{
+		std::vector<HAssetIndexAsset> Assets;
+		return Index.Query(Filter, Assets) ? Assets.size() : (size_t)-1;
+	}
+
+	// Data/Index with a mesh, a material, a level using both, a broken JSON file and an unknown file
+	std::filesystem::path MakeTestIndexData(const char* Name)
+	{
+		const std::filesystem::path Data = Testing::GetTempDirectory() / Name / "Data";
+		std::filesystem::remove_all(Data.parent_path());
+		WriteTestIndexMesh(Data / "Index/Meshes/Crate.cas");
+		WriteTestTextFile(Data / "Index/Materials/Wood.mat", R"({
+			"0_type_guid": "F83F16E6-9E7E-4A8A-B2DC-C11216858BE7",
+			"0_version": 3,
+			"Albedo": "1B4AF05B-674A-4B68-8C72-1B46644DA0EC===Index/Textures/Wood.cas",
+			"Normal": "1B4AF05B-674A-4B68-8C72-1B46644DA0EC===",
+			"Metallic": 0.75,
+			"AlbedoFactor": { "X": 1.0, "Y": 0.5, "Z": 0.25, "W": 1.0 }
+		})");
+		WriteTestTextFile(Data / "Index/Levels/Yard.clvl", R"({
+			"0_type_guid": "4112562B-4C50-47FD-B6F4-BAAC28FC4CE7",
+			"things": [
+				{ "0_type_guid": "x", "Mesh": "a===Index/Meshes/Crate.cas", "Name": "Crate A" },
+				{ "0_type_guid": "x", "Mesh": "a===Index/Meshes/Crate.cas", "Name": "Crate B" },
+				{ "0_type_guid": "x", "Prefab": "b===Index/Levels/Lamp.clvl" }
+			]
+		})");
+		WriteTestTextFile(Data / "Index/Broken.json", "{ \"a\": 1 \"b\": 2 }");
+		WriteTestTextFile(Data / "Index/Notes.txt", "not an asset");
+		return Data;
+	}
+}
+
+TEST_CASE(World, AssetIndexReadsFactsAndDependencies)
+{
+	const std::filesystem::path Data = MakeTestIndexData("AssetIndexFacts");
+	HAssetIndex Index;
+	REQUIRE_MSG(Index.Open(Data.string(), (Data.parent_path() / "Intermediate/AssetIndex.db").string()), Index.GetError().c_str());
+
+	HAssetIndexScanStats Stats;
+	REQUIRE_MSG(Index.Scan(Stats), Index.GetError().c_str());
+	CHECK(Stats.Files == 5 && Stats.Indexed == 5 && Stats.Removed == 0);
+	CHECK_MSG(Stats.Failed == 1, "only the broken JSON file is unreadable");
+
+	HAssetIndexAsset Asset;
+	std::string ReadError;
+	REQUIRE(Index.GetAsset("Index/Meshes/Crate.cas", Asset, &ReadError));
+	CHECK(Asset.Type == "Mesh2" && ReadError.empty());
+
+	std::vector<HAssetIndexFact> Facts;
+	REQUIRE(Index.GetFacts("Index/Meshes/Crate.cas", Facts));
+	const HAssetIndexFact* Vertices = FindIndexFact(Facts, "Vertices");
+	const HAssetIndexFact* Triangles = FindIndexFact(Facts, "Triangles");
+	const HAssetIndexFact* Primitives = FindIndexFact(Facts, "Primitives");
+	const HAssetIndexFact* SourcePath = FindIndexFact(Facts, "SourcePath");
+	CHECK_MSG(Vertices && Vertices->Number == 8.0, "vertex counts sum over primitives");
+	CHECK_MSG(Triangles && Triangles->Number == 3.0, "triangles are indices / 3");
+	CHECK(Primitives && Primitives->Number == 2.0);
+	CHECK(SourcePath && SourcePath->Text == "Source/Crate.gltf");
+	CHECK_MSG(FindIndexFact(Facts, "Primitives.Name") == nullptr, "values inside arrays are left out");
+
+	REQUIRE(Index.GetFacts("Index/Materials/Wood.mat", Facts));
+	const HAssetIndexFact* Metallic = FindIndexFact(Facts, "Metallic");
+	const HAssetIndexFact* AlbedoY = FindIndexFact(Facts, "AlbedoFactor.Y");
+	CHECK(Metallic && Metallic->Number == 0.75 && AlbedoY && AlbedoY->Number == 0.5);
+	CHECK_MSG(FindIndexFact(Facts, "0_version") == nullptr, "bookkeeping keys are left out");
+
+	REQUIRE(Index.GetAsset("Index/Levels/Yard.clvl", Asset));
+	CHECK(Asset.Type == "HLevel");
+	REQUIRE(Index.GetFacts("Index/Levels/Yard.clvl", Facts));
+	const HAssetIndexFact* Things = FindIndexFact(Facts, "Things");
+	CHECK(Things && Things->Number == 3.0);
+
+	REQUIRE(Index.GetAsset("Index/Broken.json", Asset, &ReadError));
+	CHECK(!ReadError.empty());
+	REQUIRE(Index.GetAsset("Index/Notes.txt", Asset, &ReadError));
+	CHECK(Asset.Type.empty() && ReadError.empty());
+
+	// Dependencies both ways; empty references are not dependencies
+	std::vector<std::string> Paths;
+	REQUIRE(Index.GetDependencies("Index/Meshes/Crate.cas", false, Paths));
+	CHECK(Paths == std::vector<std::string>{ "Index/Materials/Wood.mat" });
+	REQUIRE(Index.GetDependencies("Index/Materials/Wood.mat", false, Paths));
+	CHECK(Paths == std::vector<std::string>{ "Index/Textures/Wood.cas" });
+	REQUIRE(Index.GetDependencies("Index/Meshes/Crate.cas", true, Paths));
+	CHECK(Paths == std::vector<std::string>{ "Index/Levels/Yard.clvl" });
+	REQUIRE(Index.GetDependencies("Index/Levels/Yard.clvl", false, Paths));
+	CHECK(Paths.size() == 2);
+
+	// Filters
+	CHECK(CountIndexQuery(Index, "type:mesh Vertices>=8") == 1);
+	CHECK(CountIndexQuery(Index, "type:mesh Vertices>8") == 0);
+	CHECK(CountIndexQuery(Index, "Triangles<0.01k") == 1);
+	CHECK(CountIndexQuery(Index, "crate") == 1);
+	CHECK(CountIndexQuery(Index, "SourcePath:crate") == 1);
+	CHECK(CountIndexQuery(Index, "SourcePath=source/crate.gltf") == 1);
+	CHECK(CountIndexQuery(Index, "uses:Wood.mat") == 1);
+	CHECK(CountIndexQuery(Index, "usedby:Yard.clvl") == 1);
+	CHECK(CountIndexQuery(Index, "Metallic>0.5 type:material") == 1);
+	CHECK(CountIndexQuery(Index, "size>0") == 5);
+	CHECK(CountIndexQuery(Index, "Index/Levels") == 1);
+	CHECK_MSG(CountIndexQuery(Index, "Width>abc") == (size_t)-1, "a text compared with > is an error");
+
+	// Read-only SQL refuses writes and runs reads
+	HAssetIndexSqlResult Result;
+	CHECK(!Index.RunReadOnlySql("DELETE FROM assets", Result));
+	CHECK(!Index.RunReadOnlySql("SELECT 1; SELECT 2", Result));
+	REQUIRE(Index.RunReadOnlySql("SELECT count(*) FROM asset_facts WHERE key = 'Vertices'", Result));
+	CHECK(Result.Rows.size() == 1 && Result.Rows[0][0].Integer == 1);
+}
+
+TEST_CASE(World, AssetIndexScanIsIncremental)
+{
+	const std::filesystem::path Data = MakeTestIndexData("AssetIndexIncremental");
+	const std::string DatabasePath = (Data.parent_path() / "Intermediate/AssetIndex.db").string();
+	HAssetIndex Index;
+	REQUIRE_MSG(Index.Open(Data.string(), DatabasePath), Index.GetError().c_str());
+
+	HAssetIndexScanStats Stats;
+	REQUIRE(Index.Scan(Stats));
+	REQUIRE(Index.Scan(Stats));
+	CHECK_MSG(Stats.Files == 5 && Stats.Indexed == 0 && Stats.Removed == 0, "unchanged files are not read again");
+
+	// A changed file is read again, a deleted one is forgotten
+	REQUIRE(WriteTestIndexMesh(Data / "Index/Meshes/Crate.cas", 10));
+	std::filesystem::remove(Data / "Index/Notes.txt");
+	REQUIRE(Index.Scan(Stats));
+	CHECK(Stats.Files == 4 && Stats.Indexed == 1 && Stats.Removed == 1);
+	CHECK(CountIndexQuery(Index, "Vertices=18") == 1);
+	HAssetIndexAsset Asset;
+	CHECK(!Index.GetAsset("Index/Notes.txt", Asset));
+
+	// A second connection (as the editor's main thread or the CLI) sees the same data
+	HAssetIndex ReadOnly;
+	REQUIRE_MSG(ReadOnly.Open(Data.string(), DatabasePath, true), ReadOnly.GetError().c_str());
+	CHECK(CountIndexQuery(ReadOnly, "type:mesh") == 1);
+	ReadOnly.Close();
+
+	// A full scan reads everything again; a cancelled scan stops before reading
+	REQUIRE(Index.Scan(Stats, true));
+	CHECK(Stats.Indexed == 4);
+	const std::atomic<bool> bCancel = true;
+	REQUIRE(Index.Scan(Stats, true, &bCancel));
+	CHECK(Stats.bCancelled && Stats.Indexed == 0);
+}
+
+TEST_CASE(World, AssetIndexerRunsInBackground)
+{
+	const std::filesystem::path Data = MakeTestIndexData("AssetIndexer");
+	const std::string DatabasePath = (Data.parent_path() / "Intermediate/AssetIndex.db").string();
+
+	HAssetIndexer Indexer;
+	Indexer.Start(Data.string(), DatabasePath);
+	const auto Deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+	while (Indexer.GetStatus().Generation == 0 && Indexer.GetStatus().bRunning && std::chrono::steady_clock::now() < Deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	const HAssetIndexer::HStatus Status = Indexer.GetStatus();
+	CHECK_MSG(Status.Generation > 0 && Status.Error.empty(), Status.Error.c_str());
+	Indexer.Stop();
+	CHECK(!Indexer.GetStatus().bRunning);
+
+	HAssetIndex Index;
+	REQUIRE(Index.Open(Data.string(), DatabasePath, true));
+	CHECK(CountIndexQuery(Index, "") == 5);
 }
