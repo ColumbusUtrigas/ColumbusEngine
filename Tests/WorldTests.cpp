@@ -6,11 +6,15 @@
 #include "Graphics/GPUResources.h"
 #include "Graphics/Material.h"
 #include "Graphics/World.h"
+#include "Scene/AssetImport.h"
 #include "Scene/TextureAsset.h"
 #include "Scene/Project.h"
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <unordered_map>
 
 using namespace Columbus;
 using Testing::GetTestWorld;
@@ -919,4 +923,284 @@ TEST_CASE(World, AssetReloadKeepsGPUSlots)
 	}
 	CHECK(Resources.Slot(Mat->Albedo->GPU) == TextureSlot);
 	CHECK(Resources.Slot(Mat->GPU) == MaterialSlot);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Thing hierarchy
+
+static ALight* AddHierarchyTestLight(EngineWorld& World, const char* Name, const Vector3& Position)
+{
+	ALight* Light = new ALight();
+	Light->World = &World;
+	Light->Name = Name;
+	Light->Trans.Position = Position;
+	World.AddThing(Light);
+	return Light;
+}
+
+static bool IsNear(const Vector3& A, const Vector3& B)
+{
+	return fabsf(A.X - B.X) < 1e-3f && fabsf(A.Y - B.Y) < 1e-3f && fabsf(A.Z - B.Z) < 1e-3f;
+}
+
+TEST_CASE(World, ThingParentKeepsWorldTransform)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+
+	ALight* Parent = AddHierarchyTestLight(World, "Parent", Vector3(10.0f, 0.0f, 0.0f));
+	ALight* Child = AddHierarchyTestLight(World, "Child", Vector3(12.0f, 0.0f, 0.0f));
+	Parent->Trans.Rotation = Quaternion(Vector3(0.0f, 90.0f, 0.0f));
+	Parent->MarkTransformDirty();
+	Child->bRenderStateDirty = false;
+
+	REQUIRE(World.SetThingParent(Child, Parent));
+	CHECK(Child->Parent == Parent && Parent->Children.size() == 1 && Parent->Children[0] == Child);
+	CHECK(Child->IsChildOf(Parent) && !Parent->IsChildOf(Child));
+	CHECK_MSG(IsNear(Child->GetWorldTransform().Position, Vector3(12.0f, 0.0f, 0.0f)), "attaching keeps where the thing is");
+	CHECK_MSG(Child->bRenderStateDirty, "attaching marks the render state dirty");
+
+	Transform Moved = Parent->GetWorldTransform();
+	Moved.Position = Vector3(20.0f, 0.0f, 0.0f);
+	Child->bRenderStateDirty = false;
+	Parent->SetWorldTransform(Moved);
+	CHECK_MSG(IsNear(Child->GetWorldTransform().Position, Vector3(22.0f, 0.0f, 0.0f)), "a child moves with its parent");
+	CHECK(Parent->bRenderStateDirty);
+
+	CHECK_MSG(!World.SetThingParent(Parent, Child), "a thing cannot be attached below itself");
+	CHECK(!World.SetThingParent(Parent, Parent));
+	CHECK(Parent->Parent == nullptr);
+
+	REQUIRE(World.SetThingParent(Child, nullptr));
+	CHECK(Child->Parent == nullptr && Parent->Children.empty());
+	CHECK_MSG(IsNear(Child->Trans.Position, Vector3(22.0f, 0.0f, 0.0f)), "detaching keeps where the thing is");
+
+	REQUIRE(World.SetThingParent(Child, Parent, false));
+	CHECK_MSG(IsNear(Child->Trans.Position, Vector3(22.0f, 0.0f, 0.0f)), "without keeping the world transform, Trans is kept");
+
+	World.DeleteThing(Parent->StableId);
+	CHECK_MSG(World.AllThings.Size() == 0, "deleting a parent deletes its children");
+	World.ClearWorld();
+}
+
+TEST_CASE(World, ThingParentsSaveAndLoad)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+	const std::filesystem::path Path = GetPrefabTestDirectory() / "hierarchy.clvl";
+
+	// Added (and saved) children first: loading must not depend on the order.
+	ALight* Bottom = AddHierarchyTestLight(World, "Bottom", Vector3(1.0f, 2.0f, 3.0f));
+	ALight* Middle = AddHierarchyTestLight(World, "Middle", Vector3(1.0f, 2.0f, 0.0f));
+	ALight* Top = AddHierarchyTestLight(World, "Top", Vector3(1.0f, 0.0f, 0.0f));
+	ALight* Alone = AddHierarchyTestLight(World, "Alone", Vector3(5.0f, 0.0f, 0.0f));
+	REQUIRE(World.SetThingParent(Middle, Top) && World.SetThingParent(Bottom, Middle));
+	const u64 TopGuid = Top->Guid, MiddleGuid = Middle->Guid, BottomGuid = Bottom->Guid, AloneGuid = Alone->Guid;
+	World.SaveWorldLevel(Path.string().c_str());
+
+	nlohmann::json Json;
+	REQUIRE(LoadSavedLevelJson(Path, Json));
+	for (const nlohmann::json& Thing : Json["things"])
+	{
+		const u64 Guid = Thing["1_Guid"].get<u64>();
+		const u64 Parent = Thing.contains("1_Parent") ? Thing["1_Parent"].get<u64>() : 0;
+		CHECK_MSG(Parent == (Guid == MiddleGuid ? TopGuid : Guid == BottomGuid ? MiddleGuid : 0), "each thing saves only its parent's GUID");
+		CHECK_MSG(!Thing.contains("Children"), "children are not saved");
+	}
+
+	World.ClearWorld();
+	HLevel* Level = World.LoadLevelCLVL(Path.string().c_str());
+	REQUIRE(Level != nullptr && Level->Things.size() == 4);
+	World.AddLevel(Level);
+	AThing* LoadedTop = World.FindThingByGuid(TopGuid);
+	AThing* LoadedMiddle = World.FindThingByGuid(MiddleGuid);
+	AThing* LoadedBottom = World.FindThingByGuid(BottomGuid);
+	AThing* LoadedAlone = World.FindThingByGuid(AloneGuid);
+	REQUIRE(LoadedTop && LoadedMiddle && LoadedBottom && LoadedAlone);
+	CHECK(LoadedTop->Parent == nullptr && LoadedAlone->Parent == nullptr);
+	CHECK(LoadedMiddle->Parent == LoadedTop && LoadedBottom->Parent == LoadedMiddle);
+	CHECK(LoadedTop->Children.size() == 1 && LoadedMiddle->Children.size() == 1 && LoadedAlone->Children.empty());
+	CHECK(IsNear(LoadedBottom->Trans.Position, Vector3(0.0f, 0.0f, 3.0f)));
+	CHECK(IsNear(LoadedBottom->GetWorldTransform().Position, Vector3(1.0f, 2.0f, 3.0f)));
+
+	// A parent that is not in the level leaves the thing at the top level.
+	Json["things"][0]["1_Parent"] = (u64)HGuid();
+	{
+		std::ofstream Stream(Path);
+		Stream << Json;
+	}
+	World.ClearWorld();
+	DeleteLoadedLevelShellAfterWorldClear(Level);
+	Level = World.LoadLevelCLVL(Path.string().c_str());
+	REQUIRE(Level != nullptr && Level->Things.size() == 4);
+	CHECK(Level->Things[0]->Parent == nullptr);
+	World.AddLevel(Level);
+	World.ClearWorld();
+	DeleteLoadedLevelShellAfterWorldClear(Level);
+}
+
+// Things attached to a prefab instance are not the prefab's: rebuilding it for another prefab keeps
+// them, and the old prefab's things go.
+TEST_CASE(World, PrefabInstanceKeepsAttachedThings)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	const std::filesystem::path TestDir = GetPrefabTestDirectory();
+	REQUIRE(SaveDummyPrefab(World, TestDir / "attach_two.clvl"));
+	World.ClearWorld();
+	AddHierarchyTestLight(World, "OnlyLight", Vector3(0.0f));
+	World.SaveWorldLevel((TestDir / "attach_one.clvl").string().c_str());
+	World.ClearWorld();
+
+	ALevelThing* Instance = World.AddLevelInstance(AssetRef<HLevel>("PrefabTests/attach_two.clvl"));
+	REQUIRE(Instance != nullptr);
+	ALight* Attached = AddHierarchyTestLight(World, "Attached", Vector3(0.0f, 1.0f, 0.0f));
+	REQUIRE(World.SetThingParent(Attached, Instance));
+	REQUIRE(World.AllThings.Size() == 4 && CountTransientThings(World) == 2);
+
+	Instance->LevelAsset = AssetRef<HLevel>("PrefabTests/attach_one.clvl");
+	Instance->LevelAsset.Resolve();
+	Instance->OnUiPropertyChange();
+	CHECK_MSG(World.AllThings.Size() == 3 && CountTransientThings(World) == 1, "the old prefab's things are deleted, the new one's added");
+	CHECK_MSG(Attached->Parent == Instance && std::find(Instance->Children.begin(), Instance->Children.end(), Attached) != Instance->Children.end(), "the attached thing stays");
+	CHECK(Instance->Children.size() == 2);
+
+	World.DeleteThing(Instance->StableId);
+	CHECK_MSG(World.AllThings.Size() == 0, "deleting the instance deletes what is attached to it");
+	World.ClearWorld();
+}
+
+// A thing attached to a prefab instance saves with the level (the instance's own things do not) and
+// loads under the instance beside the prefab's things again; for a typed prefab too, whose loaded
+// instance is replaced by one built from the template.
+TEST_CASE(World, PrefabInstanceAttachedThingsSaveAndLoad)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	const std::filesystem::path TestDir = GetPrefabTestDirectory();
+	REQUIRE(SaveDummyPrefab(World, TestDir / "attach_saved_generic.clvl"));
+	REQUIRE(SaveTemplatePrefab(World, TestDir / "attach_saved_typed.clvl"));
+	World.ClearWorld();
+
+	struct HPlaced { u64 Instance = 0; u64 Attached = 0; int PrefabThings = 0; };
+	std::vector<HPlaced> Placed;
+	float X = 0.0f;
+	for (const char* Prefab : { "PrefabTests/attach_saved_generic.clvl", "PrefabTests/attach_saved_typed.clvl" })
+	{
+		ALevelThing* Instance = World.AddLevelInstance(AssetRef<HLevel>(Prefab));
+		REQUIRE(Instance != nullptr);
+		X += 10.0f;
+		Instance->Trans.Position = Vector3(X, 0.0f, 0.0f);
+		Instance->MarkTransformDirty();
+		const int PrefabThings = (int)Instance->Children.size();
+		ALight* Attached = AddHierarchyTestLight(World, "AttachedToPrefab", Vector3(X, 3.0f, 0.0f));
+		REQUIRE(World.SetThingParent(Attached, Instance));
+		Placed.push_back({ (u64)Instance->Guid, (u64)Attached->Guid, PrefabThings });
+	}
+	const std::filesystem::path Path = TestDir / "attach_saved_level.clvl";
+	World.SaveWorldLevel(Path.string().c_str());
+	CHECK_MSG(CountSavedThingsInClvl(Path) == 4, "the instances and the attached things; not the prefabs' things");
+	World.ClearWorld();
+
+	HLevel* Level = World.LoadLevelCLVL(Path.string().c_str());
+	REQUIRE(Level != nullptr);
+	World.AddLevel(Level);
+	X = 0.0f;
+	for (const HPlaced& Expected : Placed)
+	{
+		X += 10.0f;
+		ALevelThing* Instance = World.FindThingByGuid<ALevelThing>(Expected.Instance);
+		AThing* Attached = World.FindThingByGuid(Expected.Attached);
+		REQUIRE(Instance != nullptr && Attached != nullptr);
+		CHECK_MSG(Attached->Parent == Instance, "the attached thing is under the instance again");
+		CHECK_MSG((int)Instance->Children.size() == Expected.PrefabThings + 1, "beside all of the prefab's things");
+		CHECK(IsNear(Attached->GetWorldTransform().Position, Vector3(X, 3.0f, 0.0f)));
+	}
+	CHECK(Reflection::Cast<AStage3PrefabRootThing>(World.FindThingByGuid(Placed[1].Instance)) != nullptr);
+
+	World.ClearWorld();
+	DeleteLoadedLevelShellAfterWorldClear(Level);
+}
+
+// The glTF node tree as things: groups as plain things, local transforms, a light on a mesh node
+// under the mesh, and empty leaves left out. A primitive without a material gets an empty one.
+TEST_CASE(World, GltfImportKeepsNodeTree)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+	const std::filesystem::path Directory = std::filesystem::path(GCurrentProject->DataPath) / "ImportTests";
+	std::filesystem::remove_all(Directory);
+	std::filesystem::create_directories(Directory / "Source");
+
+	const float Positions[9] = { -1, 0, 0, 1, 0, 0, 0, 1, 0 };
+	const u16 Indices[3] = { 0, 1, 2 };
+	{
+		std::ofstream Bin(Directory / "Source" / "nested.bin", std::ios::binary);
+		Bin.write((const char*)Positions, sizeof(Positions));
+		Bin.write((const char*)Indices, sizeof(Indices));
+	}
+	nlohmann::json Gltf = nlohmann::json::parse(R"({
+		"asset": { "version": "2.0" }, "scene": 0, "scenes": [ { "nodes": [ 0, 4 ] } ],
+		"extensionsUsed": [ "KHR_lights_punctual" ],
+		"extensions": { "KHR_lights_punctual": { "lights": [ { "type": "point", "color": [ 1, 1, 1 ], "intensity": 5 } ] } },
+		"nodes": [
+			{ "name": "Group", "translation": [ 10, 0, 0 ], "children": [ 1, 3 ] },
+			{ "name": "Body", "mesh": 0, "translation": [ 0, 2, 0 ], "children": [ 2 ] },
+			{ "name": "Lamp", "translation": [ 0, 0, 1 ], "extensions": { "KHR_lights_punctual": { "light": 0 } } },
+			{ "name": "Bone", "translation": [ 0, 5, 0 ] },
+			{ "name": "Both", "mesh": 1, "translation": [ 5, 0, 0 ], "extensions": { "KHR_lights_punctual": { "light": 0 } } }
+		],
+		"materials": [ { "name": "White", "pbrMetallicRoughness": { "baseColorFactor": [ 1, 1, 1, 1 ] } } ],
+		"meshes": [
+			{ "name": "Triangle", "primitives": [ { "attributes": { "POSITION": 0 }, "indices": 1, "material": 0 } ] },
+			{ "name": "Bare", "primitives": [ { "attributes": { "POSITION": 0 }, "indices": 1 } ] }
+		],
+		"buffers": [ { "uri": "nested.bin", "byteLength": 42 } ],
+		"bufferViews": [ { "buffer": 0, "byteOffset": 0, "byteLength": 36 }, { "buffer": 0, "byteOffset": 36, "byteLength": 6 } ],
+		"accessors": [
+			{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [ -1, 0, 0 ], "max": [ 1, 1, 0 ] },
+			{ "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+		]
+	})");
+	{
+		std::ofstream Stream(Directory / "Source" / "nested.gltf");
+		Stream << Gltf;
+	}
+
+	const Assets::HGltfImportResult Result = Assets::ImportLevel((Directory / "Source" / "nested.gltf").string().c_str(), (Directory / "nested").string().c_str());
+	REQUIRE_MSG(Result.Success, "the glTF imports");
+
+	HLevel* Level = World.LoadLevelCLVL(Result.LevelPath.c_str());
+	REQUIRE(Level != nullptr);
+	World.AddLevel(Level);
+	auto Find = [&World](const char* Name, const Reflection::Struct* Type) -> AThing*
+	{
+		for (AThing* Thing : World.AllThings)
+		{
+			if (Thing->Name == Name && Thing->GetTypeVirtual() == Type)
+				return Thing;
+		}
+		return nullptr;
+	};
+	CHECK_MSG(World.AllThings.Size() == 5, "Group, Body, Lamp, Both and Both's light; the empty Bone is left out");
+
+	AThing* Group = Find("Group", Reflection::FindStruct<AThing>());
+	AThing* Body = Find("Body", Reflection::FindStruct<AMeshInstance>());
+	AThing* Lamp = Find("Lamp", Reflection::FindStruct<ALight>());
+	AThing* Both = Find("Both", Reflection::FindStruct<AMeshInstance>());
+	AThing* BothLight = Find("Both", Reflection::FindStruct<ALight>());
+	REQUIRE(Group && Body && Lamp && Both && BothLight);
+	CHECK(Group->Parent == nullptr && Body->Parent == Group && Lamp->Parent == Body);
+	CHECK(Both->Parent == nullptr && BothLight->Parent == Both);
+	CHECK_MSG(IsNear(Body->Trans.Position, Vector3(0.0f, 2.0f, 0.0f)), "things keep their node's local transform");
+	CHECK(IsNear(Lamp->GetWorldTransform().Position, Vector3(10.0f, 2.0f, 1.0f)));
+	CHECK(IsNear(BothLight->Trans.Position, Vector3(0.0f)) && IsNear(BothLight->GetWorldTransform().Position, Vector3(5.0f, 0.0f, 0.0f)));
+	AMeshInstance* BareMesh = Reflection::Cast<AMeshInstance>(Both);
+	CHECK_MSG(BareMesh->Mesh->Primitives[0].DefaultMaterial.IsValid() && BareMesh->Mesh->Primitives[0].DefaultMaterial.Path.ends_with("Materials/Default.mat"), "a primitive without a glTF material gets the empty one");
+
+	World.ClearWorld();
+	DeleteLoadedLevelShellAfterWorldClear(Level);
 }

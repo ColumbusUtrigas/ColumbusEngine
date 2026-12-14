@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <fstream>
+#include <unordered_set>
 #include <utility>
 
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Textures", "SceneMemory", MemoryCounter_SceneTextures);
@@ -405,6 +406,8 @@ namespace Columbus
 			Reflection_SerialiseStructJson<AThing>(*Thing, Json);
 		}
 		Json["1_Guid"] = (u64)Thing->Guid;
+		if (Thing->Parent != nullptr)
+			Json["1_Parent"] = (u64)Thing->Parent->Guid;
 	}
 
 	// Inverse of SerialiseThingJson; prefab instances are rebuilt from their asset's template.
@@ -425,6 +428,14 @@ namespace Columbus
 		NewThing->World = World;
 		NewThing->OnLoad();
 		return NewThing;
+	}
+
+	u64 EngineWorld::GetSerialisedThingParent(const std::string& Text)
+	{
+		const nlohmann::json Json = nlohmann::json::parse(Text, nullptr, false);
+		if (!Json.is_object() || !Json.contains("1_Parent") || !Json["1_Parent"].is_number_unsigned())
+			return 0;
+		return Json["1_Parent"].get<u64>();
 	}
 
 	std::string EngineWorld::SerialiseThing(AThing* Thing) const
@@ -500,9 +511,31 @@ namespace Columbus
 		Assets.ResolveStructAssetReferences(Reflection::FindStruct<HLevel>(), Level);
 
 		// Actual .clvl load path: deserialize saved things, then rebase level instances from their prefab asset templates.
+		std::vector<u64> ParentGuids;
 		for (auto& thing : json["things"])
 		{
 			Level->Things.push_back(DeserialiseThingJson(this, thing));
+			ParentGuids.push_back(thing.contains("1_Parent") && thing["1_Parent"].is_number_unsigned() ? thing["1_Parent"].get<u64>() : 0);
+		}
+
+		// The hierarchy, from each thing's parent link; children in level order.
+		std::unordered_map<u64, AThing*> ThingsByGuid;
+		for (AThing* Thing : Level->Things)
+			ThingsByGuid[(u64)Thing->Guid] = Thing;
+		for (size_t i = 0; i < Level->Things.size(); i++)
+		{
+			if (ParentGuids[i] == 0)
+				continue;
+
+			AThing* Thing = Level->Things[i];
+			auto ParentIt = ThingsByGuid.find(ParentGuids[i]);
+			if (ParentIt == ThingsByGuid.end() || ParentIt->second == Thing || ParentIt->second->IsChildOf(Thing))
+			{
+				Log::Warning("Thing %s has a parent that is not in level %s; it is placed at the top level", Thing->Name.c_str(), LevelPath.string().c_str());
+				continue;
+			}
+			Thing->Parent = ParentIt->second;
+			ParentIt->second->Children.push_back(Thing);
 		}
 
 		return Level;
@@ -526,33 +559,49 @@ namespace Columbus
 
 	}
 
-	void EngineWorld::SaveWorldLevel(const char* Path, AssetRef<HLevelLightingData> LightingData, const HLevel* SourceMetadata)
+	bool SaveLevelFile(const char* Path, const HLevel& Metadata, const std::vector<AThing*>& Things)
 	{
-		nlohmann::json json;
-		HLevel LevelMetadata;
-		LevelMetadata.LightingData = LightingData;
-		LevelMetadata.Lightmaps = SourceMetadata != nullptr ? SourceMetadata->Lightmaps : HLightmapSettings{};
-		LevelMetadata.InstanceTemplate = SourceMetadata != nullptr ? SourceMetadata->InstanceTemplate : nullptr;
-		Reflection_SerialiseStructJson(LevelMetadata, json);
-		SerialiseLevelInstanceTemplate(LevelMetadata, json);
-		LevelMetadata.InstanceTemplate = nullptr;
-		json["things"].array();
-
-		for (int i = 0; i < AllThings.Size(); i++)
+		nlohmann::json Json;
+		Reflection_SerialiseStructJson(const_cast<HLevel&>(Metadata), Json);
+		SerialiseLevelInstanceTemplate(Metadata, Json);
+		Json["things"] = nlohmann::json::array();
+		for (AThing* Thing : Things)
 		{
-			AThing* Thing = AllThings.Data()[i];
-			if (Thing->bTransientThing)
-			{
-				continue;
-			}
-
-			auto thing = nlohmann::json();
-			SerialiseThingJson(Thing, thing);
-			json["things"].push_back(thing);
+			nlohmann::json ThingJson;
+			SerialiseThingJson(Thing, ThingJson);
+			Json["things"].push_back(std::move(ThingJson));
 		}
 
-		std::ofstream fs(Path);
-		fs << std::setw(4) << json;
+		std::error_code Error;
+		if (!std::filesystem::path(Path).parent_path().empty())
+			std::filesystem::create_directories(std::filesystem::path(Path).parent_path(), Error);
+		std::ofstream Stream(Path);
+		Stream << std::setw(4) << Json;
+		Stream.close();
+		return !Stream.fail();
+	}
+
+	void EngineWorld::SaveWorldLevel(const char* Path, AssetRef<HLevelLightingData> LightingData, const HLevel* SourceMetadata)
+	{
+		HLevel LevelMetadata;
+		LevelMetadata.LightingData = LightingData;
+		if (SourceMetadata != nullptr)
+		{
+			LevelMetadata.Lightmaps = SourceMetadata->Lightmaps;
+			LevelMetadata.InstanceTemplate = SourceMetadata->InstanceTemplate;
+			LevelMetadata.Folders = SourceMetadata->Folders;
+			LevelMetadata.OpenFolders = SourceMetadata->OpenFolders;
+		}
+
+		std::vector<AThing*> Things;
+		for (AThing* Thing : AllThings)
+		{
+			if (!Thing->bTransientThing)
+				Things.push_back(Thing);
+		}
+
+		SaveLevelFile(Path, LevelMetadata, Things);
+		LevelMetadata.InstanceTemplate = nullptr; // borrowed
 
 		if (LightingData.IsValid())
 		{
@@ -582,12 +631,19 @@ namespace Columbus
 		for (AThing* Thing : Level->Things)
 		{
 			Thing->OnCreate();
-			Thing->OnUpdateRenderState();
 
 			if (AEffectVolume* Volume = Reflection::Cast<AEffectVolume>(Thing))
 			{
 				EffectVolumes.push_back(Volume);
 			}
+		}
+
+		// Once all are created: updating a thing updates the things below it, which may come later in the level.
+		const std::unordered_set<const AThing*> LevelThings(Level->Things.begin(), Level->Things.end());
+		for (AThing* Thing : Level->Things)
+		{
+			if (!LevelThings.contains(Thing->Parent))
+				Thing->OnUpdateRenderState();
 		}
 
 		ApplyLevelLightingData(Level->LightingData);
@@ -1215,7 +1271,8 @@ namespace Columbus
 
 		if (Thing->Parent)
 		{
-			Thing->Parent->Children.erase(std::remove(Thing->Parent->Children.begin(), Thing->Parent->Children.end(), Thing));
+			std::vector<AThing*>& Siblings = Thing->Parent->Children;
+			Siblings.erase(std::remove(Siblings.begin(), Siblings.end(), Thing), Siblings.end());
 		}
 
 		// delete all children
@@ -1356,6 +1413,77 @@ namespace Columbus
 namespace Columbus
 {
 
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Thing folders
+
+	static std::string_view TrimThingSegment(std::string_view Segment)
+	{
+		while (!Segment.empty() && isspace((unsigned char)Segment.front()))
+			Segment.remove_prefix(1);
+		while (!Segment.empty() && isspace((unsigned char)Segment.back()))
+			Segment.remove_suffix(1);
+		return Segment;
+	}
+
+	// Calls Fn for each non-empty trimmed segment.
+	template <typename TFn>
+	static void ForEachThingSegment(std::string_view Path, TFn&& Fn)
+	{
+		size_t Start = 0;
+		while (Start <= Path.size())
+		{
+			size_t End = Path.find('/', Start);
+			if (End == std::string_view::npos)
+				End = Path.size();
+			const std::string_view Segment = TrimThingSegment(Path.substr(Start, End - Start));
+			if (!Segment.empty())
+				Fn(Segment);
+			Start = End + 1;
+		}
+	}
+
+	std::string NormaliseThingPath(std::string_view Path)
+	{
+		std::string Result;
+		ForEachThingSegment(Path, [&Result](std::string_view Segment)
+		{
+			if (!Result.empty())
+				Result += '/';
+			Result += Segment;
+		});
+		return Result;
+	}
+
+	std::string GetThingFolder(std::string_view Name)
+	{
+		const size_t Slash = Name.rfind('/');
+		return Slash == std::string_view::npos ? std::string() : NormaliseThingPath(Name.substr(0, Slash));
+	}
+
+	std::string GetThingShortName(std::string_view Name)
+	{
+		const size_t Slash = Name.rfind('/');
+		return std::string(TrimThingSegment(Slash == std::string_view::npos ? Name : Name.substr(Slash + 1)));
+	}
+
+	std::string JoinThingPath(std::string_view Folder, std::string_view ShortName)
+	{
+		if (Folder.empty())
+			return std::string(ShortName);
+		return std::string(Folder) + "/" + std::string(ShortName);
+	}
+
+	bool IsThingPathInFolder(std::string_view Path, std::string_view Folder)
+	{
+		if (Folder.empty())
+			return true;
+		return Path.size() >= Folder.size() && Path.compare(0, Folder.size(), Folder) == 0
+			&& (Path.size() == Folder.size() || Path[Folder.size()] == '/');
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Things
+
 	bool AThing::IsOwnedByNestedLevel() const
 	{
 		for (const AThing* ParentThing = Parent; ParentThing != nullptr; ParentThing = ParentThing->Parent)
@@ -1365,6 +1493,51 @@ namespace Columbus
 		}
 
 		return false;
+	}
+
+	bool AThing::IsChildOf(const AThing* Ancestor) const
+	{
+		for (const AThing* Above = Parent; Above != nullptr; Above = Above->Parent)
+		{
+			if (Above == Ancestor)
+				return true;
+		}
+		return false;
+	}
+
+	bool EngineWorld::SetThingParent(AThing* Thing, AThing* NewParent, bool bKeepWorldTransform)
+	{
+		if (Thing == nullptr)
+			return false;
+		if (NewParent == Thing || (NewParent != nullptr && NewParent->IsChildOf(Thing)))
+		{
+			Log::Error("Cannot attach %s to %s: it would be its own parent", Thing->Name.c_str(), NewParent->Name.c_str());
+			return false;
+		}
+		if (NewParent != nullptr && NewParent->World != Thing->World)
+		{
+			Log::Error("Cannot attach %s to %s: they are in different worlds", Thing->Name.c_str(), NewParent->Name.c_str());
+			return false;
+		}
+		if (Thing->Parent == NewParent)
+			return true;
+
+		const Transform WorldTransform = Thing->GetWorldTransform();
+
+		if (Thing->Parent != nullptr)
+		{
+			std::vector<AThing*>& Siblings = Thing->Parent->Children;
+			Siblings.erase(std::remove(Siblings.begin(), Siblings.end(), Thing), Siblings.end());
+		}
+		Thing->Parent = NewParent;
+		if (NewParent != nullptr)
+			NewParent->Children.push_back(Thing);
+
+		if (bKeepWorldTransform)
+			Thing->SetWorldTransform(WorldTransform);
+		Thing->MarkTransformDirty();
+		Thing->bRenderStateDirty = true;
+		return true;
 	}
 
 	void AThing::OnLoad()
@@ -1413,6 +1586,7 @@ namespace Columbus
 			Trans = WorldTransform;
 		}
 		MarkTransformDirty();
+		bRenderStateDirty = true;
 	}
 
 	const Transform& AThing::GetWorldTransform()
@@ -1423,14 +1597,11 @@ namespace Columbus
 
 	void AThing::MarkTransformDirty()
 	{
-		if (!bTransformDirty)
+		// All the way down: a thing can be dirty with clean children when bTransformDirty was set directly.
+		bTransformDirty = true;
+		for (AThing* Child : Children)
 		{
-			bTransformDirty = true;
-			// Propagate to children
-			for (AThing* child : Children)
-			{
-				child->MarkTransformDirty();
-			}
+			Child->MarkTransformDirty();
 		}
 	}
 
@@ -2072,6 +2243,18 @@ namespace Columbus
 
 	void ALevelThing::OnDestroy()
 	{
+		// The prefab's things go with the instance. Things attached to it are not the prefab's: they
+		// stay, so that rebuilding the instance (another prefab, an undo) keeps them; deleting the
+		// instance deletes them afterwards as its children.
+		std::vector<AThing*> PrefabThings;
+		for (AThing* Child : Children)
+		{
+			if (Child->bTransientThing)
+				PrefabThings.push_back(Child);
+		}
+		for (AThing* PrefabThing : PrefabThings)
+			World->DeleteThing(PrefabThing->StableId);
+
 		if (LevelAsset.Get() == nullptr)
 		{
 			Log::Error("Level is null");
@@ -2325,6 +2508,8 @@ CREFLECT_STRUCT_END()
 CREFLECT_STRUCT_BEGIN(HLevel, "")
 	CREFLECT_STRUCT_FIELD_ASSETREF(HLevelLightingData, LightingData, "")
 	CREFLECT_STRUCT_FIELD(HLightmapSettings, Lightmaps, "")
+	CREFLECT_STRUCT_FIELD_ARRAY(std::string, Folders, "Noedit")
+	CREFLECT_STRUCT_FIELD_ARRAY(std::string, OpenFolders, "Noedit")
 CREFLECT_STRUCT_END()
 
 CREFLECT_ENUM_BEGIN(LightType, "")

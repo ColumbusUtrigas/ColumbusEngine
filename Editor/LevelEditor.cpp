@@ -18,6 +18,7 @@
 #include <SDL.h>
 
 #include "Lib/imgui/imgui_internal.h"
+#include "Lib/imgui/misc/cpp/imgui_stdlib.h"
 #include "Lib/ImGuizmo/src/ImGuizmo.h"
 #include "Lib/nativefiledialog/src/include/nfd.h"
 #include "Lib/json/single_include/nlohmann/json.hpp"
@@ -26,7 +27,9 @@
 #include <cfloat>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 extern ConsoleVariable<int> CVar_LightmapBakeSamplesPerFrame;
@@ -56,6 +59,22 @@ namespace Columbus
 		ImGuizmo::OPERATION GizmoOperation = ImGuizmo::OPERATION::TRANSLATE;
 		ImGuizmo::MODE GizmoMode = ImGuizmo::MODE::LOCAL; // moves and rotations along world or the thing's own axes
 		std::string ThingsFilter; // Things search
+
+		// Things panel folders (see GetThingFolder) and hierarchy: what is being dragged, a drop to apply
+		// once the list is drawn, and the folder whose name is being typed
+		std::vector<u64> DraggedThings; // GUIDs
+		std::string DraggedFolder;
+		struct HFolderDrop
+		{
+			bool bFolder = false; // DraggedFolder, otherwise DraggedThings
+			std::string Target;   // the folder to move into, "" for the root
+			u64 AttachTo = 0;     // or the thing to attach DraggedThings to
+		};
+		std::optional<HFolderDrop> PendingDrop;
+		std::string RenameFolderPath;
+		std::string RenameFolderText;
+		bool bRenameFolderRequested = false;
+		std::string PressedRow; // a row pressed whose click waits for the release (IsRowClickReleased)
 
 		// Gizmo snapping, in increments from where a drag starts. Holding Ctrl while dragging inverts bSnap.
 		bool  bSnap = false;
@@ -333,13 +352,14 @@ namespace Columbus
 
 	static void DeleteSelectedThings(HLevelEditorState& Level, EngineWorld& World, const char* Verb = "Delete")
 	{
-		const std::vector<AThing*> Things = GetSavedSelection(Level);
+		const std::vector<AThing*> Things = GetHierarchyRoots(GetSavedSelection(Level));
 		if (Things.empty())
 			return;
 
+		// Deleting a thing deletes the things attached below it, so the step keeps them all.
 		FlushLevelEdits(Level, World);
 		HUndoTransaction Step{ MakeThingsStepName(Verb, Things), {} };
-		for (AThing* Thing : Things)
+		for (AThing* Thing : GetSavedSubtrees(Things))
 			Step.Changes.push_back({ (u64)Thing->Guid, CaptureThingState(World, Thing->Guid), std::nullopt });
 
 		// By GUID: deleting a thing deletes its children too.
@@ -811,7 +831,8 @@ namespace Columbus
 	}
 
 	// Adds copies of saved things with new GUIDs and unique names. References between the copied
-	// things point at the copies; references to other things are kept.
+	// things point at the copies; references to other things are kept. So do parent links: a copy goes
+	// under the copy of its parent, or under its parent when that was not copied (and is in the level).
 	static std::vector<AThing*> AddThingCopies(EngineWorld& World, const std::vector<std::string>& States)
 	{
 		std::unordered_map<u64, u64> GuidRemap;
@@ -827,6 +848,7 @@ namespace Columbus
 		}
 
 		std::vector<AThing*> Copies;
+		std::vector<u64> CopyParents;
 		for (size_t i = 0; i < States.size(); i++)
 		{
 			AThing* Copy = World.DeserialiseThingCopy(States[i], NewGuids[i], GuidRemap);
@@ -837,6 +859,18 @@ namespace Columbus
 			const bool bPrefabInstance = Reflection::Cast<ALevelThing>(Copy) != nullptr;
 			World.AddThing(Copy, !bPrefabInstance, true);
 			Copies.push_back(Copy);
+
+			const u64 Parent = EngineWorld::GetSerialisedThingParent(States[i]);
+			const auto Remapped = GuidRemap.find(Parent);
+			CopyParents.push_back(Remapped != GuidRemap.end() ? Remapped->second : Parent);
+		}
+
+		// Trans is relative to the parent: a copy whose parent is not here keeps its local placement at the top level.
+		for (size_t i = 0; i < Copies.size(); i++)
+		{
+			AThing* Parent = CopyParents[i] != 0 ? World.FindThingByGuid(CopyParents[i]) : nullptr;
+			if (Parent != nullptr && !Parent->bTransientThing)
+				World.SetThingParent(Copies[i], Parent, false);
 		}
 
 		World.RefreshThingReferences(); // copies referencing copies added after them
@@ -850,14 +884,14 @@ namespace Columbus
 
 		FlushLevelEdits(Level, World);
 		const std::vector<AThing*> Copies = AddThingCopies(World, States);
-		Level.SetSelection(Copies);
+		Level.SetSelection(GetHierarchyRoots(Copies));
 		RecordThingsCreated(Level, World, Copies, Verb);
 	}
 
 	static void CopySelectedThings(HLevelEditorState& Level, EngineWorld& World)
 	{
 		nlohmann::json States = nlohmann::json::array();
-		for (AThing* Thing : GetSavedSelection(Level))
+		for (AThing* Thing : GetSavedSubtrees(GetSavedSelection(Level)))
 		{
 			nlohmann::json State = nlohmann::json::parse(World.SerialiseThing(Thing), nullptr, false);
 			if (!State.is_discarded())
@@ -914,7 +948,7 @@ namespace Columbus
 	static void DuplicateSelectedThings(HLevelEditorState& Level, EngineWorld& World)
 	{
 		std::vector<std::string> States;
-		for (AThing* Thing : GetSavedSelection(Level))
+		for (AThing* Thing : GetSavedSubtrees(GetSavedSelection(Level)))
 			States.push_back(World.SerialiseThing(Thing));
 
 		AddThingCopiesAsStep(Level, World, States, "Duplicate");
@@ -1368,6 +1402,175 @@ namespace Columbus
 		return DebugUI::GetTheme().TextDim;
 	}
 
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Thing folders
+
+	// The folder edits are EditorUndo's (CreateThingFolder and the rest): each returns its step.
+
+	static constexpr const char* ThingsPayload = "COLUMBUS_THINGS";
+	static constexpr const char* ThingFolderPayload = "COLUMBUS_THING_FOLDER";
+
+	static void PushFolderStep(HLevelEditorState& Level, EngineWorld& World, const std::function<HUndoTransaction(HLevel&)>& Edit)
+	{
+		FlushLevelEdits(Level, World);
+		Level.History.Push(Edit(*EnsureCurrentLevelDocument()));
+	}
+
+	static void RequestFolderRename(HLevelEditorState& Level, const std::string& Path)
+	{
+		if (Path.empty())
+			return;
+		Level.RenameFolderPath = Path;
+		Level.RenameFolderText = GetThingShortName(Path);
+		Level.bRenameFolderRequested = true;
+	}
+
+	static void CreateFolder(HLevelEditorState& Level, EngineWorld& World, const std::string& Parent)
+	{
+		std::string Path;
+		PushFolderStep(Level, World, [&](HLevel& Document) { return CreateThingFolder(World, Document, Parent, Path); });
+		RequestFolderRename(Level, Path);
+	}
+
+	// Ctrl+G: a new folder, in the primary thing's folder, holding the selected things.
+	static void MoveSelectionToNewFolder(HLevelEditorState& Level, EngineWorld& World)
+	{
+		const std::vector<AThing*> Things = GetSavedSelection(Level);
+		std::string Path;
+		PushFolderStep(Level, World, [&](HLevel& Document) { return MoveThingsToNewFolder(World, Document, Things, Path); });
+		RequestFolderRename(Level, Path);
+	}
+
+	static void ApplyPendingFolderDrop(HLevelEditorState& Level, EngineWorld& World)
+	{
+		if (!Level.PendingDrop)
+			return;
+
+		const HLevelEditorState::HFolderDrop Drop = *Level.PendingDrop;
+		Level.PendingDrop.reset();
+		if (Drop.bFolder)
+		{
+			PushFolderStep(Level, World, [&](HLevel& Document) { return MoveThingFolder(World, Document, Level.DraggedFolder, Drop.Target); });
+			return;
+		}
+
+		std::vector<AThing*> Things;
+		for (u64 Guid : Level.DraggedThings)
+		{
+			if (AThing* Thing = World.FindThingByGuid(Guid))
+				Things.push_back(Thing);
+		}
+		if (Drop.AttachTo != 0)
+		{
+			if (AThing* Parent = World.FindThingByGuid(Drop.AttachTo))
+				PushFolderStep(Level, World, [&](HLevel& Document) { return AttachThings(World, Document, Things, Parent); });
+			return;
+		}
+		PushFolderStep(Level, World, [&](HLevel& Document) { return MoveThingsToFolder(World, Document, Things, Drop.Target); });
+	}
+
+	// Rows accept dragged things and folders into Target; a folder is not moved into itself.
+	static void AcceptFolderDrop(HLevelEditorState& Level, const std::string& Target)
+	{
+		if (!ImGui::BeginDragDropTarget())
+			return;
+
+		const ImGuiPayload* Active = ImGui::GetDragDropPayload();
+		const bool bFolder = Active != nullptr && Active->IsDataType(ThingFolderPayload);
+		const bool bAllowed = !bFolder || (!IsThingPathInFolder(Target, Level.DraggedFolder) && GetThingFolder(Level.DraggedFolder) != Target);
+		if (bAllowed)
+		{
+			if (ImGui::AcceptDragDropPayload(ThingsPayload))
+				Level.PendingDrop = HLevelEditorState::HFolderDrop{ false, Target };
+			if (ImGui::AcceptDragDropPayload(ThingFolderPayload))
+				Level.PendingDrop = HLevelEditorState::HFolderDrop{ true, Target };
+		}
+		ImGui::EndDragDropTarget();
+	}
+
+	// Thing rows take dragged things: the middle of a row attaches them to its thing, its top or bottom
+	// edge puts them beside it (under the same parent, or in its folder at the top level), so that they
+	// can be detached anywhere in a long list. Beside is the parent, not a place in its list: they go to
+	// its end. A prefab's own thing takes them only beside it. Things the editor cannot move there are
+	// left out (CanAttachThing); a row that takes none of them is no target. Top-level rows also take
+	// dragged folders, into their folder.
+	static void AcceptThingRowDrop(HLevelEditorState& Level, EngineWorld& World, AThing* Target)
+	{
+		const ImGuiPayload* Active = ImGui::GetDragDropPayload();
+		if (Active != nullptr && Active->IsDataType(ThingFolderPayload) && Target->Parent == nullptr && !Target->bTransientThing)
+		{
+			AcceptFolderDrop(Level, GetThingFolder(Target->Name));
+			return;
+		}
+		if (Active == nullptr || !Active->IsDataType(ThingsPayload))
+			return;
+
+		const ImVec2 Min = ImGui::GetItemRectMin();
+		const ImVec2 Max = ImGui::GetItemRectMax();
+		const float Edge = (Max.y - Min.y) * 0.25f;
+		const float MouseY = ImGui::GetMousePos().y;
+		const bool bBeside = Target->bTransientThing || MouseY < Min.y + Edge || MouseY > Max.y - Edge;
+		AThing* NewParent = bBeside ? Target->Parent : Target;
+		const std::string Folder = GetThingFolder(Target->Name);
+
+		const bool bAny = std::any_of(Level.DraggedThings.begin(), Level.DraggedThings.end(), [&](u64 Guid)
+		{
+			const AThing* Dragged = World.FindThingByGuid(Guid);
+			if (Dragged == nullptr)
+				return false;
+			if (NewParent == nullptr) // into the folder: MoveThingsToFolder
+				return !Dragged->bTransientThing && (Dragged->Parent != nullptr || GetThingFolder(Dragged->Name) != Folder);
+			return CanAttachThing(Dragged, NewParent);
+		});
+		if (!bAny || !ImGui::BeginDragDropTarget())
+			return;
+
+		const ImGuiPayload* Payload = ImGui::AcceptDragDropPayload(ThingsPayload, ImGuiDragDropFlags_AcceptBeforeDelivery | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+		if (Payload != nullptr)
+		{
+			const ImU32 Colour = ImGui::GetColorU32(ImGuiCol_DragDropTarget);
+			ImDrawList* Draw = ImGui::GetWindowDrawList();
+			if (!bBeside)
+				Draw->AddRect(Min, Max, Colour, 0.0f, 0, 2.0f);
+			else
+			{
+				const float Y = MouseY < (Min.y + Max.y) * 0.5f ? Min.y : Max.y;
+				Draw->AddLine(ImVec2(Min.x, Y), ImVec2(Max.x, Y), Colour, 2.0f);
+			}
+
+			if (Payload->IsDelivery())
+				Level.PendingDrop = HLevelEditorState::HFolderDrop{ false, Folder, NewParent != nullptr ? (u64)NewParent->Guid : 0 };
+		}
+		ImGui::EndDragDropTarget();
+	}
+
+	// A thing row as a drag source: the saved selection when the thing is in it, otherwise the thing.
+	// Prefab children are not dragged: their prefab keeps where they are.
+	static void BeginThingDrag(HLevelEditorState& Level, AThing* Thing)
+	{
+		if (Thing->bTransientThing || !ImGui::BeginDragDropSource())
+			return;
+
+		Level.DraggedThings.clear();
+		if (Level.IsThingSelected(Thing))
+		{
+			for (AThing* Selected : GetHierarchyRoots(GetSavedSelection(Level)))
+				Level.DraggedThings.push_back(Selected->Guid);
+		}
+		else
+		{
+			Level.DraggedThings.push_back(Thing->Guid);
+		}
+
+		const int Unused = 0;
+		ImGui::SetDragDropPayload(ThingsPayload, &Unused, sizeof(Unused));
+		if (Level.DraggedThings.size() == 1)
+			ImGui::Text("%s %s", GetThingTypeIcon(Thing), Thing->GetShortName().c_str());
+		else
+			ImGui::Text("%s %d things", ICON_LAYERS, (int)Level.DraggedThings.size());
+		ImGui::EndDragDropSource();
+	}
+
 	// One Things row: the tree node, with its type icon tinted and the name drawn over it.
 	static bool DrawThingRow(HLevelEditorState& Level, AThing* Thing, ImGuiTreeNodeFlags Flags)
 	{
@@ -1390,15 +1593,33 @@ namespace Columbus
 		Draw->AddText(ImVec2(X, Y), ImGui::GetColorU32(GetThingTypeColour(Thing)), Icon);
 		X += ImGui::CalcTextSize(Icon).x + 6.0f;
 		Draw->PushClipRect(Min, Max, true);
-		Draw->AddText(ImVec2(X, Y), ImGui::GetColorU32(Thing->bTransientThing ? Theme.TextDim : Theme.Text), Thing->Name.c_str());
+		const std::string Label = Thing->GetShortName();
+		Draw->AddText(ImVec2(X, Y), ImGui::GetColorU32(Thing->bTransientThing ? Theme.TextDim : Theme.Text), Label.c_str());
 		Draw->PopClipRect();
 		return bOpen;
 	}
 
 	// Right-click menu of a Things row: selects the thing first unless it is already selected.
+	// The Things list draws its rows close together (ItemSpacing); menus opened from it keep the editor's spacing.
+	static ImVec2 GThingsMenuSpacing;
+
+	static bool BeginThingsContextMenu(const char* Id)
+	{
+		if (!ImGui::BeginPopupContextItem(Id))
+			return false;
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, GThingsMenuSpacing);
+		return true;
+	}
+
+	static void EndThingsContextMenu()
+	{
+		ImGui::PopStyleVar();
+		ImGui::EndPopup();
+	}
+
 	static void DrawThingContextMenu(HLevelEditorState& Level, EngineWorld& World, AThing* Thing)
 	{
-		if (!ImGui::BeginPopupContextItem("ThingContext"))
+		if (!BeginThingsContextMenu("ThingContext"))
 			return;
 
 		if (!Level.IsThingSelected(Thing))
@@ -1411,41 +1632,15 @@ namespace Columbus
 			CopySelectedThings(Level, World);
 		if (Editor::MenuItem(ICON_LAYERS, "Duplicate", "Ctrl+D", false, bCanEdit))
 			DuplicateSelectedThings(Level, World);
+		if (Editor::MenuItem(ICON_FOLDER_PLUS, "Move to New Folder", "Ctrl+G", false, bCanEdit))
+			MoveSelectionToNewFolder(Level, World);
+		const std::vector<AThing*> Saved = GetSavedSelection(Level);
+		const bool bCanDetach = std::any_of(Saved.begin(), Saved.end(), [](const AThing* Selected) { return Selected->Parent != nullptr; });
+		if (Editor::MenuItem(ICON_ARROW_UP, "Detach", nullptr, false, bCanDetach))
+			PushFolderStep(Level, World, [&](HLevel& Document) { return AttachThings(World, Document, Saved, nullptr); });
 		if (Editor::MenuItem(ICON_TRASH, "Delete", "Del", false, bCanEdit))
 			DeleteSelectedThings(Level, World);
-		ImGui::EndPopup();
-	}
-
-	// Returns the thing that was clicked. VisibleOrder receives the drawn things, top to bottom.
-	static AThing* DrawThingRecursiveOutliner(EngineWorld& World, HLevelEditorState& Level, AThing* Thing, std::vector<AThing*>& VisibleOrder)
-	{
-		VisibleOrder.push_back(Thing);
-		AThing* ClickedThing = nullptr;
-
-		ImGuiTreeNodeFlags Flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick;
-		const bool bHasChildren = !Thing->Children.empty();
-		if (!bHasChildren)
-			Flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
-
-		const bool bOpen = DrawThingRow(Level, Thing, Flags);
-		if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
-			ClickedThing = Thing;
-		ImGui::PushID((void*)Thing);
-		DrawThingContextMenu(Level, World, Thing);
-		ImGui::PopID();
-
-		if (bHasChildren && bOpen)
-		{
-			for (AThing* Child : Thing->Children)
-			{
-				AThing* Clicked = DrawThingRecursiveOutliner(World, Level, Child, VisibleOrder);
-				if (Clicked)
-					ClickedThing = Clicked;
-			}
-			ImGui::TreePop();
-		}
-
-		return ClickedThing;
+		EndThingsContextMenu();
 	}
 
 	// Click: select only the thing. Ctrl+click: add or remove it. Shift+click: select the things from the
@@ -1477,12 +1672,284 @@ namespace Columbus
 		Level.SelectionAnchorId = Clicked->StableId;
 	}
 
-	static bool ThingMatchesFilter(const AThing* Thing, const std::string& LowerFilter)
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Things tree
+
+	// A folder of one list of sibling things, rebuilt each frame from their names.
+	struct HThingFolder
 	{
-		std::string Name = Thing->Name;
-		for (char& C : Name)
+		std::string Path;  // normalised; "" for the list itself
+		std::string Label;
+		std::vector<HThingFolder> Folders; // by label
+		std::vector<AThing*> Things;       // in level order
+		int Count = 0;                     // things inside, all the way down
+	};
+
+	static HThingFolder& FindOrAddThingFolder(HThingFolder& Root, const std::string& Path)
+	{
+		HThingFolder* Node = &Root;
+		size_t Start = 0;
+		while (Start < Path.size())
+		{
+			size_t End = Path.find('/', Start);
+			if (End == std::string::npos)
+				End = Path.size();
+			const std::string SubPath = Path.substr(0, End);
+			auto It = std::find_if(Node->Folders.begin(), Node->Folders.end(), [&SubPath](const HThingFolder& Folder) { return Folder.Path == SubPath; });
+			if (It == Node->Folders.end())
+			{
+				Node->Folders.push_back(HThingFolder{ SubPath, Path.substr(Start, End - Start) });
+				It = Node->Folders.end() - 1;
+			}
+			Node = &*It;
+			Start = End + 1;
+		}
+		return *Node;
+	}
+
+	static std::string ToLowerCopy(std::string Text)
+	{
+		for (char& C : Text)
 			C = (char)tolower((unsigned char)C);
-		return Name.find(LowerFilter) != std::string::npos;
+		return Text;
+	}
+
+	static int FinishThingFolder(HThingFolder& Folder)
+	{
+		std::sort(Folder.Folders.begin(), Folder.Folders.end(), [](const HThingFolder& A, const HThingFolder& B) { return ToLowerCopy(A.Label) < ToLowerCopy(B.Label); });
+		Folder.Count = (int)Folder.Things.size();
+		for (HThingFolder& Sub : Folder.Folders)
+			Folder.Count += FinishThingFolder(Sub);
+		return Folder.Count;
+	}
+
+	static HThingFolder BuildThingFolders(const std::vector<AThing*>& Things, const std::vector<std::string>* KeptFolders)
+	{
+		HThingFolder Root;
+		if (KeptFolders != nullptr)
+		{
+			for (const std::string& Kept : *KeptFolders)
+			{
+				const std::string Path = NormaliseThingPath(Kept);
+				if (!Path.empty())
+					FindOrAddThingFolder(Root, Path);
+			}
+		}
+		for (AThing* Thing : Things)
+			FindOrAddThingFolder(Root, GetThingFolder(Thing->Name)).Things.push_back(Thing);
+		FinishThingFolder(Root);
+		return Root;
+	}
+
+	// One drawing of the Things tree. The top list's folders are the level's (kept, saved open state,
+	// editable); folders inside a prefab instance come from its prefab and are only shown.
+	struct HThingsTreeDraw
+	{
+		EngineWorld& World;
+		HLevelEditorState& Level;
+		HLevel* Document = nullptr;
+		std::string LowerFilter; // search: a thing shows when its name or a child matches, a folder when its path or something in it does
+
+		std::vector<AThing*> VisibleOrder; // drawn things, top to bottom
+		AThing* ClickedThing = nullptr;
+		std::optional<std::string> ClickedFolder; // a top-level folder
+	};
+
+	static bool MatchesThingsFilter(const HThingsTreeDraw& Tree, const std::string& Text)
+	{
+		return ToLowerCopy(Text).find(Tree.LowerFilter) != std::string::npos;
+	}
+
+	static bool IsThingVisible(const HThingsTreeDraw& Tree, const AThing* Thing)
+	{
+		if (Tree.LowerFilter.empty() || MatchesThingsFilter(Tree, Thing->Name))
+			return true;
+		return std::any_of(Thing->Children.begin(), Thing->Children.end(), [&Tree](const AThing* Child) { return IsThingVisible(Tree, Child); });
+	}
+
+	static bool IsFolderVisible(const HThingsTreeDraw& Tree, const HThingFolder& Folder)
+	{
+		if (Tree.LowerFilter.empty() || MatchesThingsFilter(Tree, Folder.Path))
+			return true;
+		return std::any_of(Folder.Folders.begin(), Folder.Folders.end(), [&Tree](const HThingFolder& Sub) { return IsFolderVisible(Tree, Sub); })
+			|| std::any_of(Folder.Things.begin(), Folder.Things.end(), [&Tree](const AThing* Thing) { return IsThingVisible(Tree, Thing); });
+	}
+
+	static void DrawThingFolderContents(HThingsTreeDraw& Tree, const HThingFolder& Folder, bool bTopList, bool bShowAll);
+
+	// For rows whose press may start a drag: true on the release of a press on the last item (the
+	// row RowKey names) that did not drag, so that dragging keeps the selection.
+	static bool IsRowClickReleased(HLevelEditorState& Level, const std::string& RowKey)
+	{
+		if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
+			Level.PressedRow = RowKey;
+		if (!ImGui::IsMouseReleased(ImGuiMouseButton_Left) || Level.PressedRow != RowKey)
+			return false;
+		Level.PressedRow.clear();
+		return ImGui::IsItemHovered() && !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left);
+	}
+
+	static void DrawThingList(HThingsTreeDraw& Tree, const std::vector<AThing*>& Things, bool bTopList, bool bShowAll)
+	{
+		const HThingFolder Root = BuildThingFolders(Things, bTopList && Tree.Document != nullptr ? &Tree.Document->Folders : nullptr);
+		DrawThingFolderContents(Tree, Root, bTopList, bShowAll);
+	}
+
+	static void DrawThingFolderContextMenu(HThingsTreeDraw& Tree, const std::string& Path)
+	{
+		if (!BeginThingsContextMenu("FolderContext"))
+			return;
+
+		if (Editor::MenuItem(ICON_FOLDER_PLUS, "New Folder Inside"))
+			CreateFolder(Tree.Level, Tree.World, Path);
+		if (Editor::MenuItem(ICON_PEN, "Rename..."))
+			RequestFolderRename(Tree.Level, Path);
+		ImGui::Separator();
+		if (Editor::MenuItem(ICON_TRASH, "Delete Folder"))
+			PushFolderStep(Tree.Level, Tree.World, [&](HLevel& Document) { return DeleteThingFolder(Tree.World, Document, Path); });
+		Editor::TextFaint("Its things move up a level");
+		EndThingsContextMenu();
+	}
+
+	static void DrawThingFolderRow(HThingsTreeDraw& Tree, const HThingFolder& Folder, bool bTopList, bool bShowAll)
+	{
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		ImGui::PushID(Folder.Path.c_str());
+
+		// Open state: saved in the level for its own folders, but searching opens what it shows.
+		const bool bSaved = bTopList && Tree.Document != nullptr;
+		const bool bSavedOpen = bSaved && std::find(Tree.Document->OpenFolders.begin(), Tree.Document->OpenFolders.end(), Folder.Path) != Tree.Document->OpenFolders.end();
+		if (!Tree.LowerFilter.empty())
+			ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+		else if (bSaved)
+			ImGui::SetNextItemOpen(bSavedOpen, ImGuiCond_Always);
+
+		const ImGuiTreeNodeFlags Flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick | ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_SpanAvailWidth;
+		const bool bOpen = ImGui::TreeNodeEx("##folder", Flags, "%s", "");
+		if (bSaved && Tree.LowerFilter.empty() && bOpen != bSavedOpen)
+			SetThingFolderOpen(*Tree.Document, Folder.Path, bOpen);
+		if (bTopList && IsRowClickReleased(Tree.Level, "folder:" + Folder.Path))
+			Tree.ClickedFolder = Folder.Path;
+
+		const ImVec2 Min = ImGui::GetItemRectMin();
+		const ImVec2 Max = ImGui::GetItemRectMax();
+		float X = Min.x + ImGui::GetTreeNodeToLabelSpacing();
+		const float Y = IM_TRUNC((Min.y + Max.y - ImGui::GetFontSize()) * 0.5f);
+		ImDrawList* Draw = ImGui::GetWindowDrawList();
+		const char* Icon = bOpen ? ICON_FOLDER_OPEN : ICON_FOLDER;
+		Draw->AddText(ImVec2(X, Y), ImGui::GetColorU32(DebugUI::Srgb(0xC9A55A)), Icon);
+		X += ImGui::CalcTextSize(Icon).x + 6.0f;
+		const std::string CountText = std::to_string(Folder.Count);
+		const float CountX = Max.x - ImGui::CalcTextSize(CountText.c_str()).x - ImGui::GetStyle().FramePadding.x;
+		Draw->PushClipRect(Min, ImVec2(CountX - 4.0f, Max.y), true);
+		Draw->AddText(ImVec2(X, Y), ImGui::GetColorU32(bTopList ? Theme.Text : Theme.TextDim), Folder.Label.c_str());
+		Draw->PopClipRect();
+		Draw->AddText(ImVec2(CountX, Y), ImGui::GetColorU32(Theme.TextFaint), CountText.c_str());
+
+		if (bTopList)
+		{
+			if (ImGui::BeginDragDropSource())
+			{
+				Tree.Level.DraggedFolder = Folder.Path;
+				const int Unused = 0;
+				ImGui::SetDragDropPayload(ThingFolderPayload, &Unused, sizeof(Unused));
+				ImGui::Text("%s %s", ICON_FOLDER, Folder.Label.c_str());
+				ImGui::EndDragDropSource();
+			}
+			AcceptFolderDrop(Tree.Level, Folder.Path);
+			DrawThingFolderContextMenu(Tree, Folder.Path);
+		}
+
+		if (bOpen)
+		{
+			DrawThingFolderContents(Tree, Folder, bTopList, bShowAll || (!Tree.LowerFilter.empty() && MatchesThingsFilter(Tree, Folder.Path)));
+			ImGui::TreePop();
+		}
+		ImGui::PopID();
+	}
+
+	static void DrawThingTreeRow(HThingsTreeDraw& Tree, AThing* Thing, bool bTopList, bool bShowAll)
+	{
+		Tree.VisibleOrder.push_back(Thing);
+
+		const bool bHasChildren = std::any_of(Thing->Children.begin(), Thing->Children.end(), [&](const AThing* Child) { return bShowAll || IsThingVisible(Tree, Child); });
+		ImGuiTreeNodeFlags Flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick;
+		if (!bHasChildren)
+			Flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+		if (!Tree.LowerFilter.empty() && bHasChildren)
+			ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+
+		const bool bOpen = DrawThingRow(Tree.Level, Thing, Flags);
+		// A plain press on a selected thing may start dragging the whole selection, so it selects
+		// only that thing on release instead.
+		const ImGuiIO& IO = ImGui::GetIO();
+		if (Tree.Level.IsThingSelected(Thing) && !IO.KeyCtrl && !IO.KeyShift)
+		{
+			if (IsRowClickReleased(Tree.Level, "thing:" + std::to_string((u64)Thing->Guid)))
+				Tree.ClickedThing = Thing;
+		}
+		else if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
+		{
+			Tree.ClickedThing = Thing;
+		}
+		BeginThingDrag(Tree.Level, Thing);
+		AcceptThingRowDrop(Tree.Level, Tree.World, Thing);
+		ImGui::PushID((void*)Thing);
+		DrawThingContextMenu(Tree.Level, Tree.World, Thing);
+		ImGui::PopID();
+
+		if (bHasChildren && bOpen)
+		{
+			DrawThingList(Tree, Thing->Children, false, bShowAll);
+			ImGui::TreePop();
+		}
+	}
+
+	static void DrawThingFolderContents(HThingsTreeDraw& Tree, const HThingFolder& Folder, bool bTopList, bool bShowAll)
+	{
+		for (const HThingFolder& Sub : Folder.Folders)
+		{
+			if (bShowAll || IsFolderVisible(Tree, Sub))
+				DrawThingFolderRow(Tree, Sub, bTopList, bShowAll);
+		}
+		for (AThing* Thing : Folder.Things)
+		{
+			if (bShowAll || IsThingVisible(Tree, Thing))
+				DrawThingTreeRow(Tree, Thing, bTopList, bShowAll);
+		}
+	}
+
+	// Click: select the folder's things. Ctrl+click: add them.
+	static void ApplyFolderClick(HLevelEditorState& Level, EngineWorld& World, const std::string& Path)
+	{
+		if (!ImGui::GetIO().KeyCtrl)
+			Level.ClearSelectedThing();
+		for (AThing* Thing : GetThingsInFolder(World, Path))
+			Level.AddSelectedThing(Thing);
+	}
+
+	static void DrawRenameFolderPopup(HLevelEditorState& Level, EngineWorld& World)
+	{
+		if (Level.bRenameFolderRequested)
+		{
+			ImGui::OpenPopup("RenameFolderPopup");
+			Level.bRenameFolderRequested = false;
+		}
+		if (!ImGui::BeginPopup("RenameFolderPopup"))
+			return;
+
+		Editor::MenuSection("Rename Folder");
+		if (ImGui::IsWindowAppearing())
+			ImGui::SetKeyboardFocusHere();
+		ImGui::SetNextItemWidth(220.0f);
+		const bool bEnter = ImGui::InputText("##FolderName", &Level.RenameFolderText, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+		Editor::TextFaint("Use / to nest it: Lights/Ceiling");
+		if (bEnter)
+		{
+			PushFolderStep(Level, World, [&](HLevel& Document) { return RenameThingFolder(World, Document, Level.RenameFolderPath, Level.RenameFolderText); });
+			ImGui::CloseCurrentPopup();
+		}
+		ImGui::EndPopup();
 	}
 
 	static void DrawThingsOutliner(EngineWorld& World, HEditorState& EditorState, HLevelEditorState& Level)
@@ -1502,53 +1969,41 @@ namespace Columbus
 			DrawCreateThingPopup(World, Level);
 
 			const float FooterHeight = ImGui::GetTextLineHeightWithSpacing() + Style.ItemSpacing.y;
+			GThingsMenuSpacing = Style.ItemSpacing;
 			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(Style.ItemSpacing.x, 1.0f));
 			ImGui::BeginChild("things_list", ImVec2(0, -FooterHeight), ImGuiChildFlags_None);
 
-			AThing* ClickedThing = nullptr;
-			std::vector<AThing*> VisibleOrder;
-			if (Level.ThingsFilter.empty())
+			HThingsTreeDraw Tree{ World, Level, GCurrentLevelDocument, ToLowerCopy(Level.ThingsFilter) };
+			std::vector<AThing*> TopThings;
+			for (AThing* Thing : World.AllThings)
 			{
-				// Start from parents and go down recursively
-				for (int i = 0; i < World.AllThings.Size(); i++)
-				{
-					AThing* Thing = World.AllThings.Data()[i];
-					if (Thing->Parent == nullptr)
-					{
-						AThing* Clicked = DrawThingRecursiveOutliner(World, Level, Thing, VisibleOrder);
-						if (Clicked)
-							ClickedThing = Clicked;
-					}
-				}
+				if (Thing->Parent == nullptr)
+					TopThings.push_back(Thing);
 			}
-			else
+			DrawThingList(Tree, TopThings, true, false);
+			if (!Level.ThingsFilter.empty() && Tree.VisibleOrder.empty() && !Tree.ClickedFolder)
+				Editor::TextFaint("No things match \"%s\"", Level.ThingsFilter.c_str());
+
+			// The space below the rows: drop here to move to the top level, right-click for a new folder.
+			const float SpaceHeight = std::max(ImGui::GetContentRegionAvail().y, ImGui::GetFrameHeight());
+			ImGui::InvisibleButton("##things_space", ImVec2(std::max(ImGui::GetContentRegionAvail().x, 1.0f), SpaceHeight));
+			AcceptFolderDrop(Level, std::string());
+			if (BeginThingsContextMenu("ThingsSpaceContext"))
 			{
-				// A flat list of the matches
-				std::string LowerFilter = Level.ThingsFilter;
-				for (char& C : LowerFilter)
-					C = (char)tolower((unsigned char)C);
-				for (int i = 0; i < World.AllThings.Size(); i++)
-				{
-					AThing* Thing = World.AllThings.Data()[i];
-					if (!ThingMatchesFilter(Thing, LowerFilter))
-						continue;
-					VisibleOrder.push_back(Thing);
-					DrawThingRow(Level, Thing, ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen);
-					if (ImGui::IsItemClicked())
-						ClickedThing = Thing;
-					ImGui::PushID((void*)Thing);
-					DrawThingContextMenu(Level, World, Thing);
-					ImGui::PopID();
-				}
-				if (VisibleOrder.empty())
-					Editor::TextFaint("No things match \"%s\"", Level.ThingsFilter.c_str());
+				if (Editor::MenuItem(ICON_FOLDER_PLUS, "New Folder"))
+					CreateFolder(Level, World, std::string());
+				EndThingsContextMenu();
 			}
 
-			if (ClickedThing)
-				ApplyOutlinerClick(Level, World, ClickedThing, VisibleOrder);
+			if (Tree.ClickedThing)
+				ApplyOutlinerClick(Level, World, Tree.ClickedThing, Tree.VisibleOrder);
+			else if (Tree.ClickedFolder)
+				ApplyFolderClick(Level, World, *Tree.ClickedFolder);
+			ApplyPendingFolderDrop(Level, World);
 
 			ImGui::EndChild();
 			ImGui::PopStyleVar();
+			DrawRenameFolderPopup(Level, World);
 
 			if (Level.Selection.empty())
 				Editor::TextFaint("%d things", World.AllThings.Size());
@@ -1584,6 +2039,18 @@ namespace Columbus
 				ImGui::PopFont();
 				Editor::TextFaint("%s  #%llu", Thing->GetTypeVirtual()->Name, (unsigned long long)(u64)Thing->Guid);
 				ImGui::EndGroup();
+				AThing* SelectParent = nullptr; // once the panel is drawn: its edits are for this thing
+				if (Thing->Parent != nullptr)
+				{
+					Editor::TextFaint(ICON_LINK " Attached to");
+					ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+					ImGui::PushID("ParentLink");
+					if (ImGui::TextLink(Thing->Parent->GetShortName().c_str()))
+						SelectParent = Thing->Parent;
+					ImGui::PopID();
+					if (ImGui::IsItemHovered())
+						ImGui::SetTooltip("Select %s", Thing->Parent->Name.c_str());
+				}
 				if (Level.Selection.size() > 1)
 				{
 					ImGui::PushStyleColor(ImGuiCol_Text, Theme.AccentHover);
@@ -1624,6 +2091,8 @@ namespace Columbus
 					GPUReflectionCapture* RuntimeCapture = World.SceneGPU->ReflectionCaptures.Get(Capture->ReflectionCaptureHandle);
 					ImGui::TextDisabled(RuntimeCapture && RuntimeCapture->Radiance ? "Baked" : "Not baked");
 				}
+				if (SelectParent != nullptr)
+					Level.SetSelectedThing(SelectParent);
 			}
 			else
 			{
@@ -2295,6 +2764,11 @@ namespace Columbus
 		Duplicate.Icon = ICON_LAYERS;
 		Duplicate.CanExecute = CanEditSelection;
 		Actions.push_back(std::move(Duplicate));
+
+		HEditorAction MoveToFolder = MakeLevelAction(State, "Edit", "Move to New Folder", { { SDLK_g, ShortcutCtrl } }, MoveSelectionToNewFolder);
+		MoveToFolder.Icon = ICON_FOLDER_PLUS;
+		MoveToFolder.CanExecute = CanEditSelection;
+		Actions.push_back(std::move(MoveToFolder));
 
 		HEditorAction Delete = MakeLevelAction(State, "Edit", "Delete", { { SDLK_DELETE, 0 } }, [](HLevelEditorState& Level, EngineWorld& World) { DeleteSelectedThings(Level, World); });
 		Delete.Icon = ICON_TRASH;

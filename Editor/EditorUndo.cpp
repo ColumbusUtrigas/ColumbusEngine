@@ -192,15 +192,30 @@ namespace Columbus
 		return StateType;
 	}
 
-	static void AddRecreatedThing(EngineWorld& World, const std::string& State)
+	// Attaches the thing to the parent its state names, keeping Trans (the state's, relative to that
+	// parent). A parent that does not exist yet is left for ApplyLevelUndoStep, which attaches again
+	// once all of a step is applied: the things of a step come back in any order.
+	static void AttachToStateParent(EngineWorld& World, AThing* Thing, const std::string& State, bool bParentMustExist)
+	{
+		const u64 ParentGuid = EngineWorld::GetSerialisedThingParent(State);
+		AThing* Parent = ParentGuid != 0 ? World.FindThingByGuid(ParentGuid) : nullptr;
+		if (ParentGuid != 0 && Parent == nullptr && !bParentMustExist)
+			return;
+		if (Thing->Parent != Parent)
+			World.SetThingParent(Thing, Parent, false);
+	}
+
+	static AThing* AddRecreatedThing(EngineWorld& World, const std::string& State)
 	{
 		AThing* NewThing = World.DeserialiseThing(State);
 		if (NewThing == nullptr)
-			return;
+			return nullptr;
 
 		// As level loading and prefab placement add them: prefab instances resolve their own references.
 		const bool bPrefabInstance = Reflection::Cast<ALevelThing>(NewThing) != nullptr;
 		World.AddThing(NewThing, !bPrefabInstance, true);
+		AttachToStateParent(World, NewThing, State, false);
+		return NewThing;
 	}
 
 	void RestoreThingState(EngineWorld& World, u64 Guid, const std::optional<std::string>& State)
@@ -230,13 +245,27 @@ namespace Columbus
 		const Reflection::Struct* StateType = FindInPlaceStateType(Thing, Json);
 		if (StateType == nullptr)
 		{
+			// The things attached to it are not part of its state: they move to the new one.
+			std::vector<AThing*> Attached;
+			for (AThing* Child : Thing->Children)
+			{
+				if (!Child->bTransientThing)
+					Attached.push_back(Child);
+			}
+			for (AThing* Child : Attached)
+				World.SetThingParent(Child, nullptr, false);
+
 			World.DeleteThing(Thing->StableId);
-			AddRecreatedThing(World, *State);
+			AThing* NewThing = AddRecreatedThing(World, *State);
+			for (AThing* Child : Attached)
+				World.SetThingParent(Child, NewThing, false);
 			return;
 		}
 
 		Reflection_DeserialiseStructJson((char*)Thing, StateType, Json);
-		Thing->bTransformDirty = true;
+		Thing->MarkTransformDirty();
+		Thing->bRenderStateDirty = true;
+		AttachToStateParent(World, Thing, *State, false);
 		Thing->OnUiPropertyChange();
 	}
 
@@ -247,6 +276,7 @@ namespace Columbus
 	{
 		nlohmann::json Json;
 		Reflection_SerialiseStructJson((char*)&Level.Lightmaps, Reflection::FindStruct<HLightmapSettings>(), Json["Lightmaps"]);
+		Json["Folders"] = Level.Folders; // not OpenFolders: opening a folder is not an edit
 
 		if (Level.InstanceTemplate != nullptr)
 			Reflection_SerialiseStructJson((char*)Level.InstanceTemplate, Level.InstanceTemplate->GetTypeVirtual(), Json["InstanceTemplate"]);
@@ -298,6 +328,8 @@ namespace Columbus
 
 		Reflection_DeserialiseStructJson((char*)&Level.Lightmaps, Reflection::FindStruct<HLightmapSettings>(), Json["Lightmaps"]);
 		RestoreInstanceTemplate(World, Level, Json["InstanceTemplate"]);
+		if (Json.contains("Folders") && Json["Folders"].is_array())
+			Level.Folders = Json["Folders"].get<std::vector<std::string>>();
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -329,7 +361,300 @@ namespace Columbus
 				Apply(Change);
 		}
 
+		// Parents that came back after their children; one that is still missing leaves the thing at the top level.
+		for (const HUndoChange& Change : Step.Changes)
+		{
+			const std::optional<std::string>& State = bUndo ? Change.Before : Change.After;
+			AThing* Thing = Change.Key != LevelSettingsUndoKey && State ? World.FindThingByGuid(Change.Key) : nullptr;
+			if (Thing != nullptr)
+				AttachToStateParent(World, Thing, *State, true);
+		}
+
 		World.RefreshThingReferences();
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Level documents: thing folders
+
+	// Path with the folder Old (Path is in it) replaced by New: "A/B/C" from "A/B" to "D" is "D/C".
+	static std::string ReplaceFolderPrefix(const std::string& Path, const std::string& Old, const std::string& New)
+	{
+		const std::string Rest = Path.substr(Old.size()); // "" or "/..."
+		if (New.empty())
+			return Rest.empty() ? std::string() : Rest.substr(1);
+		return New + Rest;
+	}
+
+	static std::vector<AThing*> GetFolderableThings(EngineWorld& World)
+	{
+		std::vector<AThing*> Things;
+		for (AThing* Thing : World.AllThings)
+		{
+			if (Thing->Parent == nullptr && !Thing->bTransientThing)
+				Things.push_back(Thing);
+		}
+		return Things;
+	}
+
+	std::vector<AThing*> GetThingsInFolder(EngineWorld& World, const std::string& Folder)
+	{
+		std::vector<AThing*> Things;
+		for (AThing* Thing : GetFolderableThings(World))
+		{
+			if (IsThingPathInFolder(GetThingFolder(Thing->Name), Folder))
+				Things.push_back(Thing);
+		}
+		return Things;
+	}
+
+	static bool ThingFolderExists(EngineWorld& World, const HLevel& Level, const std::string& Path)
+	{
+		for (const std::string& Kept : Level.Folders)
+		{
+			if (IsThingPathInFolder(NormaliseThingPath(Kept), Path))
+				return true;
+		}
+		return !GetThingsInFolder(World, Path).empty();
+	}
+
+	static std::string MakeUniqueThingFolderPath(EngineWorld& World, const HLevel& Level, const std::string& Parent, const std::string& Label)
+	{
+		std::string Path = JoinThingPath(Parent, Label);
+		for (int Index = 1; ThingFolderExists(World, Level, Path); Index++)
+			Path = JoinThingPath(Parent, Label + " (" + std::to_string(Index) + ")");
+		return Path;
+	}
+
+	void SetThingFolderOpen(HLevel& Level, const std::string& Path, bool bOpen)
+	{
+		const auto It = std::find(Level.OpenFolders.begin(), Level.OpenFolders.end(), Path);
+		if (bOpen && It == Level.OpenFolders.end())
+			Level.OpenFolders.push_back(Path);
+		else if (!bOpen && It != Level.OpenFolders.end())
+			Level.OpenFolders.erase(It);
+	}
+
+	void RevealThingFolder(HLevel& Level, const std::string& Path)
+	{
+		for (std::string Folder = Path; !Folder.empty(); Folder = GetThingFolder(Folder))
+			SetThingFolderOpen(Level, Folder, true);
+	}
+
+	// A step of Edit, which renames some of Things and may change the kept folders.
+	template <typename TEdit>
+	static HUndoTransaction MakeFolderStep(EngineWorld& World, HLevel& Level, std::string Name, const std::vector<AThing*>& Things, TEdit&& Edit)
+	{
+		HUndoTransaction Step{ std::move(Name), {} };
+		Step.Changes.push_back({ LevelSettingsUndoKey, CaptureLevelSettingsState(Level), std::nullopt });
+		for (AThing* Thing : Things)
+			Step.Changes.push_back({ (u64)Thing->Guid, CaptureThingState(World, Thing->Guid), std::nullopt });
+
+		Edit();
+
+		for (HUndoChange& Change : Step.Changes)
+			Change.After = Change.Key == LevelSettingsUndoKey ? CaptureLevelSettingsState(Level) : CaptureThingState(World, Change.Key);
+		return Step;
+	}
+
+	// Moves folder Old, with what is in it, to New; New may be a folder already (they merge).
+	static HUndoTransaction MoveFolderPath(EngineWorld& World, HLevel& Level, const std::string& Old, const std::string& New, std::string StepName)
+	{
+		if (Old.empty() || New.empty() || Old == New || IsThingPathInFolder(New, Old))
+			return {};
+
+		const std::vector<AThing*> Things = GetThingsInFolder(World, Old);
+		return MakeFolderStep(World, Level, std::move(StepName), Things, [&]()
+		{
+			for (AThing* Thing : Things)
+				Thing->Name = JoinThingPath(ReplaceFolderPrefix(GetThingFolder(Thing->Name), Old, New), Thing->GetShortName());
+
+			for (std::vector<std::string>* List : { &Level.Folders, &Level.OpenFolders })
+			{
+				std::vector<std::string> Moved;
+				for (const std::string& Entry : *List)
+				{
+					std::string Path = NormaliseThingPath(Entry);
+					if (IsThingPathInFolder(Path, Old))
+						Path = ReplaceFolderPrefix(Path, Old, New);
+					if (!Path.empty() && std::find(Moved.begin(), Moved.end(), Path) == Moved.end())
+						Moved.push_back(Path);
+				}
+				*List = std::move(Moved);
+			}
+			if (std::find(Level.Folders.begin(), Level.Folders.end(), New) == Level.Folders.end())
+				Level.Folders.push_back(New);
+			RevealThingFolder(Level, GetThingFolder(New));
+		});
+	}
+
+	HUndoTransaction CreateThingFolder(EngineWorld& World, HLevel& Level, const std::string& Parent, std::string& OutPath)
+	{
+		OutPath = MakeUniqueThingFolderPath(World, Level, Parent, "New Folder");
+		return MakeFolderStep(World, Level, "New Folder", {}, [&]()
+		{
+			Level.Folders.push_back(OutPath);
+			RevealThingFolder(Level, Parent);
+		});
+	}
+
+	HUndoTransaction RenameThingFolder(EngineWorld& World, HLevel& Level, const std::string& Path, const std::string& NewName)
+	{
+		const std::string Name = NormaliseThingPath(NewName);
+		if (Name.empty())
+			return {};
+		return MoveFolderPath(World, Level, Path, JoinThingPath(GetThingFolder(Path), Name), "Rename Folder " + GetThingShortName(Path));
+	}
+
+	HUndoTransaction MoveThingFolder(EngineWorld& World, HLevel& Level, const std::string& Path, const std::string& Target)
+	{
+		return MoveFolderPath(World, Level, Path, JoinThingPath(Target, GetThingShortName(Path)), "Move Folder " + GetThingShortName(Path));
+	}
+
+	HUndoTransaction DeleteThingFolder(EngineWorld& World, HLevel& Level, const std::string& Path)
+	{
+		if (Path.empty())
+			return {};
+
+		const std::vector<AThing*> Things = GetThingsInFolder(World, Path);
+		const std::string Parent = GetThingFolder(Path);
+		return MakeFolderStep(World, Level, "Delete Folder " + GetThingShortName(Path), Things, [&]()
+		{
+			for (AThing* Thing : Things)
+				Thing->Name = JoinThingPath(ReplaceFolderPrefix(GetThingFolder(Thing->Name), Path, Parent), Thing->GetShortName());
+
+			for (std::vector<std::string>* List : { &Level.Folders, &Level.OpenFolders })
+			{
+				std::vector<std::string> Kept;
+				for (const std::string& Entry : *List)
+				{
+					const std::string Normalised = NormaliseThingPath(Entry);
+					if (Normalised == Path)
+						continue;
+					const std::string Moved = IsThingPathInFolder(Normalised, Path) ? ReplaceFolderPrefix(Normalised, Path, Parent) : Normalised;
+					if (!Moved.empty() && std::find(Kept.begin(), Kept.end(), Moved) == Kept.end())
+						Kept.push_back(Moved);
+				}
+				*List = std::move(Kept);
+			}
+		});
+	}
+
+	HUndoTransaction MoveThingsToFolder(EngineWorld& World, HLevel& Level, const std::vector<AThing*>& Things, const std::string& Folder)
+	{
+		std::vector<AThing*> Moved;
+		for (AThing* Thing : GetHierarchyRoots(Things))
+		{
+			if (!Thing->bTransientThing && (Thing->Parent != nullptr || GetThingFolder(Thing->Name) != Folder))
+				Moved.push_back(Thing);
+		}
+		if (Moved.empty())
+			return {};
+
+		const std::string Where = Folder.empty() ? std::string("Top Level") : GetThingShortName(Folder);
+		std::string StepName = Moved.size() == 1 ? "Move " + Moved[0]->GetShortName() + " to " + Where : "Move " + std::to_string(Moved.size()) + " Things to " + Where;
+		return MakeFolderStep(World, Level, std::move(StepName), Moved, [&]()
+		{
+			for (AThing* Thing : Moved)
+			{
+				World.SetThingParent(Thing, nullptr);
+				Thing->Name = JoinThingPath(Folder, Thing->GetShortName());
+			}
+			RevealThingFolder(Level, Folder);
+		});
+	}
+
+	HUndoTransaction MoveThingsToNewFolder(EngineWorld& World, HLevel& Level, const std::vector<AThing*>& Things, std::string& OutPath)
+	{
+		std::vector<AThing*> Moved;
+		for (AThing* Thing : GetHierarchyRoots(Things))
+		{
+			if (!Thing->bTransientThing)
+				Moved.push_back(Thing);
+		}
+		if (Moved.empty())
+			return {};
+
+		// Beside the last thing; a child's top-level thing is where it is in the folders.
+		const AThing* Beside = Moved.back();
+		while (Beside->Parent != nullptr)
+			Beside = Beside->Parent;
+		OutPath = MakeUniqueThingFolderPath(World, Level, GetThingFolder(Beside->Name), "New Folder");
+		return MakeFolderStep(World, Level, "Move to New Folder", Moved, [&]()
+		{
+			Level.Folders.push_back(OutPath);
+			for (AThing* Thing : Moved)
+			{
+				World.SetThingParent(Thing, nullptr);
+				Thing->Name = JoinThingPath(OutPath, Thing->GetShortName());
+			}
+			RevealThingFolder(Level, OutPath);
+		});
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Level documents: thing hierarchy
+
+	std::vector<AThing*> GetHierarchyRoots(const std::vector<AThing*>& Things)
+	{
+		std::vector<AThing*> Roots;
+		for (AThing* Thing : Things)
+		{
+			const bool bBelowAnother = std::any_of(Things.begin(), Things.end(), [Thing](const AThing* Other) { return Thing->IsChildOf(Other); });
+			if (!bBelowAnother && std::find(Roots.begin(), Roots.end(), Thing) == Roots.end())
+				Roots.push_back(Thing);
+		}
+		return Roots;
+	}
+
+	std::vector<AThing*> GetSavedSubtrees(const std::vector<AThing*>& Things)
+	{
+		std::vector<AThing*> Result;
+		auto Add = [&Result](auto&& Self, AThing* Thing) -> void
+		{
+			if (Thing->bTransientThing)
+				return; // a prefab's things come with their instance; nothing saved is attached below them
+			Result.push_back(Thing);
+			for (AThing* Child : Thing->Children)
+				Self(Self, Child);
+		};
+		for (AThing* Root : GetHierarchyRoots(Things))
+			Add(Add, Root);
+		return Result;
+	}
+
+	bool CanAttachThing(const AThing* Thing, const AThing* NewParent)
+	{
+		if (Thing->bTransientThing || Thing->Parent == NewParent)
+			return false;
+		if (NewParent == nullptr)
+			return true;
+		return !NewParent->bTransientThing && NewParent != Thing && !NewParent->IsChildOf(Thing) && NewParent->World == Thing->World;
+	}
+
+	HUndoTransaction AttachThings(EngineWorld& World, HLevel& Level, const std::vector<AThing*>& Things, AThing* NewParent)
+	{
+		std::vector<AThing*> Moved;
+		for (AThing* Thing : GetHierarchyRoots(Things))
+		{
+			if (CanAttachThing(Thing, NewParent))
+				Moved.push_back(Thing);
+		}
+		if (Moved.empty())
+			return {};
+
+		const std::string Where = NewParent != nullptr ? NewParent->GetShortName() : std::string("Top Level");
+		std::string StepName = Moved.size() == 1 ? "Attach " + Moved[0]->GetShortName() + " to " + Where : "Attach " + std::to_string(Moved.size()) + " Things to " + Where;
+		if (NewParent == nullptr)
+			StepName = Moved.size() == 1 ? "Detach " + Moved[0]->GetShortName() : "Detach " + std::to_string(Moved.size()) + " Things";
+		return MakeFolderStep(World, Level, std::move(StepName), Moved, [&]()
+		{
+			for (AThing* Thing : Moved)
+			{
+				World.SetThingParent(Thing, NewParent);
+				if (NewParent != nullptr)
+					Thing->Name = Thing->GetShortName(); // folders are for top-level things
+			}
+		});
 	}
 
 }

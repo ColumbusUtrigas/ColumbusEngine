@@ -22,6 +22,8 @@
 #include "Common/Model/Model.h"
 #include <Core/Guid.h>
 #include <span>
+#include <string>
+#include <string_view>
 
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_SceneTextures);
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_SceneMeshes);
@@ -40,6 +42,25 @@ namespace Columbus
 
 	struct EngineWorld;
 
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Thing folders
+
+	// The editor groups things into folders by name: "Lighting/Ceiling/Lamp 3" is "Lamp 3" in the
+	// folder "Lighting/Ceiling". Folders exist only in names (and in HLevel::Folders while empty);
+	// nothing at runtime looks a thing up by name. Reading a name is tolerant: spaces around a
+	// segment and empty segments ("A//B", "/A") are ignored.
+
+	// The folder path of a thing name, normalised; empty at the root.
+	std::string GetThingFolder(std::string_view Name);
+	// The last segment of a thing name, trimmed.
+	std::string GetThingShortName(std::string_view Name);
+	// A normalised path or name: segments trimmed, empty ones dropped.
+	std::string NormaliseThingPath(std::string_view Path);
+	// Folder + "/" + short name, or the short name at the root.
+	std::string JoinThingPath(std::string_view Folder, std::string_view ShortName);
+	// Whether Path is Folder or inside it (both normalised); everything is inside the root "".
+	bool IsThingPathInFolder(std::string_view Path, std::string_view Folder);
+
 	struct AThing
 	{
 		CREFLECT_BODY_STRUCT_VIRTUAL(AThing);
@@ -54,6 +75,9 @@ namespace Columbus
 		std::string Name;
 		HGuid Guid;
 
+		// Hierarchy: Trans is relative to Parent. Change it with EngineWorld::SetThingParent, which
+		// keeps both sides in step. A level saves each thing's parent GUID ("1_Parent"), never
+		// the children, which loading rebuilds in level order.
 		AThing* Parent = nullptr;
 		std::vector<AThing*> Children;
 
@@ -70,9 +94,18 @@ namespace Columbus
 
 		// Common functional definition
 
+		// The name without its folder.
+		std::string GetShortName() const { return GetThingShortName(Name); }
+
+		// Sets Trans so that the thing ends up there; also marks its render state dirty.
 		void SetWorldTransform(const Transform& WorldTransform);
 		const Transform& GetWorldTransform();
 		bool IsOwnedByNestedLevel() const;
+		// Whether Ancestor is above the thing (its parent, or that one's, and so on).
+		bool IsChildOf(const AThing* Ancestor) const;
+		// Call after changing Trans directly: the world transforms of the thing and all below it are
+		// recomputed when next asked for.
+		void MarkTransformDirty();
 
 		virtual void OnLoad();
 
@@ -87,7 +120,6 @@ namespace Columbus
 		virtual void OnUiPropertyChange();
 
 	private:
-		void MarkTransformDirty();
 		void UpdateWorldTransform();
 	};
 
@@ -318,8 +350,20 @@ namespace Columbus
 		ALevelThing* InstanceTemplate = nullptr;
 		std::vector<AThing*> Things;
 
+		// Folders of the Things panel (see GetThingFolder). Folders are their things' names; this
+		// keeps the ones made in the editor, so that they last while empty.
+		std::vector<std::string> Folders;
+		// The folders open in the Things panel. Editor view state: saved with the level, but not
+		// an undo step or an unsaved change.
+		// TODO: move to the per-user editor state once there is one; it is not level data.
+		std::vector<std::string> OpenFolders;
+
 		~HLevel();
 	};
+
+	// Writes a level file: Metadata's saved fields (with its instance template) and the things, each
+	// with its parent link. Shared by saving a world and by importing a level.
+	bool SaveLevelFile(const char* Path, const HLevel& Metadata, const std::vector<AThing*>& Things);
 
 	struct ALevelThing : public AThing
 	{
@@ -398,6 +442,13 @@ namespace Columbus
 		void ClearWorld();
 		void SaveWorldLevel(const char* Path, AssetRef<HLevelLightingData> LightingData = {}, const HLevel* SourceMetadata = nullptr);
 
+		// Attaches Thing to NewParent, or detaches it to the top level for null, keeping both sides'
+		// Parent and Children in step. bKeepWorldTransform: it stays where it is (Trans is recomputed);
+		// otherwise it keeps Trans and moves with its new parent. Its render state is marked dirty.
+		// False, with an error, when NewParent is Thing or below it, or in another world. Any thing can
+		// be attached at runtime; the editor keeps prefab children's structure as their prefab has it.
+		bool SetThingParent(AThing* Thing, AThing* NewParent, bool bKeepWorldTransform = true);
+
 		void AddLevel(HLevel* Level);
 		void RemoveLevel(HLevel* Level);
 
@@ -419,6 +470,10 @@ namespace Columbus
 		// As DeserialiseThing, for pasting and duplicating: the thing gets NewGuid, and references to
 		// things in GuidRemap (original GUID to copy GUID) point at those copies. Not added to the world.
 		AThing* DeserialiseThingCopy(const std::string& Text, HGuid NewGuid, const std::unordered_map<u64, u64>& GuidRemap);
+
+		// The parent GUID that SerialiseThing output holds; 0 for a thing at the top level. Deserialising
+		// does not attach a thing: its parent may not exist yet. Attach it once it does (SetThingParent).
+		static u64 GetSerialisedThingParent(const std::string& Text);
 
 		// Lighting
 		void ApplyLevelLightingData(AssetRef<HLevelLightingData> LightingData);

@@ -339,9 +339,13 @@ namespace Reflection
 		if (Obj == nullptr)
 			return nullptr;
 
+		// A virtual type gives the object's own type: it must be To or derive from it, so that a base
+		// object (a plain AThing) is never taken for a derived one. Otherwise only the pointer's type is
+		// known, and a cast down the hierarchy is trusted.
 		const Struct* From = FindStructTypeForObject(*Obj);
 		const Struct* To = FindStruct<std::remove_cv_t<T>>();
-		if (HasParentType(From, To) || HasParentType(To, From))
+		constexpr bool bKnowsObjectType = Reflection::FindTypeIsVirtual<std::remove_cv_t<U>>();
+		if (HasParentType(From, To) || (!bKnowsObjectType && HasParentType(To, From)))
 			return static_cast<T*>(Obj);
 		return nullptr;
 	}

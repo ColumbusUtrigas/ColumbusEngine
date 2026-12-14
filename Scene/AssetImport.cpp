@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iomanip>
 #include <span>
@@ -59,6 +60,13 @@ namespace Columbus::Assets
 		{
 			std::replace(Path.begin(), Path.end(), '\\', '/');
 			return Path;
+		}
+
+		// A '/' in a thing name would put it in a folder (GetThingFolder).
+		static std::string MakeImportedThingName(std::string Name)
+		{
+			std::replace(Name.begin(), Name.end(), '/', '_');
+			return Name;
 		}
 
 		static std::string SanitiseAssetName(std::string Name, const char* Fallback)
@@ -708,24 +716,6 @@ namespace Columbus::Assets
 		{
 			nlohmann::json Json;
 			Reflection_SerialiseStructJson(const_cast<Material&>(MaterialAsset), Json);
-			return SaveJsonToFile(Json, Path);
-		}
-
-		static bool SaveLevelAssetToFile(const HLevel& LevelAsset, const std::filesystem::path& Path)
-		{
-			nlohmann::json Json;
-			HLevel LevelMetadata;
-			Reflection_SerialiseStructJson(LevelMetadata, Json);
-			Json["things"] = nlohmann::json::array();
-
-			for (AThing* Thing : LevelAsset.Things)
-			{
-				nlohmann::json ThingJson;
-				Reflection_SerialiseStructJson<AThing>(*Thing, ThingJson);
-				ThingJson["1_Guid"] = (u64)Thing->Guid;
-				Json["things"].push_back(ThingJson);
-			}
-
 			return SaveJsonToFile(Json, Path);
 		}
 
@@ -1459,6 +1449,25 @@ namespace Columbus::Assets
 			ImportedMaterials[MaterialIndex] = MaterialRef;
 		}
 
+		// A mesh instance needs a material for each primitive: primitives without one in the glTF share an
+		// empty material, saved the first time one needs it.
+		AssetRef<Material> EmptyMaterial;
+		auto GetEmptyMaterial = [&]() -> AssetRef<Material>
+		{
+			if (EmptyMaterial.Path.empty())
+			{
+				const std::filesystem::path MaterialPath = MakeUniqueFilePath(OutputPaths.MaterialsDirectory, "Default", ".mat", UsedOutputPaths);
+				if (!SaveMaterialAssetToFile(Material(), MaterialPath))
+				{
+					Log::Error("[ImportLevel] Failed to save material asset %s", MaterialPath.string().c_str());
+					return {};
+				}
+				RecordImportedFile(Result, MaterialPath);
+				EmptyMaterial.Path = MakeRelativeAssetPath(MaterialPath);
+			}
+			return EmptyMaterial;
+		};
+
 		ImportProgress("Importing meshes...");
 		for (int MeshIndex = 0; MeshIndex < (int)Model.meshes.size(); MeshIndex++)
 		{
@@ -1500,6 +1509,10 @@ namespace Columbus::Assets
 
 				if (GltfPrimitive.material >= 0 && ImportedMaterials.contains(GltfPrimitive.material))
 					PrimitiveAsset.DefaultMaterial = ImportedMaterials[GltfPrimitive.material];
+				else
+					PrimitiveAsset.DefaultMaterial = GetEmptyMaterial();
+				if (PrimitiveAsset.DefaultMaterial.Path.empty())
+					return; // the empty material could not be saved
 
 				if (PrimitiveAsset.Name.empty() || PrimitiveAsset.Name.rfind("Primitive ", 0) == 0)
 				{
@@ -1532,54 +1545,120 @@ namespace Columbus::Assets
 		}
 
 		ImportProgress("Building and saving the level...");
-		HLevel LevelAsset;
-		std::vector<std::unique_ptr<AThing>> OwnedThings;
+
+		// The node tree as things: each node with a mesh or a light, and each node above one, becomes a
+		// thing with its local transform, under its parent node's thing. A node with neither (a group)
+		// is a plain thing; one with both is the mesh with the light under it. Nodes with nothing below
+		// them (skeleton joints, empty markers) are left out.
+		std::vector<bool> NodeHasContent(Model.nodes.size(), false);
 		for (int NodeIndex = 0; NodeIndex < (int)Model.nodes.size(); NodeIndex++)
 		{
 			const tinygltf::Node& Node = Model.nodes[NodeIndex];
-			Transform NodeTransform = WorldTransforms[NodeIndex];
-			NodeTransform.Update();
+			const bool bMesh = Node.mesh >= 0 && ImportedMeshes.contains(Node.mesh);
+			if (!bMesh && !Node.extensions.contains("KHR_lights_punctual"))
+				continue;
 
-			if (Node.extensions.contains("KHR_lights_punctual"))
+			// Marks the node and its ancestors; a cycle in a broken file stops at a marked node.
+			for (int Index = NodeIndex; Index >= 0 && !NodeHasContent[Index]; Index = ParentIndices[Index])
+				NodeHasContent[Index] = true;
+		}
+
+		HLevel LevelAsset;
+		std::vector<std::unique_ptr<AThing>> OwnedThings;
+		std::vector<AThing*> NodeThings(Model.nodes.size(), nullptr);
+
+		auto AddThing = [&](AThing* Thing, AThing* Parent)
+		{
+			OwnedThings.emplace_back(Thing);
+			LevelAsset.Things.push_back(Thing);
+			if (Parent != nullptr)
 			{
-				const int LightIndex = Node.extensions.at("KHR_lights_punctual").Get("light").GetNumberAsInt();
-				if (LightIndex >= 0 && LightIndex < (int)Model.lights.size())
-				{
-					const tinygltf::Light& GltfLight = Model.lights[LightIndex];
-					ALight* LightThing = new ALight();
-					OwnedThings.emplace_back(LightThing);
-					LightThing->Name = !Node.name.empty() ? Node.name : (!GltfLight.name.empty() ? GltfLight.name : ("Light_" + std::to_string(LightIndex)));
-					LightThing->Trans = NodeTransform;
-					LightThing->Type = GltfLight.type == "directional" ? LightType::Directional : LightType::Point;
-					if (GltfLight.type == "spot")
-						LightThing->Type = LightType::Spot;
-					LightThing->Colour = Vector3((float)GltfLight.color[0], (float)GltfLight.color[1], (float)GltfLight.color[2]);
-					LightThing->Range = GltfLight.range > 0.0 ? (float)GltfLight.range : 10.0f;
-					LightThing->Energy = GltfLight.intensity > 0.0 ? (float)GltfLight.intensity : 10.0f;
-					LightThing->Shadows = true;
-
-					if (GltfLight.type == "spot")
-					{
-						LightThing->InnerAngle = Math::Degrees((float)GltfLight.spot.innerConeAngle) * 2.0f;
-						LightThing->OuterAngle = Math::Degrees((float)GltfLight.spot.outerConeAngle) * 2.0f;
-					}
-
-					LevelAsset.Things.push_back(LightThing);
-				}
+				Thing->Parent = Parent;
+				Parent->Children.push_back(Thing);
 			}
+		};
 
+		auto MakeLight = [&](const tinygltf::Node& Node) -> ALight*
+		{
+			if (!Node.extensions.contains("KHR_lights_punctual"))
+				return nullptr;
+
+			const int LightIndex = Node.extensions.at("KHR_lights_punctual").Get("light").GetNumberAsInt();
+			if (LightIndex < 0 || LightIndex >= (int)Model.lights.size())
+				return nullptr;
+
+			const tinygltf::Light& GltfLight = Model.lights[LightIndex];
+			ALight* LightThing = new ALight();
+			LightThing->Name = MakeImportedThingName(!Node.name.empty() ? Node.name : (!GltfLight.name.empty() ? GltfLight.name : ("Light_" + std::to_string(LightIndex))));
+			LightThing->Type = GltfLight.type == "directional" ? LightType::Directional : LightType::Point;
+			if (GltfLight.type == "spot")
+				LightThing->Type = LightType::Spot;
+			LightThing->Colour = Vector3((float)GltfLight.color[0], (float)GltfLight.color[1], (float)GltfLight.color[2]);
+			LightThing->Range = GltfLight.range > 0.0 ? (float)GltfLight.range : 10.0f;
+			LightThing->Energy = GltfLight.intensity > 0.0 ? (float)GltfLight.intensity : 10.0f;
+			LightThing->Shadows = true;
+
+			if (GltfLight.type == "spot")
+			{
+				LightThing->InnerAngle = Math::Degrees((float)GltfLight.spot.innerConeAngle) * 2.0f;
+				LightThing->OuterAngle = Math::Degrees((float)GltfLight.spot.outerConeAngle) * 2.0f;
+			}
+			return LightThing;
+		};
+
+		// Parents before children, so that the level file reads top-down.
+		std::vector<bool> NodeVisited(Model.nodes.size(), false);
+		std::function<void(int)> AddNode = [&](int NodeIndex)
+		{
+			if (NodeIndex < 0 || NodeIndex >= (int)Model.nodes.size() || NodeVisited[NodeIndex] || !NodeHasContent[NodeIndex])
+				return;
+			NodeVisited[NodeIndex] = true;
+
+			const tinygltf::Node& Node = Model.nodes[NodeIndex];
+			const int ParentNode = ParentIndices[NodeIndex];
+			AThing* Parent = ParentNode >= 0 ? NodeThings[ParentNode] : nullptr;
+			Transform LocalTransform = BuildNodeLocalTransform(Node);
+			LocalTransform.Update();
+
+			AThing* NodeThing = nullptr;
+			ALight* LightThing = MakeLight(Node);
 			if (Node.mesh >= 0 && ImportedMeshes.contains(Node.mesh))
 			{
 				AMeshInstance* MeshThing = new AMeshInstance();
-				OwnedThings.emplace_back(MeshThing);
-				MeshThing->Name = !Node.name.empty() ? Node.name : (!Model.meshes[Node.mesh].name.empty() ? Model.meshes[Node.mesh].name : ("Mesh_" + std::to_string(Node.mesh)));
-				MeshThing->Trans = NodeTransform;
+				MeshThing->Name = MakeImportedThingName(!Node.name.empty() ? Node.name : (!Model.meshes[Node.mesh].name.empty() ? Model.meshes[Node.mesh].name : ("Mesh_" + std::to_string(Node.mesh))));
 				MeshThing->Mesh = ImportedMeshes[Node.mesh];
-				LevelAsset.Things.push_back(MeshThing);
+				NodeThing = MeshThing;
 			}
+			else if (LightThing != nullptr)
+			{
+				NodeThing = LightThing;
+				LightThing = nullptr;
+			}
+			else
+			{
+				NodeThing = new AThing();
+				NodeThing->Name = MakeImportedThingName(MakeNodeName(Model, NodeIndex, "Node"));
+			}
+
+			NodeThing->Trans = LocalTransform;
+			AddThing(NodeThing, Parent);
+			NodeThings[NodeIndex] = NodeThing;
+			if (LightThing != nullptr)
+				AddThing(LightThing, NodeThing); // at the node: an identity transform under it
+
+			for (int ChildIndex : Node.children)
+				AddNode(ChildIndex);
+		};
+
+		for (int RootNode : RootNodes)
+			AddNode(RootNode);
+		for (int NodeIndex = 0; NodeIndex < (int)Model.nodes.size(); NodeIndex++)
+		{
+			if (ParentIndices[NodeIndex] < 0)
+				AddNode(NodeIndex);
 		}
 
-		if (!SaveLevelAssetToFile(LevelAsset, OutputPaths.LevelPath))
+		if (!SaveLevelFile(OutputPaths.LevelPath.string().c_str(), LevelAsset, LevelAsset.Things))
 		{
 			Log::Error("[ImportLevel] Failed to save level asset %s", OutputPaths.LevelPath.string().c_str());
 			return;

@@ -14,6 +14,7 @@
 
 namespace Columbus
 {
+	struct AThing;
 	struct EngineWorld;
 	struct HLevel;
 
@@ -113,7 +114,7 @@ namespace Columbus
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Level documents
 
-	// Key of the level's own settings (lightmap settings and prefab instance template). Thing GUIDs are never 0.
+	// Key of the level's own settings (lightmap settings, prefab instance template and kept folders). Thing GUIDs are never 0.
 	inline constexpr u64 LevelSettingsUndoKey = 0;
 
 	// A thing's state is what saving the level writes for it (EngineWorld::SerialiseThing); none when
@@ -130,5 +131,53 @@ namespace Columbus
 
 	// Applies one step of a level document's history: Before states to undo, After states to redo.
 	void ApplyLevelUndoStep(EngineWorld& World, HLevel& Level, const HUndoTransaction& Step, bool bUndo);
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Level documents: thing folders
+
+	// Folders are part of thing names (GetThingFolder); HLevel::Folders keeps the ones made in the
+	// editor so that they last while empty. Each edit below renames the level's saved top-level
+	// things (prefab children keep their prefab's names), edits the kept folders, opens what it moved
+	// into, and returns its step for the document's history (a step without changes is dropped).
+	// A folder's parent and label are GetThingFolder and GetThingShortName of its path.
+
+	// The saved top-level things in the folder or below it.
+	std::vector<AThing*> GetThingsInFolder(EngineWorld& World, const std::string& Folder);
+	// Open state in the Things panel. Reveal opens the folder and those it is in.
+	void SetThingFolderOpen(HLevel& Level, const std::string& Path, bool bOpen);
+	void RevealThingFolder(HLevel& Level, const std::string& Path);
+
+	// An empty kept folder in Parent, "New Folder" or "New Folder (N)"; OutPath receives its path.
+	HUndoTransaction CreateThingFolder(EngineWorld& World, HLevel& Level, const std::string& Parent, std::string& OutPath);
+	// A typed name may hold '/', as thing names do: "A/B" makes B inside A, in the folder's parent.
+	// Merges with a folder of the new path when there is one.
+	HUndoTransaction RenameThingFolder(EngineWorld& World, HLevel& Level, const std::string& Path, const std::string& NewName);
+	// Into Target ("" for the top level), keeping its name; never into itself.
+	HUndoTransaction MoveThingFolder(EngineWorld& World, HLevel& Level, const std::string& Path, const std::string& Target);
+	// The folder's contents move up into its parent folder; no thing is deleted.
+	HUndoTransaction DeleteThingFolder(EngineWorld& World, HLevel& Level, const std::string& Path);
+	HUndoTransaction MoveThingsToFolder(EngineWorld& World, HLevel& Level, const std::vector<AThing*>& Things, const std::string& Folder);
+	// A new folder in the last thing's folder, holding the things; OutPath receives its path.
+	HUndoTransaction MoveThingsToNewFolder(EngineWorld& World, HLevel& Level, const std::vector<AThing*>& Things, std::string& OutPath);
+	// Moving into a folder detaches attached things (folders are for top-level things), keeping where they are.
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Level documents: thing hierarchy
+
+	// A thing's saved state holds its parent link, so attaching is an edit of the attached things only;
+	// their children come along unchanged. The editor keeps prefabs as they are: their children
+	// (transient things) are never attached, detached or attached to. A whole prefab instance can be
+	// attached, and things can be attached to it.
+
+	// Things, without those below another of them, in order.
+	std::vector<AThing*> GetHierarchyRoots(const std::vector<AThing*>& Things);
+	// Things and all the saved things below them, each parent before its children: what deleting or
+	// copying them takes along.
+	std::vector<AThing*> GetSavedSubtrees(const std::vector<AThing*>& Things);
+	// Whether the editor lets Thing be attached to NewParent (or detached, for null).
+	bool CanAttachThing(const AThing* Thing, const AThing* NewParent);
+	// Attaches the things that can be (CanAttachThing) to NewParent, or detaches them to the top level for
+	// null (MoveThingsToFolder detaches into a folder), keeping where they are. Attached things lose their folder.
+	HUndoTransaction AttachThings(EngineWorld& World, HLevel& Level, const std::vector<AThing*>& Things, AThing* NewParent);
 
 }

@@ -6,6 +6,8 @@
 #include "Graphics/World.h"
 #include "Scene/Project.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <unordered_map>
@@ -542,6 +544,247 @@ TEST_CASE(EditorWorld, PrefabInstanceCopyHasItsOwnChildren)
 	CHECK_MSG(World.AllThings.Size() == 4 && CountTransientThings(World) == 2, "the copy instantiates the prefab's children again");
 	CHECK(Copy->Children.size() == 1 && Instance->Children.size() == 1 && Copy->Children[0] != Instance->Children[0]);
 	CHECK_MSG(Copy->Children[0]->Guid != Instance->Children[0]->Guid, "the copy's children have their own GUIDs");
+
+	World.ClearWorld();
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Thing folders
+
+TEST_CASE(Editor, ThingFolderNames)
+{
+	CHECK(GetThingFolder("Lighting/Ceiling/Lamp 3") == "Lighting/Ceiling");
+	CHECK(GetThingShortName("Lighting/Ceiling/Lamp 3") == "Lamp 3");
+	CHECK(GetThingFolder("Lamp") == "" && GetThingShortName("Lamp") == "Lamp");
+	CHECK_MSG(GetThingFolder(" /A// B /Lamp") == "A/B", "empty segments and spaces around segments are ignored");
+	CHECK(GetThingShortName("A/ Lamp ") == "Lamp");
+	CHECK(NormaliseThingPath("/A//B/") == "A/B");
+	CHECK(JoinThingPath("", "Lamp") == "Lamp" && JoinThingPath("A/B", "Lamp") == "A/B/Lamp");
+	CHECK(IsThingPathInFolder("A/B", "A") && IsThingPathInFolder("A", "A") && IsThingPathInFolder("A", ""));
+	CHECK_MSG(!IsThingPathInFolder("AB", "A"), "a folder is not inside another that only starts the same");
+}
+
+TEST_CASE(EditorWorld, ThingFolderEditsUndoRedo)
+{
+	EngineWorld& World = GetTestWorld();
+	World.ClearWorld();
+	HLevel Level;
+	Level.World = &World;
+	HUndoHistory History;
+
+	ALight* Lamp = AddTestLight(World, "Lighting/Ceiling/Lamp", 1.0f);
+	ALight* Desk = AddTestLight(World, "Lighting/Desk", 1.0f);
+	ALight* Chair = AddTestLight(World, "Chair", 1.0f);
+	Level.Folders = { "Lighting/Empty" };
+	Level.OpenFolders = { "Lighting", "Lighting/Ceiling" };
+
+	// rename: the folder and everything in it, kept and open folders included
+	REQUIRE(History.Push(RenameThingFolder(World, Level, "Lighting", "Lights")));
+	CHECK(Lamp->Name == "Lights/Ceiling/Lamp" && Desk->Name == "Lights/Desk" && Chair->Name == "Chair");
+	CHECK(std::find(Level.Folders.begin(), Level.Folders.end(), "Lights/Empty") != Level.Folders.end());
+	CHECK(std::find(Level.OpenFolders.begin(), Level.OpenFolders.end(), "Lights/Ceiling") != Level.OpenFolders.end());
+	CHECK(History.GetUndoName() == "Rename Folder Lighting");
+
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	CHECK_MSG(Lamp->Name == "Lighting/Ceiling/Lamp" && Desk->Name == "Lighting/Desk", "undo renames the things back");
+	CHECK_MSG(std::find(Level.Folders.begin(), Level.Folders.end(), "Lighting/Empty") != Level.Folders.end(), "and restores the kept folders");
+	REQUIRE(ApplyNextStep(History, World, Level, false));
+	CHECK(Lamp->Name == "Lights/Ceiling/Lamp");
+
+	// a typed name with '/' nests: "Lights" renamed "Office/Lights" goes inside Office
+	REQUIRE(History.Push(RenameThingFolder(World, Level, "Lights", "Office/Lights")));
+	CHECK(Desk->Name == "Office/Lights/Desk");
+
+	// moving things into a folder keeps their short names
+	REQUIRE(History.Push(MoveThingsToFolder(World, Level, { Chair, Desk }, "Office")));
+	CHECK(Chair->Name == "Office/Chair" && Desk->Name == "Office/Desk");
+	CHECK(History.GetUndoName() == "Move 2 Things to Office");
+	CHECK_MSG(MoveThingsToFolder(World, Level, { Chair }, "Office").Changes.empty(), "moving into the folder it is in changes nothing");
+
+	// a folder never moves into itself
+	CHECK(MoveThingFolder(World, Level, "Office", "Office/Lights").Changes.empty());
+	REQUIRE(History.Push(MoveThingFolder(World, Level, "Office/Lights", "")));
+	CHECK(Lamp->Name == "Lights/Ceiling/Lamp");
+
+	// deleting a folder moves its contents up and deletes no thing
+	const int ThingCount = World.AllThings.Size();
+	REQUIRE(History.Push(DeleteThingFolder(World, Level, "Lights")));
+	CHECK(Lamp->Name == "Ceiling/Lamp" && World.AllThings.Size() == ThingCount);
+	CHECK_MSG(std::find(Level.Folders.begin(), Level.Folders.end(), "Empty") != Level.Folders.end(), "kept folders inside move up too");
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	CHECK(Lamp->Name == "Lights/Ceiling/Lamp");
+
+	// new folders: empty and kept, named uniquely
+	std::string First, Second;
+	REQUIRE(History.Push(CreateThingFolder(World, Level, "Office", First)));
+	REQUIRE(History.Push(CreateThingFolder(World, Level, "Office", Second)));
+	CHECK(First == "Office/New Folder" && Second == "Office/New Folder (1)");
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	CHECK(std::find(Level.Folders.begin(), Level.Folders.end(), Second) == Level.Folders.end());
+
+	std::string Grouped;
+	REQUIRE(History.Push(MoveThingsToNewFolder(World, Level, { Chair }, Grouped)));
+	CHECK(Grouped == "Office/New Folder (1)" && Chair->Name == "Office/New Folder (1)/Chair");
+
+	World.ClearWorld();
+}
+
+TEST_CASE(EditorWorld, ThingFoldersSaveWithLevel)
+{
+	EngineWorld& World = GetTestWorld();
+	World.ClearWorld();
+	const std::filesystem::path Directory = std::filesystem::path(GCurrentProject->DataPath) / "UndoTests";
+	std::filesystem::create_directories(Directory);
+	const std::string Path = (Directory / "folders.clvl").string();
+
+	HLevel Source;
+	Source.Folders = { "Lighting/Empty", "Props" };
+	Source.OpenFolders = { "Lighting" };
+	AddTestLight(World, "Lighting/Lamp", 1.0f);
+	World.SaveWorldLevel(Path.c_str(), {}, &Source);
+	World.ClearWorld();
+
+	HLevel* Loaded = World.LoadLevelCLVL(Path.c_str());
+	REQUIRE(Loaded != nullptr);
+	CHECK(Loaded->Folders == Source.Folders);
+	CHECK(Loaded->OpenFolders == Source.OpenFolders);
+	REQUIRE(Loaded->Things.size() == 1);
+	CHECK(Loaded->Things[0]->Name == "Lighting/Lamp");
+
+	for (AThing* Thing : Loaded->Things)
+		delete Thing;
+	Loaded->Things.clear();
+	delete Loaded;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Thing hierarchy
+
+static bool IsNearX(AThing* Thing, float X)
+{
+	return fabsf(Thing->GetWorldTransform().Position.X - X) < 1e-3f;
+}
+
+static void SetTestX(AThing* Thing, float X)
+{
+	Thing->Trans.Position.X = X;
+	Thing->MarkTransformDirty();
+}
+
+TEST_CASE(EditorWorld, AttachThingsUndoRedo)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+	HLevel Level;
+	Level.World = &World;
+	HUndoHistory History;
+
+	ALight* Desk = AddTestLight(World, "Desk", 1.0f);
+	ALight* Lamp = AddTestLight(World, "Lights/Lamp", 1.0f);
+	SetTestX(Desk, 2.0f);
+	SetTestX(Lamp, 5.0f);
+
+	REQUIRE(History.Push(AttachThings(World, Level, { Lamp }, Desk)));
+	CHECK(Lamp->Parent == Desk && Lamp->Name == "Lamp" && IsNearX(Lamp, 5.0f));
+	CHECK_MSG(fabsf(Lamp->Trans.Position.X - 3.0f) < 1e-3f, "Trans is relative to the parent");
+	CHECK_MSG(!CanAttachThing(Desk, Lamp), "a thing cannot be attached below itself");
+	CHECK_MSG(AttachThings(World, Level, { Desk }, Lamp).Changes.empty(), "nothing to attach is no step");
+
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	CHECK(Lamp->Parent == nullptr && Desk->Children.empty() && Lamp->Name == "Lights/Lamp" && IsNearX(Lamp, 5.0f));
+	REQUIRE(ApplyNextStep(History, World, Level, false));
+	CHECK(Lamp->Parent == Desk && Desk->Children.size() == 1 && IsNearX(Lamp, 5.0f));
+
+	// Moving into a folder detaches: folders are for top-level things.
+	REQUIRE(History.Push(MoveThingsToFolder(World, Level, { Lamp }, "Props")));
+	CHECK(Lamp->Parent == nullptr && Lamp->Name == "Props/Lamp" && IsNearX(Lamp, 5.0f));
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	CHECK(Lamp->Parent == Desk && Lamp->Name == "Lamp" && IsNearX(Lamp, 5.0f));
+
+	REQUIRE(History.Push(AttachThings(World, Level, { Lamp }, nullptr)));
+	CHECK(Lamp->Parent == nullptr && IsNearX(Lamp, 5.0f));
+
+	World.ClearWorld();
+}
+
+TEST_CASE(EditorWorld, DeleteParentUndoRestoresChildren)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+	HLevel Level;
+	Level.World = &World;
+	HUndoHistory History;
+
+	ALight* Desk = AddTestLight(World, "Desk", 1.0f);
+	ALight* Lamp = AddTestLight(World, "Lamp", 2.0f);
+	ALight* Bulb = AddTestLight(World, "Bulb", 3.0f);
+	SetTestX(Desk, 2.0f);
+	SetTestX(Lamp, 5.0f);
+	SetTestX(Bulb, 6.0f);
+	REQUIRE(World.SetThingParent(Lamp, Desk) && World.SetThingParent(Bulb, Lamp));
+	const u64 DeskGuid = Desk->Guid, LampGuid = Lamp->Guid, BulbGuid = Bulb->Guid;
+
+	// As the level editor deletes: the whole subtree goes into the step.
+	const std::vector<AThing*> Subtree = GetSavedSubtrees({ Lamp, Desk });
+	REQUIRE_MSG(Subtree.size() == 3 && Subtree[0] == Desk, "the subtree, parents first, once each");
+	HUndoTransaction Step{ "Delete Desk", {} };
+	for (AThing* Thing : Subtree)
+		Step.Changes.push_back({ (u64)Thing->Guid, CaptureThingState(World, Thing->Guid), std::nullopt });
+	World.DeleteThing(Desk->StableId);
+	REQUIRE(World.AllThings.Size() == 0);
+	REQUIRE(History.Push(std::move(Step)));
+
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	AThing* NewDesk = World.FindThingByGuid(DeskGuid);
+	AThing* NewLamp = World.FindThingByGuid(LampGuid);
+	AThing* NewBulb = World.FindThingByGuid(BulbGuid);
+	REQUIRE_MSG(NewDesk && NewLamp && NewBulb, "undo brings back the children as well");
+	CHECK(NewLamp->Parent == NewDesk && NewBulb->Parent == NewLamp && NewDesk->Parent == nullptr);
+	CHECK(IsNearX(NewDesk, 2.0f) && IsNearX(NewLamp, 5.0f) && IsNearX(NewBulb, 6.0f));
+
+	REQUIRE(ApplyNextStep(History, World, Level, false));
+	CHECK(World.AllThings.Size() == 0);
+	World.ClearWorld();
+}
+
+// Undoing a change of prefab recreates the instance; what is attached to it moves to the new one.
+TEST_CASE(EditorWorld, PrefabInstanceRecreateKeepsAttachedThings)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+	HLevel Level;
+	Level.World = &World;
+	HUndoHistory History;
+
+	const std::filesystem::path Directory = std::filesystem::path(GCurrentProject->DataPath) / "UndoTests";
+	AddTestLight(World, "OtherPrefabLight", 1.0f);
+	AddTestLight(World, "OtherPrefabLight2", 1.0f);
+	World.SaveWorldLevel((Directory / "undo_prefab_other.clvl").string().c_str());
+	World.ClearWorld();
+
+	ALevelThing* Instance = PlaceUndoTestPrefab(World);
+	REQUIRE(Instance != nullptr);
+	const u64 InstanceGuid = Instance->Guid;
+	ALight* Attached = AddTestLight(World, "Attached", 1.0f);
+	REQUIRE(World.SetThingParent(Attached, Instance));
+	CHECK_MSG(CanAttachThing(Attached, nullptr) && !CanAttachThing(Instance->Children[0], nullptr), "a prefab's own things stay where the prefab has them");
+
+	const std::optional<std::string> Before = CaptureThingState(World, InstanceGuid);
+	Instance->LevelAsset = AssetRef<HLevel>("UndoTests/undo_prefab_other.clvl");
+	Instance->LevelAsset.Resolve();
+	Instance->OnUiPropertyChange();
+	REQUIRE(World.AllThings.Size() == 4 && Attached->Parent == Instance);
+	REQUIRE(History.Push({ "Edit Prefab", { { InstanceGuid, Before, CaptureThingState(World, InstanceGuid) } } }));
+
+	REQUIRE(ApplyNextStep(History, World, Level, true));
+	ALevelThing* Restored = World.FindThingByGuid<ALevelThing>(InstanceGuid);
+	REQUIRE(Restored != nullptr);
+	CHECK(Restored->LevelAsset.Path == "UndoTests/undo_prefab.clvl");
+	CHECK_MSG(World.AllThings.Size() == 3 && CountTransientThings(World) == 1, "one prefab light and the attached thing");
+	CHECK_MSG(Attached->Parent == Restored, "the attached thing is kept, under the restored instance");
 
 	World.ClearWorld();
 }
