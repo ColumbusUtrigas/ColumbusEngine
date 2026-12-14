@@ -2,7 +2,11 @@
 
 #include "Core/Reflection.h"
 #include "Core/Serialisation.h"
+#include "Common/Image/Image.h"
+#include "Graphics/GPUResources.h"
+#include "Graphics/Material.h"
 #include "Graphics/World.h"
+#include "Scene/TextureAsset.h"
 #include "Scene/Project.h"
 
 #include <filesystem>
@@ -852,4 +856,67 @@ TEST_CASE(World, PrefabGuidRemap)
 
 	World.ClearWorld();
 	CloseCurrentLevelDocument();
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Shared GPU tables
+
+// A hot-reloaded texture or material keeps its GPUResources slot: materials keep sampling the
+// reloaded texture and meshes keep drawing the reloaded material, without repacking.
+TEST_CASE(World, AssetReloadKeepsGPUSlots)
+{
+	EngineWorld&  World     = GetTestWorld();
+	GPUResources& Resources = *World.Device->Resources;
+
+	const std::filesystem::path Directory = std::filesystem::path(GCurrentProject->DataPath) / "ReloadTests";
+	std::filesystem::create_directories(Directory);
+
+	{
+		Image Pixels;
+		Pixels.AllocImage(4, 4, 1, 1, TextureFormat::RGBA8, ImageType::Image2D);
+		memset(Pixels.Data, 200, Pixels.GetFullSize());
+
+		Texture2* Source = ImportTextureAssetFromImage(Pixels, "albedo");
+		REQUIRE(Source != nullptr);
+		const bool bSaved = SaveTextureAssetToFile(*Source, (Directory / "albedo.cas").string().c_str());
+		delete Source;
+		REQUIRE(bSaved);
+	}
+
+	{
+		Material Source;
+		Source.AlbedoFactor = Vector4(1.0f);
+		Source.Albedo.Path  = "ReloadTests/albedo.cas";
+
+		nlohmann::json Json;
+		Reflection_SerialiseStructJson((char*)&Source, Reflection::FindStruct<Material>(), Json);
+		std::ofstream(Directory / "reload.mat") << Json;
+	}
+
+	AssetRef<Material> Mat("ReloadTests/reload.mat");
+	Mat.Resolve();
+	REQUIRE_MSG(Mat.IsValid(), "the material should load");
+	REQUIRE_MSG(Mat->Albedo.IsValid(), "the material's albedo texture should load");
+
+	const Texture2* OldTexture   = Mat->Albedo.Get();
+	const int       TextureSlot  = Resources.Slot(OldTexture->GPU);
+	const int       MaterialSlot = Resources.Slot(Mat->GPU);
+	REQUIRE(TextureSlot != GPUResources::InvalidSlot && MaterialSlot != GPUResources::InvalidSlot);
+	CHECK(Resources.GetMaterial(Mat->GPU)->AlbedoId == TextureSlot);
+
+	REQUIRE(AssetSystem::Get().ReloadAsset("ReloadTests/albedo.cas"));
+	CHECK_MSG(Mat->Albedo.Get() != OldTexture, "the reload should create a new texture object");
+	CHECK_MSG(Resources.Slot(Mat->Albedo->GPU) == TextureSlot, "the reloaded texture should keep its slot");
+
+	REQUIRE(AssetSystem::Get().ReloadAsset("ReloadTests/reload.mat"));
+	CHECK_MSG(Resources.Slot(Mat->GPU) == MaterialSlot, "the reloaded material should keep its slot");
+	CHECK(Resources.GetMaterial(Mat->GPU)->AlbedoId == TextureSlot);
+
+	// past the retire window: the unloaders of the old objects must not have released the slots
+	for (int Frame = 0; Frame <= MaxFramesInFlight + 1; Frame++)
+	{
+		World.Device->BeginFrame();
+	}
+	CHECK(Resources.Slot(Mat->Albedo->GPU) == TextureSlot);
+	CHECK(Resources.Slot(Mat->GPU) == MaterialSlot);
 }

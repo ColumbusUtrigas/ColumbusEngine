@@ -5,6 +5,7 @@
 #include "Graphics/Core/Texture.h"
 #include "Graphics/Core/Types.h"
 #include "Graphics/Core/View.h"
+#include "Graphics/GPUResources.h"
 #include "Graphics/GPUScene.h"
 #include "Graphics/RenderGraph.h"
 #include "Graphics/ShaderCache.h"
@@ -36,14 +37,15 @@ namespace Columbus
 
 	static bool IsTransparentMesh(const SPtr<GPUScene>& Scene, const GPUSceneMesh& Mesh)
 	{
-		const Material* Mat = Scene->Materials.Get(Mesh.MaterialId);
-		return Mat != nullptr && (Mat->ShadingMode == MaterialShadingMode::Transparent || Mat->ShadingMode == MaterialShadingMode::Refractive);
+		const MaterialShadingMode Mode = Scene->GetShadingMode(Mesh);
+		return Mode == MaterialShadingMode::Transparent || Mode == MaterialShadingMode::Refractive;
 	}
 
 	struct PerDecalParameters
 	{
 		Matrix Model, ModelInverse;
-		Matrix VP;
+		u32 TextureId;
+		u32 _Pad[3];
 	};
 
 	struct GBufferBasePassShader
@@ -133,26 +135,24 @@ namespace Columbus
 
 		struct PassParameters
 		{
+			ShaderGPUScene Scene { .UseCombinedSampler = false };
 			ShaderSampledTexture GBufferDepth { TextureBindingFlags::AspectDepth };
-			ShaderReadBuffer SceneBuffer;
 		};
 
 		struct DrawParameters
 		{
-			ShaderSampledTexture DecalTexture;
-			ShaderStaticSampler DecalSampler;
+			ShaderPushConstants<PerDecalParameters> Decal { {}, ShaderType::Vertex | ShaderType::Pixel };
 		};
 
 		static void Bind(ShaderBinder& Binder, const PassParameters& Params)
 		{
-			Binder.Bind(Params.GBufferDepth, 0, 0);
-			Binder.Bind(Params.SceneBuffer, 0, 1);
+			Binder.Bind(Params.Scene);
+			Binder.Bind(Params.GBufferDepth, 2, 0);
 		}
 
 		static void Bind(ShaderBinder& Binder, const DrawParameters& Params)
 		{
-			Binder.Bind(Params.DecalTexture, 1, 0);
-			Binder.Bind(Params.DecalSampler, 1, 1);
+			Binder.Bind(Params.Decal);
 		}
 	}; // DecalShader
 
@@ -340,15 +340,14 @@ namespace Columbus
 			for (int i = 0; i < Context.Scene->Meshes.Size(); i++)
 			{
 				const GPUSceneMesh& Mesh = Context.Scene->Meshes.Data()[i];
-				const Material*     Mat  = Context.Scene->Materials.Get(Mesh.MaterialId);
+				const MaterialShadingMode Mode = Context.Scene->GetShadingMode(Mesh);
 
-				if (Mat && (Mat->ShadingMode == MaterialShadingMode::Transparent ||
-				            Mat->ShadingMode == MaterialShadingMode::Refractive))
+				if (Mode == MaterialShadingMode::Transparent || Mode == MaterialShadingMode::Refractive)
 				{
 					continue;
 				}
 
-				const int          AlphaMasked = Mat && Mat->ShadingMode == MaterialShadingMode::Masked ? 1 : 0;
+				const int          AlphaMasked = Mode == MaterialShadingMode::Masked ? 1 : 0;
 				GraphicsPipeline*& Pipeline    = Pipelines[AlphaMasked];
 				if (!Pipeline)
 				{
@@ -382,10 +381,9 @@ namespace Columbus
 
 		DecalShader::PassParameters DecalPassParams;
 		DecalPassParams.GBufferDepth = Textures.GBufferDS;
-		DecalPassParams.SceneBuffer = Graph.Scene->SceneBuffer;
 		Dependencies.Bind<DecalShader>(DecalPassParams);
 
-		Graph.AddPass("GBufferDecals", RenderGraphPassType::Raster, Parameters, Dependencies, [View, DecalPassParams](RenderGraphContext& Context)
+		Graph.AddPass("GBufferDecals", RenderGraphPassType::Raster, Parameters, Dependencies, [DecalPassParams](RenderGraphContext& Context)
 		{
 			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterGBufferDecals, Context);
 
@@ -393,22 +391,19 @@ namespace Columbus
 			Context.CommandBuffer->BindGraphicsPipeline(Pipeline);
 			Context.BindGraphicsParameters<DecalShader>(Pipeline, DecalPassParams);
 
-			PerDecalParameters Parameters;
+			const GPUResources& Resources = *Context.Device->Resources;
 
-			for (int i = 0; i < Context.Scene->Decals.Size(); i++)
+			for (const GPUDecal& Decal : Context.Scene->Decals)
 			{
-				GPUDecal& Decal = ((GPUDecal*)Context.Scene->Decals.Data())[i]; // TODO: nasty
-				Parameters.Model = Decal.Model;
-				Parameters.ModelInverse = Decal.ModelInverse;
-				Parameters.VP = View.CameraCur.GetViewProjection();
-
-				if (!Decal.Texture)
+				const int TextureSlot = Resources.Slot(Decal.Texture);
+				if (TextureSlot == GPUResources::InvalidSlot)
 					continue;
 
 				DecalShader::DrawParameters DecalParams;
-				DecalParams.DecalTexture = Decal.Texture;
+				DecalParams.Decal.Value.Model        = Decal.Model;
+				DecalParams.Decal.Value.ModelInverse = Decal.ModelInverse;
+				DecalParams.Decal.Value.TextureId    = (u32)TextureSlot;
 				Context.BindGraphicsParameters<DecalShader>(Pipeline, DecalParams);
-				Context.CommandBuffer->PushConstantsGraphics(Pipeline, ShaderType::Vertex | ShaderType::Pixel, 0, sizeof(Parameters), &Parameters);
 				Context.CommandBuffer->Draw(36, 1, 0, 0);
 			}
 		});

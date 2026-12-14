@@ -40,6 +40,7 @@ namespace Columbus
 {
 
 	class DeviceVulkan;
+	class GPUResources;
 	class ShaderCache;
 	struct ShaderHotReload;
 	class ComputePipelineVulkan;
@@ -198,6 +199,10 @@ namespace Columbus
 		VkPhysicalDeviceVulkan11Features _Vulkan11Features{};
 
 		VkPhysicalDeviceAccelerationStructurePropertiesKHR _AccelerationStructureProperties;
+
+		// Textures and materials shared by every scene and renderer on this device, see
+		// Graphics/GPUResources.h. Created with the device by InstanceVulkan::CreateDevice.
+		GPUResources* Resources = nullptr;
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR _AccelerationStructureFeatures;
 
 		VkPhysicalDeviceRayTracingPipelinePropertiesKHR _RayTracingProperties;

@@ -1,4 +1,5 @@
 #include "GPUScene.h"
+#include "GPUResources.h"
 #include "ShadowMaps.h"
 #include "Core/Hash.h"
 #include <cstring>
@@ -32,6 +33,36 @@ namespace Columbus
 	static void DestroyGPUSceneBuffers(SPtr<DeviceVulkan> Device, Buffer* Buf)
 	{
 		Device->DestroyBuffer(Buf);
+	}
+
+	static VkDescriptorSetLayout CreateSceneSetLayout(DeviceVulkan* Device)
+	{
+		const VkDescriptorType Types[] = {
+			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 0 scene
+			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 1 lights
+			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 2 meshes
+			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 3 materials (GPUResources)
+			VK_DESCRIPTOR_TYPE_SAMPLER,        // 4 scene sampler
+		};
+
+		VkDescriptorSetLayoutBinding Bindings[std::size(Types)];
+		for (u32 i = 0; i < std::size(Types); i++)
+		{
+			Bindings[i] = VkDescriptorSetLayoutBinding{};
+			Bindings[i].binding         = i;
+			Bindings[i].descriptorType  = Types[i];
+			Bindings[i].descriptorCount = 1;
+			Bindings[i].stageFlags      = VK_SHADER_STAGE_ALL;
+		}
+
+		VkDescriptorSetLayoutCreateInfo LayoutInfo{};
+		LayoutInfo.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+		LayoutInfo.bindingCount = (u32)std::size(Bindings);
+		LayoutInfo.pBindings    = Bindings;
+
+		VkDescriptorSetLayout Layout = VK_NULL_HANDLE;
+		VK_CHECK(vkCreateDescriptorSetLayout(Device->_Device, &LayoutInfo, nullptr, &Layout));
+		return Layout;
 	}
 
 	static Buffer* CreateSceneMeshBuffer(SPtr<DeviceVulkan> Device, size_t Size, bool bUsedInAS, const void* Data)
@@ -206,18 +237,21 @@ namespace Columbus
 
 	void GPUScene::Update()
 	{
-		// Materials are also edited directly through the scene material table.
+		// Shadow casters depend on the materials' shading and alpha, which change through
+		// GPUResources::UpdateMaterial: the shared table is small, hash it.
 		size_t MaterialHash = 0;
 
-		for (const Material& Material : Materials)
+		const TStableSparseArray<GPUMaterialCompact>& MaterialTable = Device->Resources->GetMaterialTable();
+		for (size_t i = 0; i < MaterialTable.Size(); i++)
 		{
-			hash_combine(MaterialHash, Material.StableId.index);
-			hash_combine(MaterialHash, Material.StableId.generation);
-			hash_combine(MaterialHash, u32(Material.ShadingMode));
+			const GPUMaterialCompact& Material = MaterialTable.Data()[i];
+			const HGPUMaterial        Handle   = MaterialTable.GetHandleAtDenseIndex(i);
+			hash_combine(MaterialHash, Handle.index);
+			hash_combine(MaterialHash, Handle.generation);
+			hash_combine(MaterialHash, Material.ShadingMode);
 			hash_combine(MaterialHash, Material.AlphaCutoff);
 			hash_combine(MaterialHash, Material.AlbedoFactor.W);
-			hash_combine(MaterialHash, Material.AlbedoId.index);
-			hash_combine(MaterialHash, Material.AlbedoId.generation);
+			hash_combine(MaterialHash, Material.AlbedoId);
 		}
 
 		if (MaterialHash != ShadowMaterialHash)
@@ -269,6 +303,12 @@ namespace Columbus
 		return Local.CalcTransformedBox(Mesh.Transform);
 	}
 
+	MaterialShadingMode GPUScene::GetShadingMode(const GPUSceneMesh& Mesh) const
+	{
+		const GPUMaterialCompact* Material = Device->Resources->GetMaterial(Mesh.MaterialId);
+		return Material != nullptr ? (MaterialShadingMode)Material->ShadingMode : MaterialShadingMode::Opaque;
+	}
+
 	static bool IsShadowCaster(GPUScene& Scene, const GPUSceneMesh* Mesh)
 	{
 		if (!Mesh || !Mesh->MeshResource || !Mesh->MeshResource->IndicesCount)
@@ -276,8 +316,8 @@ namespace Columbus
 			return false;
 		}
 
-		const Material* Material = Scene.Materials.Get(Mesh->MaterialId);
-		return !Material || (Material->ShadingMode != MaterialShadingMode::Transparent && Material->ShadingMode != MaterialShadingMode::Refractive);
+		const MaterialShadingMode Mode = Scene.GetShadingMode(*Mesh);
+		return Mode != MaterialShadingMode::Transparent && Mode != MaterialShadingMode::Refractive;
 	}
 
 	static bool HasLocalShadow(const GPULight& Light)
@@ -462,16 +502,14 @@ namespace Columbus
 		GPULightmapAtlas& Atlas = LightmapAtlases[Index];
 		if (Atlas.Texture != nullptr && Atlas.Texture != Texture)
 		{
-			while (Textures.Remove(Atlas.Texture))
-			{
-			}
+			Device->Resources->RemoveTexture(Atlas.TextureId);
 			RemoveProfilingMemory(MemoryCounter_SceneLightmaps, Atlas.Texture->GetSize());
 			Device->DestroyTextureDeferred(Atlas.Texture);
 		}
 
 		if (Texture != nullptr && Atlas.Texture != Texture)
 		{
-			Atlas.TextureId = Textures.Add(Texture);
+			Atlas.TextureId = Device->Resources->AddTexture(Texture);
 			AddProfilingMemory(MemoryCounter_SceneLightmaps, Texture->GetSize());
 			Device->SetDebugName(Texture, "GPUScene.LightmapAtlas");
 		}
@@ -494,8 +532,7 @@ namespace Columbus
 		if (Atlas < 0 || Atlas >= (int)LightmapAtlases.size() || LightmapAtlases[Atlas].Texture == nullptr)
 			return -1;
 
-		const auto Handle = LightmapAtlases[Atlas].TextureId;
-		return Textures.IsValid(Handle) ? (int)Textures.GetDenseIndex(Handle) : -1;
+		return Device->Resources->Slot(LightmapAtlases[Atlas].TextureId);
 	}
 
 	void GPUScene::ClearMeshLightmaps()
@@ -797,8 +834,8 @@ namespace Columbus
 			.SkySHB       = SHB,
 
 			.MeshesCount    = (u32)Meshes.Size(),
-			.MaterialsCount = (u32)Materials.Size(),
-			.TexturesCount  = (u32)Textures.Size(),
+			.MaterialsCount = (u32)Device->Resources->GetMaterialTable().Size(),
+			.TexturesCount  = (u32)GPUResources::MaxTextures,
 			.LightsCount    = (u32)Lights.Size(),
 			.DecalsCount    = (u32)Decals.Size(),
 
@@ -817,12 +854,23 @@ namespace Columbus
 		CreateGPUSceneBuffers(Device, sizeof(GPUSceneCompact), "GPUScene.Scene", Scene->SceneBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxGPULights * sizeof(GPULightCompact), "GPUScene.Lights", Scene->LightsBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxMeshes * sizeof(GPUSceneMeshCompact), "GPUScene.Meshes", Scene->MeshesBuffer);
-		CreateGPUSceneBuffers(Device, GPUScene::MaxMaterials * sizeof(GPUMaterialCompact), "GPUScene.Materials", Scene->MaterialsBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxDecals * sizeof(GPUDecal), "GPUScene.Decals", Scene->DecalsBuffers);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxSkinMatrices * sizeof(Matrix), "GPUScene.SkinMatrices", Scene->SkinMatricesBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxMorphWeights * sizeof(float), "GPUScene.MorphWeights", Scene->MorphWeightsBuffer);
 		AddProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->SkinMatricesBuffer->GetSize());
 		AddProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->MorphWeightsBuffer->GetSize());
+
+		// scene descriptor set (set 1)
+		{
+			Scene->SceneSetLayout = CreateSceneSetLayout(Device.get());
+			Scene->SceneSet = Device->CreateDescriptorSetUnbounded(Scene->SceneSetLayout, 0);
+
+			Device->UpdateDescriptorSet(Scene->SceneSet, 0, 0, Scene->SceneBuffer);
+			Device->UpdateDescriptorSet(Scene->SceneSet, 1, 0, Scene->LightsBuffer);
+			Device->UpdateDescriptorSet(Scene->SceneSet, 2, 0, Scene->MeshesBuffer);
+			Device->UpdateDescriptorSet(Scene->SceneSet, 3, 0, Device->Resources->GetMaterialsBuffer());
+			Device->UpdateDescriptorSet(Scene->SceneSet, 4, 0, Device->GetStaticSampler<TextureFilter2::Linear, TextureAddressMode::Repeat>());
+		}
 
 		// populate LTC look up tables
 		{
@@ -870,6 +918,9 @@ namespace Columbus
 
 	void GPUScene::DestroyGPUScene(GPUScene* Scene, SPtr<DeviceVulkan> Device)
 	{
+		// the atlases are the scene's own textures; asset textures belong to their assets
+		Scene->ClearLightmapAtlases();
+
 		for (GPUSceneMesh& Mesh : Scene->Meshes)
 		{
 			DestroySceneMeshDeform(Device, Mesh.Deform);
@@ -895,10 +946,12 @@ namespace Columbus
 			Scene->ReleaseReflectionRadiance(Capture, false);
 		}
 
+		Device->FreeDescriptorSet(Scene->SceneSet);
+		vkDestroyDescriptorSetLayout(Device->_Device, Scene->SceneSetLayout, nullptr);
+
 		DestroyGPUSceneBuffers(Device, Scene->SceneBuffer);
 		DestroyGPUSceneBuffers(Device, Scene->LightsBuffer);
 		DestroyGPUSceneBuffers(Device, Scene->MeshesBuffer);
-		DestroyGPUSceneBuffers(Device, Scene->MaterialsBuffer);
 		DestroyGPUSceneBuffers(Device, Scene->DecalsBuffers);
 		RemoveProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->SkinMatricesBuffer->GetSize());
 		RemoveProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->MorphWeightsBuffer->GetSize());

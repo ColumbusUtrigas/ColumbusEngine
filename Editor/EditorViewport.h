@@ -64,17 +64,15 @@ namespace Columbus
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Preview viewport
 
-	// A mesh added to a preview scene. Its primitives' default materials are copied into the scene,
-	// with their textures bound through the viewport; primitives without one use the viewport's
-	// default material.
+	// A mesh added to a preview scene. Its primitives draw their default materials, which are
+	// shared with every other scene through GPUResources, so edits to them show here too;
+	// primitives without one use the viewport's default material.
 	struct HPreviewMeshInstance
 	{
 		Mesh2*                Mesh = nullptr;
 		HStableMeshInstanceId Handle;
 
-		std::vector<HStableMaterialId> PrimitiveMaterials; // one per primitive, as used by the instance
-		std::vector<HStableMaterialId> OwnedMaterials;     // copies created for this instance
-		std::vector<Texture2*>         BoundTextures;      // one entry per AcquireTexture call
+		std::vector<HGPUMaterial> PrimitiveMaterials; // one per primitive, as used by the instance
 	};
 
 	// Private GPU scene, render graph and renderer context for an asset preview. It is created
@@ -109,8 +107,8 @@ namespace Columbus
 		GPULight       KeyLight;
 		HStableLightId KeyLightHandle;
 
-		// Optional fallback material, added by AddDefaultMaterial.
-		HStableMaterialId DefaultMaterial;
+		// Optional fallback material in GPUResources, added by AddDefaultMaterial and owned by the viewport.
+		HGPUMaterial DefaultMaterial;
 
 		// Last rendered image. It belongs to the graph and stays valid until the next Render.
 		Texture2* Texture       = nullptr;
@@ -123,6 +121,11 @@ namespace Columbus
 		void Initialise(SPtr<DeviceVulkan> Device);
 		void Destroy();
 
+		// Moves From's scene, graph, renderer context, graph builder, key light and default material
+		// here, leaving From uninitialised; the camera, orbit, light angles and settings stay with each.
+		// Documents of one workspace share a renderer this way. Remove From's content from the scene first.
+		void TakeRenderer(HPreviewViewport& From);
+
 		void AddKeyLight();
 		void AddDefaultMaterial(const Vector4& Albedo, float Roughness, float Metallic = 0.0f);
 
@@ -134,22 +137,9 @@ namespace Columbus
 
 		VkSemaphore Render(VkSemaphore WaitSemaphore);
 
-		// Reference-counted texture slots in the preview scene.
-		HStableTextureId AcquireTexture(Texture2* Texture);
-		void             ReleaseTexture(Texture2* Texture);
-
 		HPreviewMeshInstance AddMesh(Mesh2& Mesh, std::span<const Matrix> SkinMatrices = {}, std::span<const float> MorphWeights = {});
 		void                 UpdateMesh(const HPreviewMeshInstance& Instance, std::span<const Matrix> SkinMatrices = {}, std::span<const float> MorphWeights = {});
 		void                 RemoveMesh(HPreviewMeshInstance& Instance);
-
-	private:
-		struct HTextureBinding
-		{
-			HStableTextureId Handle;
-			int              RefCount = 0;
-		};
-
-		std::unordered_map<Texture2*, HTextureBinding> TextureBindings;
 	};
 
 	struct HPreviewImageResult

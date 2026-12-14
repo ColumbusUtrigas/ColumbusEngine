@@ -1,4 +1,5 @@
 #include "CommandBufferVulkan.h"
+#include "Graphics/GPUResources.h"
 
 #include "Common/Image/Image.h"
 #include "Core/Assert.h"
@@ -103,6 +104,7 @@ namespace Columbus
 		// logic if features are enabled/disabled
 		COLUMBUS_ASSERT(_Vulkan12Features.descriptorIndexing); // non-uniform descriptor indexing
 		COLUMBUS_ASSERT(_Vulkan12Features.descriptorBindingPartiallyBound);
+		COLUMBUS_ASSERT(_Vulkan12Features.descriptorBindingUpdateUnusedWhilePending); // shared bindless set, see GPUResources
 		COLUMBUS_ASSERT(_Vulkan12Features.bufferDeviceAddress);
 #if ENABLE_RAY_TRACING
 		// TOOD: make some features optional
@@ -201,8 +203,9 @@ namespace Columbus
 		fixed_vector<VkDescriptorPoolSize, 16> poolSizes;
 		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 });
 		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2048 });
-		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192 });
-		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096 });
+		// GPUResources takes MaxFramesInFlight bindless copies of 2000 of each image type
+		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384 });
+		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16384 });
 		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_SAMPLER, 8192 });
 		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048 });
 		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 });
@@ -263,6 +266,9 @@ namespace Columbus
 	DeviceVulkan::~DeviceVulkan()
 	{
 		VK_CHECK(vkDeviceWaitIdle(_Device));
+
+		delete Resources;
+		Resources = nullptr;
 
 		for (RayTracingPipelineVulkan* Pipeline : CreatedRayTracingPipelines)
 		{
@@ -1498,6 +1504,11 @@ namespace Columbus
 		RunDeferredDestroyLogic<VkFramebuffer>(FramebufferDeferredDestroys, this, [](DeviceVulkan* Dev, VkFramebuffer Framebuffer) {
 			vkDestroyFramebuffer(Dev->_Device, Framebuffer, nullptr);
 		});
+
+		if (Resources)
+		{
+			Resources->BeginFrame();
+		}
 	}
 
 	void DeviceVulkan::EndFrame()

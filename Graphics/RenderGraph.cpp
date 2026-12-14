@@ -4,6 +4,7 @@
 #include "Graphics/Core/Buffer.h"
 #include "Graphics/Core/GraphicsCore.h"
 #include "Graphics/Core/Types.h"
+#include "Graphics/GPUResources.h"
 #include "Graphics/Vulkan/BufferVulkan.h"
 #include "Graphics/Vulkan/CommandBufferVulkan.h"
 #include "Graphics/Vulkan/SwapchainVulkan.h"
@@ -58,43 +59,6 @@ size_t Columbus::HashRenderPassParameters::operator()(const Columbus::RenderPass
 
 namespace Columbus
 {
-	static u32 ComputeGPUSceneTextureSetCapacity(const SPtr<GPUScene>& Scene)
-	{
-		if (!Scene)
-			return 0;
-
-		const u32 TextureCount = std::max<u32>(1, (u32)Scene->Textures.Size());
-		u32 Capacity = 16;
-		while (Capacity < TextureCount)
-		{
-			Capacity *= 2;
-		}
-		return Capacity;
-	}
-
-	static void EnsureGPUSceneTextureDescriptorSets(RenderGraphData& RenderData, const SPtr<DeviceVulkan>& Device, const SPtr<GPUScene>& Scene)
-	{
-		if (!Scene)
-			return;
-
-		const u32 RequiredCapacity = ComputeGPUSceneTextureSetCapacity(Scene);
-		if (RequiredCapacity <= RenderData.GPUSceneData.TextureSetCapacity &&
-			RenderData.GPUSceneData.TextureSet != VK_NULL_HANDLE &&
-			RenderData.GPUSceneData.TextureSetNonCombined != VK_NULL_HANDLE)
-		{
-			return;
-		}
-
-		Device->FreeDescriptorSet(RenderData.GPUSceneData.TextureSet);
-		RenderData.GPUSceneData.TextureSet = VK_NULL_HANDLE;
-		Device->FreeDescriptorSet(RenderData.GPUSceneData.TextureSetNonCombined);
-		RenderData.GPUSceneData.TextureSetNonCombined = VK_NULL_HANDLE;
-
-		RenderData.GPUSceneData.TextureSet = Device->CreateDescriptorSetUnbounded(RenderData.GPUSceneLayout.TextureLayout, RequiredCapacity);
-		RenderData.GPUSceneData.TextureSetNonCombined = Device->CreateDescriptorSetUnbounded(RenderData.GPUSceneLayout.TextureLayoutNonCombined, RequiredCapacity);
-		RenderData.GPUSceneData.TextureSetCapacity = RequiredCapacity;
-	}
-
 	void RenderGraphContext::DispatchComputePixels(const ComputePipeline* Pipeline, iVector3 GroupSize, iVector3 Pixels)
 	{
 		const iVector3 Groups = (Pixels + GroupSize - 1) / GroupSize;
@@ -150,20 +114,26 @@ namespace Columbus
 
 	void RenderGraphContext::BindGPUScene(const ComputePipeline* Pipeline, bool UseCombinedSampler)
 	{
-		CommandBuffer->BindDescriptorSetsCompute(Pipeline, 0, 1, UseCombinedSampler ? &RenderData.GPUSceneData.TextureSet : &RenderData.GPUSceneData.TextureSetNonCombined);
-		CommandBuffer->BindDescriptorSetsCompute(Pipeline, 1, 1, &RenderData.GPUSceneData.SceneSet);
+		// set 0: the device's shared bindless textures, set 1: the scene's own
+		const VkDescriptorSet TextureSet = Device->Resources->GetTextureSet(UseCombinedSampler);
+		CommandBuffer->BindDescriptorSetsCompute(Pipeline, 0, 1, &TextureSet);
+		CommandBuffer->BindDescriptorSetsCompute(Pipeline, 1, 1, &Scene->SceneSet);
 	}
 
 	void RenderGraphContext::BindGPUScene(const GraphicsPipeline* Pipeline, bool UseCombinedSampler)
 	{
-		CommandBuffer->BindDescriptorSetsGraphics(Pipeline, 0, 1, UseCombinedSampler ? &RenderData.GPUSceneData.TextureSet : &RenderData.GPUSceneData.TextureSetNonCombined);
-		CommandBuffer->BindDescriptorSetsGraphics(Pipeline, 1, 1, &RenderData.GPUSceneData.SceneSet);
+		// set 0: the device's shared bindless textures, set 1: the scene's own
+		const VkDescriptorSet TextureSet = Device->Resources->GetTextureSet(UseCombinedSampler);
+		CommandBuffer->BindDescriptorSetsGraphics(Pipeline, 0, 1, &TextureSet);
+		CommandBuffer->BindDescriptorSetsGraphics(Pipeline, 1, 1, &Scene->SceneSet);
 	}
 
 	void RenderGraphContext::BindGPUScene(const RayTracingPipeline* Pipeline, bool UseCombinedSampler)
 	{
-		CommandBuffer->BindDescriptorSetsRayTracing(Pipeline, 0, 1, UseCombinedSampler ? &RenderData.GPUSceneData.TextureSet : &RenderData.GPUSceneData.TextureSetNonCombined);
-		CommandBuffer->BindDescriptorSetsRayTracing(Pipeline, 1, 1, &RenderData.GPUSceneData.SceneSet);
+		// set 0: the device's shared bindless textures, set 1: the scene's own
+		const VkDescriptorSet TextureSet = Device->Resources->GetTextureSet(UseCombinedSampler);
+		CommandBuffer->BindDescriptorSetsRayTracing(Pipeline, 0, 1, &TextureSet);
+		CommandBuffer->BindDescriptorSetsRayTracing(Pipeline, 1, 1, &Scene->SceneSet);
 	}
 
 	SPtr<Texture2> RenderGraphContext::GetRenderGraphTexture(RenderGraphTextureRef Ref)
@@ -293,76 +263,6 @@ namespace Columbus
 		{
 			PerFrameData.SubmitSemaphore = Device->CreateSemaphore();
 		}
-
-		// Assuming that GPUScene is completely static, fill it in
-		// TODO: fully refactor
-		// TODO: move to GPUScene
-
-		if (Scene)
-		{
-			// brute-generate VkDescriptorSetLayout
-			auto CreateLayout = [&](uint32_t bindingNum, std::span<VkDescriptorType> types, uint32_t count, bool unbounded = true, u32 bindingCount = 1)
-			{
-				VkDescriptorBindingFlags bindingFlags = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
-
-				VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlagsInfo;
-				bindingFlagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-				bindingFlagsInfo.pNext = nullptr;
-				bindingFlagsInfo.bindingCount = 1;
-				bindingFlagsInfo.pBindingFlags = &bindingFlags;
-
-				fixed_vector<VkDescriptorSetLayoutBinding, 16> bindings;
-				for (u32 i = 0; i < bindingCount; i++)
-				{
-					VkDescriptorSetLayoutBinding binding;
-					binding.binding = bindingNum + i;
-					binding.descriptorType = types.size() > i ? types[i] : types[0];
-					binding.descriptorCount = count;
-					binding.stageFlags = VK_SHADER_STAGE_ALL;
-					binding.pImmutableSamplers = nullptr;
-					bindings.push_back(binding);
-				}
-
-				VkDescriptorSetLayoutCreateInfo setLayoutInfo;
-				setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-				setLayoutInfo.pNext = unbounded ? &bindingFlagsInfo : nullptr;
-				setLayoutInfo.flags = 0;
-				setLayoutInfo.bindingCount = bindingCount;
-				setLayoutInfo.pBindings = bindings.data();
-
-				VkDescriptorSetLayout layout;
-
-				VK_CHECK(vkCreateDescriptorSetLayout(Device->_Device, &setLayoutInfo, nullptr, &layout));
-
-				return layout;
-			};
-
-			// TODO: unify texture set
-			VkDescriptorType TextureTypes[] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER };
-			VkDescriptorType TextureTypesNonCombined[] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE };
-			VkDescriptorType SceneTypes[] = {
-				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-				VK_DESCRIPTOR_TYPE_SAMPLER
-			};
-
-			RenderData.GPUSceneLayout.TextureLayout = CreateLayout(0, TextureTypes, 2000);
-			RenderData.GPUSceneLayout.SceneLayout = CreateLayout(0, SceneTypes, 1, false, 5);
-
-			RenderData.GPUSceneLayout.TextureLayoutNonCombined = CreateLayout(0, TextureTypesNonCombined, 2000);
-
-			EnsureGPUSceneTextureDescriptorSets(RenderData, Device, Scene);
-			RenderData.GPUSceneData.SceneSet = Device->CreateDescriptorSetUnbounded(RenderData.GPUSceneLayout.SceneLayout, 0);
-
-
-			Device->UpdateDescriptorSet(RenderData.GPUSceneData.SceneSet, 0, 0, Scene->SceneBuffer);
-			Device->UpdateDescriptorSet(RenderData.GPUSceneData.SceneSet, 1, 0, Scene->LightsBuffer);
-			Device->UpdateDescriptorSet(RenderData.GPUSceneData.SceneSet, 2, 0, Scene->MeshesBuffer);
-			Device->UpdateDescriptorSet(RenderData.GPUSceneData.SceneSet, 3, 0, Scene->MaterialsBuffer);
-			Device->UpdateDescriptorSet(RenderData.GPUSceneData.SceneSet, 4, 0, Device->GetStaticSampler<TextureFilter2::Linear, TextureAddressMode::Repeat>());
-		}
 	}
 
 	RenderGraph::~RenderGraph()
@@ -382,14 +282,6 @@ namespace Columbus
 			}
 			RenderData.DescriptorSets[FrameIndex].clear();
 		}
-
-		Device->FreeDescriptorSet(RenderData.GPUSceneData.TextureSet);
-		RenderData.GPUSceneData.TextureSet = VK_NULL_HANDLE;
-		Device->FreeDescriptorSet(RenderData.GPUSceneData.TextureSetNonCombined);
-		RenderData.GPUSceneData.TextureSetNonCombined = VK_NULL_HANDLE;
-		Device->FreeDescriptorSet(RenderData.GPUSceneData.SceneSet);
-		RenderData.GPUSceneData.SceneSet = VK_NULL_HANDLE;
-		RenderData.GPUSceneData.TextureSetCapacity = 0;
 
 		for (auto& ParamsFramebufferPair : VulkanFramebuffers)
 		{
@@ -432,19 +324,6 @@ namespace Columbus
 			}
 		}
 		BufferResourcePool.clear();
-
-		if (RenderData.GPUSceneLayout.TextureLayout != VK_NULL_HANDLE)
-		{
-			vkDestroyDescriptorSetLayout(Device->_Device, RenderData.GPUSceneLayout.TextureLayout, nullptr);
-		}
-		if (RenderData.GPUSceneLayout.TextureLayoutNonCombined != VK_NULL_HANDLE)
-		{
-			vkDestroyDescriptorSetLayout(Device->_Device, RenderData.GPUSceneLayout.TextureLayoutNonCombined, nullptr);
-		}
-		if (RenderData.GPUSceneLayout.SceneLayout != VK_NULL_HANDLE)
-		{
-			vkDestroyDescriptorSetLayout(Device->_Device, RenderData.GPUSceneLayout.SceneLayout, nullptr);
-		}
 
 		for (int i = 0; i < MaxFramesInFlight; i++)
 		{
@@ -1365,22 +1244,6 @@ namespace Columbus
 		RenderData.DefaultViewportSize = Parameters.DefaultViewportSize;
 
 		PerFrameData.FirstSemaphore = Parameters.WaitSemaphore;
-
-		// TODO: refactor that mechanism
-		// TODO: move to GPUScene
-		if (Scene)
-		{
-			EnsureGPUSceneTextureDescriptorSets(RenderData, Device, Scene);
-			for (int i = 0; i < Scene->Textures.Size(); i++)
-			{
-				Texture2*    Texture = Scene->Textures[i];
-				TextureView* View    = Device->GetDefaultTextureView(Texture);
-				Sampler*     Sampler = Device->GetStaticSampler(SamplerDesc::Create(TextureFilter2::Linear, Texture->ImportSettings.AddressMode));
-
-				Device->UpdateDescriptorSet(RenderData.GPUSceneData.TextureSet, 0, i, View, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, Sampler);
-				Device->UpdateDescriptorSet(RenderData.GPUSceneData.TextureSetNonCombined, 0, i, View);
-			}
-		}
 
 		Build();
 

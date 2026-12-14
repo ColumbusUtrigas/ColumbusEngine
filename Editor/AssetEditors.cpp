@@ -7,6 +7,7 @@
 #include "Editor/CommonUI.h"
 #include "Graphics/UIIcons.h"
 #include "Graphics/DebugUI.h"
+#include "Graphics/GPUResources.h"
 #include "Scene/LightmapUVs.h"
 #include "Scene/MeshAsset.h"
 #include "Scene/Project.h"
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <unordered_map>
 
 namespace Columbus
@@ -247,7 +249,7 @@ namespace Columbus
 	static constexpr float TexturePreviewMinZoom = 0.0625f;
 	static constexpr float TexturePreviewMaxZoom = 4096.0f;
 
-	void DrawTextureWorkspace(EngineWorld& World, HTextureEditorState& TextureState)
+	void DrawTextureWorkspace(EngineWorld& World, HTextureEditorState& TextureState, const HDocumentHost<HTextureEditorState>& Host)
 	{
 		std::filesystem::path DefaultPath = std::filesystem::path(GCurrentProject->BasePath + "/Data/Textures/");
 		std::filesystem::create_directories(DefaultPath);
@@ -268,8 +270,9 @@ namespace Columbus
 				Texture2* ImportedTexture = ImportTextureAssetFromSource(World.Device, Path);
 				if (ImportedTexture != nullptr)
 				{
-					ReplaceTextureEditorTexture(TextureState, World.Device, ImportedTexture);
-					TextureState.CurrentPath.clear();
+					HTextureEditorState& Document = Host.Create();
+					ReplaceTextureEditorTexture(Document, World.Device, ImportedTexture);
+					Document.CurrentPath.clear();
 				}
 			}
 		}
@@ -280,11 +283,16 @@ namespace Columbus
 			nfdresult_t Result = NFD_OpenDialog("cas", DefaultPath.make_preferred().string().c_str(), &Path);
 			if (Result == NFD_OKAY)
 			{
-				Texture2* LoadedTexture = LoadTextureAssetForRuntime(World.Device, Path);
-				if (LoadedTexture != nullptr)
+				const std::string RelativePath = AssetSystem::Get().MakePathRelativeToBakedFolder(Path);
+				if (Host.Find(RelativePath) == nullptr)
 				{
-					ReplaceTextureEditorTexture(TextureState, World.Device, LoadedTexture);
-					TextureState.CurrentPath = AssetSystem::Get().MakePathRelativeToBakedFolder(Path);
+					Texture2* LoadedTexture = LoadTextureAssetForRuntime(World.Device, Path);
+					if (LoadedTexture != nullptr)
+					{
+						HTextureEditorState& Document = Host.Create();
+						ReplaceTextureEditorTexture(Document, World.Device, LoadedTexture);
+						Document.CurrentPath = RelativePath;
+					}
 				}
 			}
 		}
@@ -649,6 +657,13 @@ namespace Columbus
 		if (bHasNormal) Result += Result.empty() ? "N" : "+N";
 		if (bHasTangent) Result += Result.empty() ? "T" : "+T";
 		return Result.empty() ? "-" : Result;
+	}
+
+	// Removes the document's content from the shared preview scene; the next update adds it again.
+	static void ReleaseMeshPreviewContent(HMeshEditorState& MeshState)
+	{
+		MeshState.Preview.RemoveMesh(MeshState.PreviewMesh);
+		MeshState.PreviewGeometryDirty = true;
 	}
 
 	void DestroyMeshEditor(HMeshEditorState& MeshState, EngineWorld& World)
@@ -1042,7 +1057,7 @@ namespace Columbus
 		}
 	}
 
-	void DrawMeshWorkspace(EngineWorld& World, HMeshEditorState& MeshState)
+	void DrawMeshWorkspace(EngineWorld& World, HMeshEditorState& MeshState, const HDocumentHost<HMeshEditorState>& Host)
 	{
 		std::filesystem::path DefaultPath = std::filesystem::path(GCurrentProject->BasePath + "/Data/Meshes/");
 		std::filesystem::create_directories(DefaultPath);
@@ -1063,8 +1078,8 @@ namespace Columbus
 			{
 				if (Mesh2* ImportedMesh = ImportMeshAssetFromSource(Path))
 				{
-					MeshState.CurrentPath.clear();
-					ReplaceMeshEditorMesh(MeshState, World, ImportedMesh);
+					HMeshEditorState& Document = Host.Create();
+					ReplaceMeshEditorMesh(Document, World, ImportedMesh);
 				}
 			}
 		}
@@ -1075,12 +1090,18 @@ namespace Columbus
 			nfdresult_t Result = NFD_OpenDialog("cas,obj", DefaultPath.make_preferred().string().c_str(), &Path);
 			if (Result == NFD_OKAY)
 			{
-				if (Mesh2* LoadedMesh = LoadMeshAssetFromFile(Path))
+				// An .obj opens as a new unsaved mesh.
+				const std::string RelativePath = std::filesystem::path(Path).extension() == ".cas"
+					? AssetSystem::Get().MakePathRelativeToBakedFolder(Path)
+					: std::string();
+				if (RelativePath.empty() || Host.Find(RelativePath) == nullptr)
 				{
-					MeshState.CurrentPath = std::filesystem::path(Path).extension() == ".cas"
-						? AssetSystem::Get().MakePathRelativeToBakedFolder(Path)
-						: std::string();
-					ReplaceMeshEditorMesh(MeshState, World, LoadedMesh);
+					if (Mesh2* LoadedMesh = LoadMeshAssetFromFile(Path))
+					{
+						HMeshEditorState& Document = Host.Create();
+						Document.CurrentPath = RelativePath;
+						ReplaceMeshEditorMesh(Document, World, LoadedMesh);
+					}
 				}
 			}
 		}
@@ -1564,45 +1585,22 @@ namespace Columbus
 	{
 		HPreviewViewport& Preview = MaterialState.Preview;
 
-		Material SourceMaterial{};
-		SourceMaterial.AlbedoFactor = Vector4(1.0f, 1.0f, 1.0f, 1.0f);
-		SourceMaterial.Roughness    = 1.0f;
-		if (const Material* EditedMaterial = GetEditedMaterial(MaterialState))
+		// A material asset is drawn through its own slot, shared with every other scene, so its
+		// edits show everywhere. An unsaved material has no slot: it is mirrored into the
+		// preview's default material, which only uploads when the data changed.
+		HGPUMaterial DrawnMaterial = Preview.DefaultMaterial;
+		if (MaterialState.CurrentMaterialStandalone != nullptr)
 		{
-			SourceMaterial = *EditedMaterial;
+			Preview.Scene->Device->Resources->UpdateMaterial(Preview.DefaultMaterial, *MaterialState.CurrentMaterialStandalone);
+		}
+		else if (const Material* EditedMaterial = GetEditedMaterial(MaterialState))
+		{
+			DrawnMaterial = EditedMaterial->GPU;
 		}
 
-		// Acquire the new textures before releasing the previous ones, so unchanged textures keep their slots.
-		std::vector<Texture2*> PreviousTextures = std::move(MaterialState.PreviewMaterialTextures);
-		MaterialState.PreviewMaterialTextures.clear();
-
-		const auto AcquireMaterialTexture = [&MaterialState, &Preview](Texture2* Texture) -> HStableTextureId
+		for (HGPUMaterial& PrimitiveMaterial : MaterialState.PreviewMeshInstance.PrimitiveMaterials)
 		{
-			if (Texture == nullptr)
-			{
-				return {};
-			}
-
-			MaterialState.PreviewMaterialTextures.push_back(Texture);
-			return Preview.AcquireTexture(Texture);
-		};
-
-		// The copy keeps the texture assets referenced while they are bound.
-		MaterialState.PreviewMaterial            = SourceMaterial;
-		MaterialState.PreviewMaterial.AlbedoId   = AcquireMaterialTexture(SourceMaterial.Albedo.Get());
-		MaterialState.PreviewMaterial.NormalId   = AcquireMaterialTexture(SourceMaterial.Normal.Get());
-		MaterialState.PreviewMaterial.OrmId      = AcquireMaterialTexture(SourceMaterial.Orm.Get());
-		MaterialState.PreviewMaterial.EmissiveId = AcquireMaterialTexture(SourceMaterial.Emissive.Get());
-		MaterialState.PreviewMaterial.StableId   = Preview.DefaultMaterial;
-
-		for (Texture2* Texture : PreviousTextures)
-		{
-			Preview.ReleaseTexture(Texture);
-		}
-
-		if (Material* SceneMaterial = Preview.Scene->Materials.Get(Preview.DefaultMaterial))
-		{
-			*SceneMaterial = MaterialState.PreviewMaterial;
+			PrimitiveMaterial = DrawnMaterial;
 		}
 
 		Preview.UpdateMesh(MaterialState.PreviewMeshInstance);
@@ -1618,14 +1616,18 @@ namespace Columbus
 		MaterialState.Preview.SetOrbitCamera(Vector3(0.0f), 0.01f, 128.0f);
 	}
 
+	static void ReleaseMaterialPreviewContent(HMaterialEditorState& MaterialState)
+	{
+		MaterialState.Preview.RemoveMesh(MaterialState.PreviewMeshInstance);
+		MaterialState.PreviewMesh = {};
+	}
+
 	void DestroyMaterialEditor(HMaterialEditorState& MaterialState)
 	{
 		MaterialState.Preview.Destroy();
 
 		MaterialState.PreviewMesh         = {};
 		MaterialState.PreviewMeshInstance = {};
-		MaterialState.PreviewMaterial     = {};
-		MaterialState.PreviewMaterialTextures.clear();
 	}
 
 	static void ResetMaterialEditorAsset(HMaterialEditorState& MaterialState)
@@ -1652,13 +1654,14 @@ namespace Columbus
 
 		AssetSystem::Get().ResolveStructAssetReferences(Reflection::FindStruct<Material>(), EditedMaterial);
 
-		if (MaterialState.CurrentMaterialStandalone == nullptr && !MaterialState.CurrentMaterial.Path.empty() && World.SceneGPU->Materials.IsValid(MaterialState.CurrentMaterial->StableId))
+		// an unsaved material is mirrored into the preview every frame instead
+		if (MaterialState.CurrentMaterialStandalone == nullptr)
 		{
-			World.RefreshMaterial(MaterialState.CurrentMaterial.Get());
+			World.RefreshMaterial(EditedMaterial);
 		}
 	}
 
-	void DrawMaterialWorkspace(EngineWorld& World, HMaterialEditorState& MaterialState)
+	void DrawMaterialWorkspace(EngineWorld& World, HMaterialEditorState& MaterialState, const HDocumentHost<HMaterialEditorState>& Host)
 	{
 		std::filesystem::path DefaultPath = std::filesystem::path(GCurrentProject->BasePath + "/Data/Materials/");
 		std::filesystem::create_directories(DefaultPath);
@@ -1666,12 +1669,11 @@ namespace Columbus
 		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
 		if (ImGui::Button(ICON_PLUS " New"))
 		{
-			ResetMaterialEditorAsset(MaterialState);
-			MaterialState.CurrentMaterialStandalone = new Material();
-			MaterialState.CurrentMaterialStandalone->AlbedoFactor = Vector4(1.0f, 1.0f, 1.0f, 1.0f);
-			MaterialState.CurrentMaterialStandalone->Roughness = 1.0f;
-			MaterialState.CurrentMaterialStandalone->Metallic = 0.0f;
-			MaterialState.Preview.Texture = nullptr;
+			HMaterialEditorState& Document = Host.Create();
+			Document.CurrentMaterialStandalone = new Material();
+			Document.CurrentMaterialStandalone->AlbedoFactor = Vector4(1.0f, 1.0f, 1.0f, 1.0f);
+			Document.CurrentMaterialStandalone->Roughness = 1.0f;
+			Document.CurrentMaterialStandalone->Metallic = 0.0f;
 		}
 		ImGui::SameLine();
 		if (ImGui::Button(ICON_FOLDER_OPEN " Open"))
@@ -1680,7 +1682,13 @@ namespace Columbus
 			nfdresult_t Result = NFD_OpenDialog("mat", DefaultPath.make_preferred().string().c_str(), &Path);
 			if (Result == NFD_OKAY)
 			{
-				OpenMaterialAsset(MaterialState, AssetSystem::Get().MakePathRelativeToBakedFolder(Path));
+				const std::string RelativePath = AssetSystem::Get().MakePathRelativeToBakedFolder(Path);
+				if (Host.Find(RelativePath) == nullptr)
+				{
+					HMaterialEditorState& Document = Host.Create();
+					if (!OpenMaterialAsset(Document, RelativePath))
+						Host.Close(Document);
+				}
 			}
 		}
 		ImGui::SameLine();
@@ -1863,6 +1871,14 @@ namespace Columbus
 		while (!AnimationState.PreviewMeshes.empty())
 		{
 			RemoveAnimationPreviewMesh(AnimationState, World, AnimationState.PreviewMeshes.size() - 1);
+		}
+	}
+
+	static void ReleaseAnimationPreviewContent(HAnimationEditorState& AnimationState)
+	{
+		for (HAnimationPreviewMesh& PreviewMesh : AnimationState.PreviewMeshes)
+		{
+			AnimationState.Preview.RemoveMesh(PreviewMesh.Instance);
 		}
 	}
 
@@ -2100,6 +2116,13 @@ namespace Columbus
 	{
 		InitializeAnimationPreview(AnimationState, World);
 
+		// Meshes removed while another document had the preview.
+		for (HAnimationPreviewMesh& PreviewMesh : AnimationState.PreviewMeshes)
+		{
+			if (PreviewMesh.Mesh != nullptr && !AnimationState.Preview.Scene->IsMeshInstanceValid(PreviewMesh.Instance.Handle))
+				PreviewMesh.Instance = AnimationState.Preview.AddMesh(*PreviewMesh.Mesh, PreviewMesh.SkinMatrices, PreviewMesh.MorphWeights);
+		}
+
 		const float Duration = GetAnimationDuration(AnimationState);
 		if (AnimationState.bPlaying && Duration > 0.0f)
 		{
@@ -2293,7 +2316,6 @@ namespace Columbus
 		if (AnimationState.CurrentClip == nullptr)
 		{
 			Editor::EmptyState("No animation loaded", "Open one from the toolbar or Assets.");
-			DrawAnimationPreviewMeshList(AnimationState, World);
 			return;
 		}
 
@@ -2492,7 +2514,7 @@ namespace Columbus
 		ImGui::EndChild();
 	}
 
-	void DrawAnimationWorkspace(EngineWorld& World, HAnimationEditorState& AnimationState)
+	void DrawAnimationWorkspace(EngineWorld& World, HAnimationEditorState& AnimationState, const HDocumentHost<HAnimationEditorState>& Host)
 	{
 		std::filesystem::path DefaultPath = std::filesystem::path(GCurrentProject->DataPath) / "Animations";
 		std::filesystem::create_directories(DefaultPath);
@@ -2504,11 +2526,16 @@ namespace Columbus
 			nfdresult_t Result = NFD_OpenDialog("canim", DefaultPath.make_preferred().string().c_str(), &Path);
 			if (Result == NFD_OKAY)
 			{
-				if (AnimClip* LoadedClip = LoadAnimClipAssetFromFile(Path))
+				const std::string RelativePath = AssetSystem::Get().MakePathRelativeToBakedFolder(Path);
+				if (Host.Find(RelativePath) == nullptr)
 				{
-					AnimationState.CurrentPath = AssetSystem::Get().MakePathRelativeToBakedFolder(Path);
-					ReplaceAnimationEditorClip(AnimationState, LoadedClip);
-					FrameAnimationPreviewCamera(AnimationState);
+					if (AnimClip* LoadedClip = LoadAnimClipAssetFromFile(Path))
+					{
+						HAnimationEditorState& Document = Host.Create();
+						Document.CurrentPath = RelativePath;
+						ReplaceAnimationEditorClip(Document, LoadedClip);
+						FrameAnimationPreviewCamera(Document);
+					}
 				}
 			}
 		}
@@ -2565,7 +2592,8 @@ namespace Columbus
 	// Particle system editor
 
 	static constexpr float       ParticlePreviewNearPlane    = 0.01f;
-	static constexpr const char* ParticleEditorTransientPath = "Particles.__EditorCurrent";
+	// New particle systems are registered under "Particles.__EditorNew<N>" until saved.
+	static constexpr const char* ParticleEditorTransientPrefix = "Particles.__EditorNew";
 
 	static constexpr HPreviewOrbit ParticlePreviewOrbit = { .Yaw = 135.0f, .Pitch = -12.0f, .Distance = 4.0f };
 
@@ -2702,6 +2730,16 @@ namespace Columbus
 		ParticleState.PreviewBoundMaxParticles = -1;
 	}
 
+	static void ReleaseParticlePreviewContent(HParticleEditorState& ParticleState)
+	{
+		HPreviewViewport& Preview = ParticleState.Preview;
+		if (Preview.IsInitialised() && Preview.Scene->Particles.IsValid(ParticleState.PreviewEmitterHandle))
+		{
+			Preview.Scene->DeleteParticleSystem(ParticleState.PreviewEmitterHandle);
+		}
+		ParticleState.PreviewEmitterHandle = {};
+	}
+
 	static void InitializeParticlePreview(HParticleEditorState& ParticleState, SPtr<DeviceVulkan> Device)
 	{
 		HPreviewViewport& Preview = ParticleState.Preview;
@@ -2730,11 +2768,12 @@ namespace Columbus
 
 		HParticleEmitterSettings* CurrentSettings = GetEditedParticleSettings(ParticleState);
 		const bool bEmitterHandleValid = ParticleState.Preview.Scene->Particles.IsValid(ParticleState.PreviewEmitterHandle);
-		const bool bNeedsRecreate =
+		const bool bSettingsChanged =
 			CurrentSettings != nullptr &&
-			(!bEmitterHandleValid ||
-			 ParticleState.PreviewBoundSettings != CurrentSettings ||
+			(ParticleState.PreviewBoundSettings != CurrentSettings ||
 			 ParticleState.PreviewBoundMaxParticles != CurrentSettings->MaxParticles);
+		// Without a settings change, the emitter was removed while another document had the preview.
+		const bool bNeedsRecreate = CurrentSettings != nullptr && (!bEmitterHandleValid || bSettingsChanged);
 
 		if (CurrentSettings == nullptr)
 		{
@@ -2766,10 +2805,13 @@ namespace Columbus
 			ParticleState.PreviewEmitterHandle = ParticleState.Preview.Scene->AddParticleSystem(&ParticleState.PreviewEmitter);
 			ParticleState.PreviewBoundSettings = CurrentSettings;
 			ParticleState.PreviewBoundMaxParticles = CurrentSettings->MaxParticles;
-			ParticleState.Preview.Orbit.Distance = DefaultParticlePreviewDistance(*CurrentSettings);
-			ParticleState.PreviewReferenceDistance = ParticleState.Preview.Orbit.Distance;
-			ParticleState.PreviewReferenceYaw = ParticleState.Preview.Orbit.Yaw;
-			ParticleState.PreviewReferencePitch = ParticleState.Preview.Orbit.Pitch;
+			if (bSettingsChanged)
+			{
+				ParticleState.Preview.Orbit.Distance = DefaultParticlePreviewDistance(*CurrentSettings);
+				ParticleState.PreviewReferenceDistance = ParticleState.Preview.Orbit.Distance;
+				ParticleState.PreviewReferenceYaw = ParticleState.Preview.Orbit.Yaw;
+				ParticleState.PreviewReferencePitch = ParticleState.Preview.Orbit.Pitch;
+			}
 		}
 		else
 		{
@@ -2825,7 +2867,7 @@ namespace Columbus
 
 	static bool IsTransientParticleEditorPath(const std::string& Path)
 	{
-		return Path == ParticleEditorTransientPath;
+		return Path.starts_with(ParticleEditorTransientPrefix);
 	}
 
 	static void ResetParticleEditorAsset(HParticleEditorState& ParticleState)
@@ -2840,7 +2882,9 @@ namespace Columbus
 	static bool CreateTransientParticleAsset(HParticleEditorState& ParticleState)
 	{
 		ResetParticleEditorAsset(ParticleState);
-		return (bool)(ParticleState.CurrentSystem = AssetSystem::Get().RegisterAssetRef(new HParticleEmitterSettings(), ParticleEditorTransientPath));
+		static int NextTransientIndex = 1;
+		const std::string TransientPath = ParticleEditorTransientPrefix + std::to_string(NextTransientIndex++);
+		return (bool)(ParticleState.CurrentSystem = AssetSystem::Get().RegisterAssetRef(new HParticleEmitterSettings(), TransientPath));
 	}
 
 	bool OpenParticleAsset(HParticleEditorState& ParticleState, const std::string& RelativePath)
@@ -2851,14 +2895,16 @@ namespace Columbus
 		return GetEditedParticleSettings(ParticleState) != nullptr;
 	}
 
-	void DrawParticlesWorkspace(HParticleEditorState& ParticleState)
+	void DrawParticlesWorkspace(HParticleEditorState& ParticleState, const HDocumentHost<HParticleEditorState>& Host)
 	{
 		std::filesystem::path DefaultPath = std::filesystem::path(GCurrentProject->BasePath + "/Data/Particles/");
 
 		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
 		if (ImGui::Button(ICON_PLUS " New"))
 		{
-			CreateTransientParticleAsset(ParticleState);
+			HParticleEditorState& Document = Host.Create();
+			if (!CreateTransientParticleAsset(Document))
+				Host.Close(Document);
 		}
 		ImGui::SameLine();
 		if (ImGui::Button(ICON_FOLDER_OPEN " Open"))
@@ -2867,7 +2913,13 @@ namespace Columbus
 			nfdresult_t result = NFD_OpenDialog("par", DefaultPath.make_preferred().string().c_str(), &Path);
 			if (result == NFD_OKAY)
 			{
-				OpenParticleAsset(ParticleState, AssetSystem::Get().MakePathRelativeToBakedFolder(Path));
+				const std::string RelativePath = AssetSystem::Get().MakePathRelativeToBakedFolder(Path);
+				if (Host.Find(RelativePath) == nullptr)
+				{
+					HParticleEditorState& Document = Host.Create();
+					if (!OpenParticleAsset(Document, RelativePath))
+						Host.Close(Document);
+				}
 			}
 		}
 
@@ -2981,6 +3033,266 @@ namespace Columbus
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Documents
+
+	// The open documents of one asset workspace, shown as tabs. Only the active document holds the
+	// workspace's preview renderer (one GPU scene, render graph and renderer context, however many
+	// documents are open); the others keep just their asset and editor state, and release their
+	// content from the preview scene when they stop being active. Opening, switching and closing
+	// requested while drawing are applied by ApplyRequests, before the next update.
+	template <typename TState>
+	class TAssetDocuments
+	{
+	public:
+		const char* Icon         = "";
+		const char* UntitledName = "Untitled";
+
+		std::function<std::string(const TState&)>  GetPath;         // relative asset path; empty when not saved
+		std::function<void(TState&)>               ReleasePreview;  // editors with a preview: removes the document's scene content
+		std::function<void(TState&, EngineWorld&)> DestroyDocument; // frees the document's asset
+
+		// Drawn while no document is open: the editor's toolbar and empty states. Never updated or rendered.
+		TState Placeholder;
+
+	public:
+		TState* GetActive()
+		{
+			return Active >= 0 ? Documents[Active].State.get() : nullptr;
+		}
+
+		TState& GetActiveOrPlaceholder()
+		{
+			TState* State = GetActive();
+			return State != nullptr ? *State : Placeholder;
+		}
+
+		TState* Find(const std::string& RelativePath)
+		{
+			if (RelativePath.empty())
+				return nullptr;
+
+			const std::string Wanted = NormalisePath(RelativePath);
+			for (int Index = 0; Index < (int)Documents.size(); Index++)
+			{
+				if (NormalisePath(GetPath(*Documents[Index].State)) == Wanted)
+				{
+					PendingActive = Index;
+					return Documents[Index].State.get();
+				}
+			}
+			return nullptr;
+		}
+
+		TState& Create()
+		{
+			Documents.push_back(HDocument{ std::make_unique<TState>(), NextId++ });
+			PendingActive = (int)Documents.size() - 1;
+			return *Documents.back().State;
+		}
+
+		void Close(TState& State)
+		{
+			for (const HDocument& Document : Documents)
+			{
+				if (Document.State.get() == &State)
+					PendingClose.push_back(Document.Id);
+			}
+		}
+
+		HDocumentHost<TState> MakeHost()
+		{
+			HDocumentHost<TState> Host;
+			Host.Find   = [this](const std::string& RelativePath) { return Find(RelativePath); };
+			Host.Create = [this]() -> TState& { return Create(); };
+			Host.Close  = [this](TState& State) { Close(State); };
+			return Host;
+		}
+
+		// The workspace's OpenAsset: activates the asset's tab, or loads it into a new one. A document
+		// that fails to load is dropped at once.
+		bool OpenAsset(EngineWorld& World, const std::string& RelativePath, const std::function<bool(TState&)>& Load)
+		{
+			if (Find(RelativePath) != nullptr)
+				return true;
+
+			const int PreviousPending = PendingActive;
+			TState& State = Create();
+			if (Load(State))
+				return true;
+
+			DestroyDocument(State, World);
+			Documents.pop_back();
+			PendingActive = PreviousPending;
+			return false;
+		}
+
+		// Applies closing and switching requests; call before updating the active document.
+		void ApplyRequests(EngineWorld& World)
+		{
+			for (u32 Id : PendingClose)
+			{
+				const int Index = FindIndex(Id);
+				if (Index < 0)
+					continue;
+
+				if (Index == Active)
+				{
+					Deactivate();
+					Active = -1;
+				}
+
+				DestroyDocument(*Documents[Index].State, World);
+				Documents.erase(Documents.begin() + Index);
+
+				if (Active > Index)
+					Active--;
+				if (PendingActive == Index)
+					PendingActive = -1;
+				else if (PendingActive > Index)
+					PendingActive--;
+
+				// Closing the active tab shows its neighbour.
+				if (Active < 0 && PendingActive < 0 && !Documents.empty())
+					PendingActive = Math::Min(Index, (int)Documents.size() - 1);
+			}
+			PendingClose.clear();
+
+			if (PendingActive >= 0 && PendingActive != Active)
+			{
+				Deactivate();
+				Active = PendingActive;
+				if (HPreviewViewport* Preview = GetPreview(*GetActive()))
+					Preview->TakeRenderer(IdleRenderer);
+			}
+			PendingActive = -1;
+
+			// Nothing open: free the renderer's scene and render targets.
+			if (Documents.empty() && IdleRenderer.IsInitialised())
+				IdleRenderer.Destroy();
+		}
+
+		// A tab per document: click to switch, close button or middle click to close, path on hover.
+		void DrawTabs()
+		{
+			if (Documents.empty())
+				return;
+
+			const int Shown = PendingActive >= 0 ? PendingActive : Active;
+			const u32 ShownId = Shown >= 0 ? Documents[Shown].Id : 0;
+			u32 SelectedId = 0;
+
+			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 5.0f));
+			if (ImGui::BeginTabBar("##Documents", ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_DrawSelectedOverline))
+			{
+				for (int Index = 0; Index < (int)Documents.size(); Index++)
+				{
+					const HDocument& Document = Documents[Index];
+					const std::string Path = GetPath(*Document.State);
+					const std::string Name = Path.empty() ? std::string(UntitledName) : std::filesystem::path(Path).stem().string();
+					const std::string Label = std::string(Icon) + " " + Name + "###Document" + std::to_string(Document.Id);
+
+					// ImGui keeps its own selection: follow ours when it was changed by opening or closing.
+					const ImGuiTabItemFlags Flags = (Document.Id == ShownId && ShownId != LastShownId) ? ImGuiTabItemFlags_SetSelected : 0;
+					bool bOpen = true;
+					if (ImGui::BeginTabItem(Label.c_str(), &bOpen, Flags))
+					{
+						SelectedId = Document.Id;
+						ImGui::EndTabItem();
+					}
+					if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
+						PendingActive = Index;
+					if (!Path.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+						ImGui::SetTooltip("%s", Path.c_str());
+					if (!bOpen)
+						PendingClose.push_back(Document.Id);
+				}
+				ImGui::EndTabBar();
+			}
+			ImGui::PopStyleVar();
+			LastShownId = SelectedId;
+		}
+
+		// At shutdown, while the device is alive.
+		void DestroyAll(EngineWorld& World)
+		{
+			Deactivate();
+			Active = -1;
+			for (HDocument& Document : Documents)
+				DestroyDocument(*Document.State, World);
+			Documents.clear();
+			DestroyDocument(Placeholder, World);
+			IdleRenderer.Destroy();
+		}
+
+	private:
+		struct HDocument
+		{
+			std::unique_ptr<TState> State;
+			u32                     Id = 0;
+		};
+
+		static std::string NormalisePath(const std::string& Path)
+		{
+			return std::filesystem::path(Path).lexically_normal().generic_string();
+		}
+
+		static HPreviewViewport* GetPreview(TState& State)
+		{
+			if constexpr (requires { State.Preview; })
+				return &State.Preview;
+			else
+				return nullptr;
+		}
+
+		int FindIndex(u32 Id) const
+		{
+			for (int Index = 0; Index < (int)Documents.size(); Index++)
+			{
+				if (Documents[Index].Id == Id)
+					return Index;
+			}
+			return -1;
+		}
+
+		// The active document gives its preview content and renderer up.
+		void Deactivate()
+		{
+			TState* Current = GetActive();
+			if (Current == nullptr)
+				return;
+
+			if (HPreviewViewport* Preview = GetPreview(*Current))
+			{
+				if (Preview->IsInitialised() && ReleasePreview)
+					ReleasePreview(*Current);
+				IdleRenderer.TakeRenderer(*Preview);
+			}
+		}
+
+	private:
+		std::vector<HDocument> Documents;
+		int Active        = -1;
+		int PendingActive = -1;
+		u32 NextId        = 1;
+		u32 LastShownId   = 0;
+		std::vector<u32> PendingClose;
+
+		// Holds the renderer while no document is active.
+		HPreviewViewport IdleRenderer;
+	};
+
+	template <typename TState>
+	using HAssetDocumentsPtr = std::shared_ptr<TAssetDocuments<TState>>;
+
+	// The content window of a document workspace: tabs, then the active document's editor.
+	template <typename TState, typename TDrawFn>
+	static void DrawDocumentWorkspace(TAssetDocuments<TState>& Docs, TDrawFn&& Draw)
+	{
+		Docs.DrawTabs();
+		Draw(Docs.GetActiveOrPlaceholder(), Docs.MakeHost());
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Workspaces
 
 	void RegisterAssetEditorWorkspaces()
@@ -2990,66 +3302,168 @@ namespace Columbus
 		Audio.Draw  = [](HEditorState&, EngineWorld&) { Editor::EmptyState("Audio editing is not built yet", "Audio events will be edited here."); };
 		RegisterEditorWorkspace(std::move(Audio));
 
-		auto TextureState = std::make_shared<HTextureEditorState>();
+		auto TextureDocs = std::make_shared<TAssetDocuments<HTextureEditorState>>();
+		TextureDocs->Icon            = ICON_IMAGE;
+		TextureDocs->UntitledName    = "Untitled Texture";
+		TextureDocs->GetPath         = [](const HTextureEditorState& State) { return State.CurrentPath; };
+		TextureDocs->DestroyDocument = [](HTextureEditorState& State, EngineWorld& World) { DestroyTextureEditorTexture(State, World.Device); };
 		HEditorWorkspace Textures;
-		Textures.Label        = ICON_IMAGE " Textures";
-		Textures.AssetTypes   = { Reflection::FindStruct<Texture2>() };
-		Textures.OpenAsset    = [TextureState](HEditorState&, EngineWorld& World, const std::string& Path) { return OpenTextureAsset(*TextureState, World.Device, Path); };
-		Textures.UpdateAlways = [](HEditorState&, EngineWorld& World) { FlushRetiredTextureEditorTextures(World.Device); };
-		Textures.Draw         = [TextureState](HEditorState&, EngineWorld& World) { DrawTextureWorkspace(World, *TextureState); };
-		Textures.Destroy      = [TextureState](HEditorState&, EngineWorld& World)
+		Textures.Label      = ICON_IMAGE " Textures";
+		Textures.AssetTypes = { Reflection::FindStruct<Texture2>() };
+		Textures.OpenAsset  = [TextureDocs](HEditorState&, EngineWorld& World, const std::string& Path)
 		{
-			DestroyTextureEditorTexture(*TextureState, World.Device);
+			return TextureDocs->OpenAsset(World, Path, [&](HTextureEditorState& State) { return OpenTextureAsset(State, World.Device, Path); });
+		};
+		// No preview renderer: requests can be applied in the UI pass.
+		Textures.UpdateAlways = [TextureDocs](HEditorState&, EngineWorld& World)
+		{
+			TextureDocs->ApplyRequests(World);
+			FlushRetiredTextureEditorTextures(World.Device);
+		};
+		Textures.Draw = [TextureDocs](HEditorState&, EngineWorld& World)
+		{
+			DrawDocumentWorkspace(*TextureDocs, [&](HTextureEditorState& State, const auto& Host) { DrawTextureWorkspace(World, State, Host); });
+		};
+		Textures.Destroy = [TextureDocs](HEditorState&, EngineWorld& World)
+		{
+			TextureDocs->DestroyAll(World);
 			FlushRetiredTextureEditorTextures(World.Device, true);
 		};
 		RegisterEditorWorkspace(std::move(Textures));
 
-		auto MeshState = std::make_shared<HMeshEditorState>();
+		auto MeshDocs = std::make_shared<TAssetDocuments<HMeshEditorState>>();
+		MeshDocs->Icon            = ICON_BOX;
+		MeshDocs->UntitledName    = "Untitled Mesh";
+		MeshDocs->GetPath         = [](const HMeshEditorState& State) { return State.CurrentPath; };
+		MeshDocs->ReleasePreview  = ReleaseMeshPreviewContent;
+		MeshDocs->DestroyDocument = [](HMeshEditorState& State, EngineWorld& World) { DestroyMeshEditor(State, World); };
 		HEditorWorkspace Meshes;
 		Meshes.Label      = ICON_BOX " Meshes";
 		Meshes.AssetTypes = { Reflection::FindStruct<Mesh2>() };
-		Meshes.OpenAsset  = [MeshState](HEditorState&, EngineWorld& World, const std::string& Path) { return OpenMeshAsset(*MeshState, World, Path); };
-		Meshes.Update     = [MeshState](HEditorState&, EngineWorld& World) { UpdateMeshPreview(*MeshState, World); };
-		Meshes.Render     = [MeshState](HEditorState&, EngineWorld&, VkSemaphore Wait) { return MeshState->Preview.Render(Wait); };
-		Meshes.Draw       = [MeshState](HEditorState&, EngineWorld& World) { DrawMeshWorkspace(World, *MeshState); };
-		Meshes.Destroy    = [MeshState](HEditorState&, EngineWorld& World) { DestroyMeshEditor(*MeshState, World); };
+		Meshes.OpenAsset  = [MeshDocs](HEditorState&, EngineWorld& World, const std::string& Path)
+		{
+			return MeshDocs->OpenAsset(World, Path, [&](HMeshEditorState& State) { return OpenMeshAsset(State, World, Path); });
+		};
+		Meshes.Update = [MeshDocs](HEditorState&, EngineWorld& World)
+		{
+			MeshDocs->ApplyRequests(World);
+			if (HMeshEditorState* State = MeshDocs->GetActive())
+				UpdateMeshPreview(*State, World);
+		};
+		Meshes.Render = [MeshDocs](HEditorState&, EngineWorld&, VkSemaphore Wait)
+		{
+			HMeshEditorState* State = MeshDocs->GetActive();
+			return State != nullptr && State->Preview.IsInitialised() ? State->Preview.Render(Wait) : Wait;
+		};
+		Meshes.Draw = [MeshDocs](HEditorState&, EngineWorld& World)
+		{
+			DrawDocumentWorkspace(*MeshDocs, [&](HMeshEditorState& State, const auto& Host) { DrawMeshWorkspace(World, State, Host); });
+		};
+		Meshes.Destroy = [MeshDocs](HEditorState&, EngineWorld& World) { MeshDocs->DestroyAll(World); };
 		RegisterEditorWorkspace(std::move(Meshes));
 
-		// Material and particle workspaces switch even when loading fails: opening has already closed the previous asset.
-		auto MaterialState = std::make_shared<HMaterialEditorState>();
+		auto MaterialDocs = std::make_shared<TAssetDocuments<HMaterialEditorState>>();
+		MaterialDocs->Icon            = ICON_CIRCLE;
+		MaterialDocs->UntitledName    = "New Material";
+		MaterialDocs->GetPath         = [](const HMaterialEditorState& State) { return State.CurrentMaterial.Path; };
+		MaterialDocs->ReleasePreview  = ReleaseMaterialPreviewContent;
+		MaterialDocs->DestroyDocument = [](HMaterialEditorState& State, EngineWorld&)
+		{
+			DestroyMaterialEditor(State);
+			ResetMaterialEditorAsset(State);
+		};
 		HEditorWorkspace Materials;
 		Materials.Label      = ICON_CIRCLE " Materials";
 		Materials.AssetTypes = { Reflection::FindStruct<Material>() };
-		Materials.OpenAsset  = [MaterialState](HEditorState&, EngineWorld&, const std::string& Path) { OpenMaterialAsset(*MaterialState, Path); return true; };
-		Materials.Update     = [MaterialState](HEditorState&, EngineWorld& World) { UpdateMaterialPreview(*MaterialState, World); };
-		Materials.Render     = [MaterialState](HEditorState&, EngineWorld&, VkSemaphore Wait) { return MaterialState->Preview.Render(Wait); };
-		Materials.Draw       = [MaterialState](HEditorState&, EngineWorld& World) { DrawMaterialWorkspace(World, *MaterialState); };
-		Materials.Destroy    = [MaterialState](HEditorState&, EngineWorld&) { DestroyMaterialEditor(*MaterialState); };
+		Materials.OpenAsset  = [MaterialDocs](HEditorState&, EngineWorld& World, const std::string& Path)
+		{
+			return MaterialDocs->OpenAsset(World, Path, [&](HMaterialEditorState& State) { return OpenMaterialAsset(State, Path); });
+		};
+		Materials.Update = [MaterialDocs](HEditorState&, EngineWorld& World)
+		{
+			MaterialDocs->ApplyRequests(World);
+			if (HMaterialEditorState* State = MaterialDocs->GetActive())
+				UpdateMaterialPreview(*State, World);
+		};
+		Materials.Render = [MaterialDocs](HEditorState&, EngineWorld&, VkSemaphore Wait)
+		{
+			HMaterialEditorState* State = MaterialDocs->GetActive();
+			return State != nullptr && State->Preview.IsInitialised() ? State->Preview.Render(Wait) : Wait;
+		};
+		Materials.Draw = [MaterialDocs](HEditorState&, EngineWorld& World)
+		{
+			DrawDocumentWorkspace(*MaterialDocs, [&](HMaterialEditorState& State, const auto& Host) { DrawMaterialWorkspace(World, State, Host); });
+		};
+		Materials.Destroy = [MaterialDocs](HEditorState&, EngineWorld& World) { MaterialDocs->DestroyAll(World); };
 		RegisterEditorWorkspace(std::move(Materials));
 
-		auto ParticleState = std::make_shared<HParticleEditorState>();
+		auto ParticleDocs = std::make_shared<TAssetDocuments<HParticleEditorState>>();
+		ParticleDocs->Icon         = ICON_SPARKLES;
+		ParticleDocs->UntitledName = "New Particle System";
+		ParticleDocs->GetPath      = [](const HParticleEditorState& State)
+		{
+			return IsTransientParticleEditorPath(State.CurrentSystem.Path) ? std::string() : State.CurrentSystem.Path;
+		};
+		ParticleDocs->ReleasePreview  = ReleaseParticlePreviewContent;
+		ParticleDocs->DestroyDocument = [](HParticleEditorState& State, EngineWorld&)
+		{
+			DestroyParticleEditor(State);
+			ResetParticleEditorAsset(State);
+		};
 		HEditorWorkspace Particles;
 		Particles.Label      = ICON_SPARKLES " Particles";
 		Particles.AssetTypes = { Reflection::FindStruct<HParticleEmitterSettings>() };
-		Particles.OpenAsset  = [ParticleState](HEditorState&, EngineWorld&, const std::string& Path) { OpenParticleAsset(*ParticleState, Path); return true; };
-		Particles.Update     = [ParticleState](HEditorState& Editor, EngineWorld& World) { UpdateParticlePreview(*ParticleState, World.Device, Editor.DeltaTime); };
-		Particles.Render     = [ParticleState](HEditorState&, EngineWorld&, VkSemaphore Wait)
+		Particles.OpenAsset  = [ParticleDocs](HEditorState&, EngineWorld& World, const std::string& Path)
 		{
-			return GetEditedParticleSettings(*ParticleState) ? ParticleState->Preview.Render(Wait) : Wait;
+			return ParticleDocs->OpenAsset(World, Path, [&](HParticleEditorState& State) { return OpenParticleAsset(State, Path); });
 		};
-		Particles.Draw       = [ParticleState](HEditorState&, EngineWorld&) { DrawParticlesWorkspace(*ParticleState); };
-		Particles.Destroy    = [ParticleState](HEditorState&, EngineWorld&) { DestroyParticleEditor(*ParticleState); };
+		Particles.Update = [ParticleDocs](HEditorState& Editor, EngineWorld& World)
+		{
+			ParticleDocs->ApplyRequests(World);
+			if (HParticleEditorState* State = ParticleDocs->GetActive())
+				UpdateParticlePreview(*State, World.Device, Editor.DeltaTime);
+		};
+		Particles.Render = [ParticleDocs](HEditorState&, EngineWorld&, VkSemaphore Wait)
+		{
+			HParticleEditorState* State = ParticleDocs->GetActive();
+			return State != nullptr && State->Preview.IsInitialised() && GetEditedParticleSettings(*State) ? State->Preview.Render(Wait) : Wait;
+		};
+		Particles.Draw = [ParticleDocs](HEditorState&, EngineWorld&)
+		{
+			DrawDocumentWorkspace(*ParticleDocs, [&](HParticleEditorState& State, const auto& Host) { DrawParticlesWorkspace(State, Host); });
+		};
+		Particles.Destroy = [ParticleDocs](HEditorState&, EngineWorld& World) { ParticleDocs->DestroyAll(World); };
 		RegisterEditorWorkspace(std::move(Particles));
 
-		auto AnimationState = std::make_shared<HAnimationEditorState>();
+		auto AnimationDocs = std::make_shared<TAssetDocuments<HAnimationEditorState>>();
+		AnimationDocs->Icon            = ICON_FILM;
+		AnimationDocs->UntitledName    = "Untitled Animation";
+		AnimationDocs->GetPath         = [](const HAnimationEditorState& State) { return State.CurrentPath; };
+		AnimationDocs->ReleasePreview  = ReleaseAnimationPreviewContent;
+		AnimationDocs->DestroyDocument = [](HAnimationEditorState& State, EngineWorld& World) { DestroyAnimationEditor(State, World); };
 		HEditorWorkspace Animation;
 		Animation.Label      = ICON_FILM " Animation";
 		Animation.AssetTypes = { Reflection::FindStruct<AnimClip>() };
-		Animation.OpenAsset  = [AnimationState](HEditorState&, EngineWorld&, const std::string& Path) { return OpenAnimationAsset(*AnimationState, Path); };
-		Animation.Update     = [AnimationState](HEditorState& Editor, EngineWorld& World) { UpdateAnimationPreview(*AnimationState, World, Editor.DeltaTime); };
-		Animation.Render     = [AnimationState](HEditorState&, EngineWorld&, VkSemaphore Wait) { return AnimationState->Preview.Render(Wait); };
-		Animation.Draw       = [AnimationState](HEditorState&, EngineWorld& World) { DrawAnimationWorkspace(World, *AnimationState); };
-		Animation.Destroy    = [AnimationState](HEditorState&, EngineWorld& World) { DestroyAnimationEditor(*AnimationState, World); };
+		Animation.OpenAsset  = [AnimationDocs](HEditorState&, EngineWorld& World, const std::string& Path)
+		{
+			return AnimationDocs->OpenAsset(World, Path, [&](HAnimationEditorState& State) { return OpenAnimationAsset(State, Path); });
+		};
+		Animation.Update = [AnimationDocs](HEditorState& Editor, EngineWorld& World)
+		{
+			AnimationDocs->ApplyRequests(World);
+			if (HAnimationEditorState* State = AnimationDocs->GetActive())
+				UpdateAnimationPreview(*State, World, Editor.DeltaTime);
+		};
+		Animation.Render = [AnimationDocs](HEditorState&, EngineWorld&, VkSemaphore Wait)
+		{
+			HAnimationEditorState* State = AnimationDocs->GetActive();
+			return State != nullptr && State->Preview.IsInitialised() ? State->Preview.Render(Wait) : Wait;
+		};
+		Animation.Draw = [AnimationDocs](HEditorState&, EngineWorld& World)
+		{
+			DrawDocumentWorkspace(*AnimationDocs, [&](HAnimationEditorState& State, const auto& Host) { DrawAnimationWorkspace(World, State, Host); });
+		};
+		Animation.Destroy = [AnimationDocs](HEditorState&, EngineWorld& World) { AnimationDocs->DestroyAll(World); };
 		RegisterEditorWorkspace(std::move(Animation));
 	}
 

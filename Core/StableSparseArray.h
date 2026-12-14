@@ -84,6 +84,14 @@ namespace Columbus
 			return &dense[sparse[handle.index].dense_index];
 		}
 
+		const T* Get(Handle handle) const
+		{
+			if (!IsValid(handle))
+				return nullptr;
+
+			return &dense[sparse[handle.index].dense_index];
+		}
+
 
 		Handle GetHandleAtDenseIndex(size_t index) const
 		{

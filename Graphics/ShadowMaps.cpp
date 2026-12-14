@@ -605,11 +605,11 @@ namespace Columbus
 		for (u32 i = 0; i < Scene.Meshes.Size(); ++i)
 		{
 			const auto&     Mesh     = Scene.Meshes[i];
-			const Material* Material = Scene.Materials.Get(Mesh.MaterialId);
+			const MaterialShadingMode Mode = Scene.GetShadingMode(Mesh);
 
 			const bool HasGeometry   = Mesh.MeshResource && Mesh.MeshResource->IndicesCount;
-			const bool IsTransparent = Material && Material->ShadingMode == MaterialShadingMode::Transparent;
-			const bool IsRefractive  = Material && Material->ShadingMode == MaterialShadingMode::Refractive;
+			const bool IsTransparent = Mode == MaterialShadingMode::Transparent;
+			const bool IsRefractive  = Mode == MaterialShadingMode::Refractive;
 
 			if (!HasGeometry || IsTransparent || IsRefractive)
 			{
@@ -1134,8 +1134,7 @@ namespace Columbus
 		for (u32 ObjectId : View.Casters)
 		{
 			const auto&     Mesh     = Context.Scene->Meshes[ObjectId];
-			const Material* Material = Context.Scene->Materials.Get(Mesh.MaterialId);
-			const bool      Masked   = Material && Material->ShadingMode == MaterialShadingMode::Masked;
+			const bool      Masked   = Context.Scene->GetShadingMode(Mesh) == MaterialShadingMode::Masked;
 
 			GraphicsPipeline*& Pipeline = Pipelines[Masked ? 1 : 0];
 

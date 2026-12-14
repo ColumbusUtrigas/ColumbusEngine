@@ -10,6 +10,7 @@
 #include <Scene/LevelLightingAsset.h>
 #include <Scene/ThingsPhysics.h>
 #include <Graphics/RenderGraph.h>
+#include <Graphics/GPUResources.h>
 #include <Graphics/RenderPasses/RenderPasses.h>
 
 #include <limits.h>
@@ -48,18 +49,6 @@ namespace Columbus
 		device->DestroyBufferDeferred(buf);
 	}
 
-	static HStableTextureId GetOrAddSceneTexture(GPUScene* Scene, Texture2* Texture)
-	{
-		if (Scene == nullptr || Texture == nullptr)
-			return {};
-
-		HStableTextureId Handle = Scene->Textures.Find(Texture);
-		if (Scene->Textures.IsValid(Handle))
-			return Handle;
-
-		return Scene->Textures.Add(Texture);
-	}
-
 	// TODO: figure out a better way
 	static void EnforcePhysicsThingTypesLinkage()
 	{
@@ -88,7 +77,7 @@ namespace Columbus
 		{
 			RegisterAnimationAssetLoaders(Assets);
 
-			Assets.AssetLoaderFunctions[Reflection::FindStruct<Sound>()] = [this](const char* Path) -> void*
+			Assets.AssetLoaderFunctions[Reflection::FindStruct<Sound>()] = [this](const char* Path, void*) -> void*
 			{
 				Sound* Snd = new Sound();
 				if (!Snd->Load(Path))
@@ -106,27 +95,37 @@ namespace Columbus
 			};
 			Assets.AssetExtensions[Reflection::FindStruct<Sound>()] = "wav,ogg,mp3";
 
-			Assets.AssetLoaderFunctions[Reflection::FindStruct<Texture2>()] = [this](const char* Path) -> void*
+			Assets.AssetLoaderFunctions[Reflection::FindStruct<Texture2>()] = [this](const char* Path, void* Previous) -> void*
 			{
 				Texture2* tex = LoadTextureAssetForRuntime(Device, Path);
 				if (!tex)
 					return nullptr;
 				AddProfilingMemory(MemoryCounter_SceneTextures, tex->GetSize());
+
+				// a reload keeps the bindless slot, so materials sampling it follow without repacking
+				if (Texture2* Old = static_cast<Texture2*>(Previous))
+				{
+					tex->GPU = Old->GPU;
+					Old->GPU = {};
+					Device->Resources->UpdateTexture(tex->GPU, tex);
+				}
+				else
+				{
+					tex->GPU = Device->Resources->AddTexture(tex);
+				}
 				return tex;
 			};
 			Assets.AssetUnloaderFunctions[Reflection::FindStruct<Texture2>()] = [this](void* Asset)
 			{
 				Texture2* Texture = static_cast<Texture2*>(Asset);
-				while (SceneGPU->Textures.Remove(Texture))
-				{
-				}
+				Device->Resources->RemoveTexture(Texture->GPU);
 				RemoveProfilingMemory(MemoryCounter_SceneTextures, Texture->GetSize());
 				Device->DestroyTextureDeferred(Texture);
 			};
 
 			Assets.AssetExtensions[Reflection::FindStruct<Texture2>()] = "cas,dds,png,jpg,jpeg,exr,hdr,tiff,tga,bmp";
 
-			Assets.AssetLoaderFunctions[Reflection::FindStruct<Material>()] = [this](const char* Path) -> void*
+			Assets.AssetLoaderFunctions[Reflection::FindStruct<Material>()] = [this](const char* Path, void* Previous) -> void*
 			{
 				std::ifstream fs(Path);
 				if (!fs.is_open())
@@ -150,13 +149,24 @@ namespace Columbus
 				Material* Mat = new Material();
 				Reflection_DeserialiseStructJson((char*)Mat, MaterialType, json);
 				Assets.ResolveStructAssetReferences(MaterialType, Mat);
-				RefreshMaterial(Mat);
+
+				// a reload keeps the material slot, so meshes drawing it follow
+				if (Material* Old = static_cast<Material*>(Previous))
+				{
+					Mat->GPU = Old->GPU;
+					Old->GPU = {};
+					Device->Resources->UpdateMaterial(Mat->GPU, *Mat);
+				}
+				else
+				{
+					Mat->GPU = Device->Resources->AddMaterial(*Mat);
+				}
 				return Mat;
 			};
 			Assets.AssetUnloaderFunctions[Reflection::FindStruct<Material>()] = [this](void* Asset)
 			{
 				Material* Mat = static_cast<Material*>(Asset);
-				SceneGPU->Materials.Remove(Mat->StableId);
+				Device->Resources->RemoveMaterial(Mat->GPU);
 				delete Mat;
 			};
 			Assets.AssetExtensions[Reflection::FindStruct<Material>()] = "mat";
@@ -167,7 +177,7 @@ namespace Columbus
 				DestroyMeshRuntimeResources(mesh);
 				delete mesh;
 			};
-			Assets.AssetLoaderFunctions[Reflection::FindStruct<Mesh2>()] = [this](const char* Path) -> void*
+			Assets.AssetLoaderFunctions[Reflection::FindStruct<Mesh2>()] = [this](const char* Path, void*) -> void*
 			{
 				Mesh2* Mesh = LoadMeshAssetFromFile(Path);
 				if (Mesh == nullptr)
@@ -179,7 +189,7 @@ namespace Columbus
 			};
 			Assets.AssetExtensions[Reflection::FindStruct<Mesh2>()] = "cas,obj";
 
-			Assets.AssetLoaderFunctions[Reflection::FindStruct<HLevel>()] = [this](const char* Path) -> void*
+			Assets.AssetLoaderFunctions[Reflection::FindStruct<HLevel>()] = [this](const char* Path, void*) -> void*
 			{
 				return LoadLevelCLVL(Path);
 			};
@@ -190,7 +200,7 @@ namespace Columbus
 			};
 			Assets.AssetExtensions[Reflection::FindStruct<HLevel>()] = "clvl";
 
-			Assets.AssetLoaderFunctions[Reflection::FindStruct<HLevelLightingData>()] = [](const char* Path) -> void*
+			Assets.AssetLoaderFunctions[Reflection::FindStruct<HLevelLightingData>()] = [](const char* Path, void*) -> void*
 			{
 				return LoadLevelLightingDataAssetFromFile(Path);
 			};
@@ -203,16 +213,6 @@ namespace Columbus
 
 		SceneGPU = SPtr<GPUScene>(GPUScene::CreateGPUScene(Device), [this](GPUScene* Scene)
 		{
-			for (auto& Texture : Scene->Textures)
-			{
-				Device->DestroyTexture(Texture);
-			}
-
-			for (int i = 0; i < Scene->Decals.Size(); i++)
-			{
-				Device->DestroyTexture(Scene->Decals.Data()[i].Texture);
-			}
-
 			GPUScene::DestroyGPUScene(Scene, Device);
 		});
 
@@ -1124,25 +1124,10 @@ namespace Columbus
 
 	void EngineWorld::RefreshMaterial(Material* MaterialAsset)
 	{
-		if (MaterialAsset == nullptr || SceneGPU == nullptr)
+		if (MaterialAsset == nullptr)
 			return;
 
-		MaterialAsset->AlbedoId = GetOrAddSceneTexture(SceneGPU.get(), MaterialAsset->Albedo.Get());
-		MaterialAsset->NormalId = GetOrAddSceneTexture(SceneGPU.get(), MaterialAsset->Normal.Get());
-		MaterialAsset->OrmId = GetOrAddSceneTexture(SceneGPU.get(), MaterialAsset->Orm.Get());
-		MaterialAsset->EmissiveId = GetOrAddSceneTexture(SceneGPU.get(), MaterialAsset->Emissive.Get());
-
-		if (!SceneGPU->Materials.IsValid(MaterialAsset->StableId))
-		{
-			MaterialAsset->StableId = SceneGPU->Materials.Add(*MaterialAsset);
-		}
-
-		Material* SceneMaterial = SceneGPU->Materials.Get(MaterialAsset->StableId);
-		if (SceneMaterial)
-		{
-			*SceneMaterial = *MaterialAsset;
-			SceneMaterial->StableId = MaterialAsset->StableId;
-		}
+		Device->Resources->UpdateMaterial(MaterialAsset->GPU, *MaterialAsset);
 	}
 
 	HWorldIntersectionResult EngineWorld::CastRayClosestHit(const Geometry::Ray& Ray, float Distance, int CollisionMask)
@@ -1631,11 +1616,6 @@ namespace Columbus
 	{
 		Super::OnCreate();
 
-		Texture.Subscribe(this, [this](Texture2*)
-		{
-			bRenderStateDirty = true;
-		});
-
 		DecalHandle = World->SceneGPU->Decals.Add(GPUDecal());
 	}
 	void ADecal::OnDestroy()
@@ -1650,7 +1630,8 @@ namespace Columbus
 
 		World->SceneGPU->Decals.Get(DecalHandle)->Model = TransGlobal.GetMatrix();
 		World->SceneGPU->Decals.Get(DecalHandle)->ModelInverse = TransGlobal.GetMatrix().GetInverted();
-		World->SceneGPU->Decals.Get(DecalHandle)->Texture = Texture.Get();
+		// a reloaded texture keeps its slot, so this only changes when the decal's texture does
+		World->SceneGPU->Decals.Get(DecalHandle)->Texture = Texture.IsValid() ? Texture->GPU : HGPUTexture{};
 	}
 
 	void ALight::OnCreate()
@@ -1862,46 +1843,15 @@ namespace Columbus
 			assert(MaterialRef.IsValid());
 		MaterialIds.reserve(Materials.size());
 		for (AssetRef<Material>& MaterialRef : Materials)
-			MaterialIds.push_back(MaterialRef->StableId);
+			MaterialIds.push_back(MaterialRef->GPU);
 
+		// a reloaded mesh has new geometry, so the instance is rebuilt. Materials need nothing:
+		// a reloaded material (or texture) keeps its GPUResources slot.
 		Mesh.Subscribe(this, [this](Mesh2*)
 		{
-			if (Mesh.Get() != nullptr)
-			{
-				for (MeshPrimitive& Prim : Mesh->Primitives)
-				{
-					if (Prim.DefaultMaterial.IsValid())
-					{
-						World->RefreshMaterial(Prim.DefaultMaterial.Get());
-					}
-				}
-			}
-
-			for (AssetRef<Material>& MaterialRef : Materials)
-			{
-				if (MaterialRef.IsValid())
-				{
-					World->RefreshMaterial(MaterialRef.Get());
-				}
-			}
-
 			OnDestroy();
 			OnCreate();
 		});
-
-		for (AssetRef<Material>& MaterialRef : Materials)
-		{
-			MaterialRef.Subscribe(this, [this](Material* MaterialAsset)
-			{
-				if (MaterialAsset != nullptr)
-				{
-					World->RefreshMaterial(MaterialAsset);
-				}
-
-				OnDestroy();
-				OnCreate();
-			});
-		}
 
 		MeshInstance = World->SceneGPU->AddMeshInstance(*Mesh.Get(), GPUSceneMeshInstanceState{
 			.Transform = TransGlobal.GetMatrix(),
@@ -1955,7 +1905,7 @@ namespace Columbus
 
 		const Matrix MeshTransform = GetWorldTransform().GetMatrix();
 		for (size_t PrimitiveIndex = 0; PrimitiveIndex < Materials.size(); PrimitiveIndex++)
-			MaterialIds[PrimitiveIndex] = Materials[PrimitiveIndex]->StableId;
+			MaterialIds[PrimitiveIndex] = Materials[PrimitiveIndex]->GPU;
 
 		World->SceneGPU->UpdateMeshInstance(MeshInstance, GPUSceneMeshInstanceState{
 			.Transform = MeshTransform,

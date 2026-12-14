@@ -312,7 +312,10 @@ namespace Columbus
 		}
 
 	public:
-		using AssetLoaderFn = std::function<void* (const char* Path)>;
+		// Previous is the object being replaced when the asset is reloaded, nullptr on a first load.
+		// It stays alive until the loader returns and is destroyed with the unloader afterwards, so
+		// a loader can hand over what should keep its identity (e.g. GPU slots) on success.
+		using AssetLoaderFn = std::function<void* (const char* Path, void* Previous)>;
 		using AssetUnloaderFn = std::function<void(void* Asset)>;
 
 		std::unordered_map<const Reflection::Struct*, const char*>     AssetExtensions; // for asset picker

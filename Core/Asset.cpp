@@ -232,7 +232,7 @@ namespace Columbus
 			if (AssetLoaderFunctions.contains(Type))
 			{
 				// load asset using the registered loader function
-				Asset = AssetLoaderFunctions[Type](RealPath.c_str());
+				Asset = AssetLoaderFunctions[Type](RealPath.c_str(), nullptr);
 			}
 			else
 			{
@@ -291,7 +291,7 @@ namespace Columbus
 		void* NewAsset = nullptr;
 		if (AssetLoaderFunctions.contains(Record->Type))
 		{
-			NewAsset = AssetLoaderFunctions[Record->Type](RealPath.c_str());
+			NewAsset = AssetLoaderFunctions[Record->Type](RealPath.c_str(), Record->Asset);
 		}
 		else
 		{

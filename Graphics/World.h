@@ -245,7 +245,7 @@ namespace Columbus
 
 	protected:
 		HStableMeshInstanceId MeshInstance;
-		std::vector<HStableMaterialId> MaterialIds;
+		std::vector<HGPUMaterial> MaterialIds;
 		std::vector<Matrix> SkinMatrices;
 		std::vector<float> MorphWeights;
 
@@ -388,8 +388,10 @@ namespace Columbus
 		HLevel* LoadLevelCLVL(const char* Path);
 		ALevelThing* AddLevelInstance(AssetRef<HLevel> LevelAsset);
 
-		// TODO: rething these three
+		// Sends the material's current data to GPUResources (UpdateMaterial); call after editing it.
 		void RefreshMaterial(Material* MaterialAsset);
+
+		// TODO: move into GPUResources once meshes get a shared table (LOD/cluster streaming)
 		void BuildMeshRuntimeResources(Mesh2* MeshAsset, const std::string& AssetDebugName = {});
 		void DestroyMeshRuntimeResources(Mesh2* MeshAsset);
 

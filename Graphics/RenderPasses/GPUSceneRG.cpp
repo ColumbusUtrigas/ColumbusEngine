@@ -1,6 +1,7 @@
 #include "Core/CVar.h"
 #include "RenderPasses.h"
 #include "Graphics/ShaderCache.h"
+#include "Graphics/GPUResources.h"
 #include "Graphics/Vulkan/AccelerationStructureVulkan.h"
 #include "Graphics/Vulkan/BufferVulkan.h"
 
@@ -266,35 +267,15 @@ namespace Columbus
 
 	void UploadGPUSceneRG(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext)
 	{
+		// shared textures and materials changed since the last upload; the ring flush below sends them
+		GPUResources& Resources = *Graph.Device->Resources;
+		Resources.Flush();
+
 		Graph.Scene->Update();
 		if (DeferredContext)
 		{
 			PrepareShadows(Graph, View, DeferredContext->Shadows);
 		}
-
-		const auto GetTextureDenseIndex = [&Graph](TStableSparseArray<Texture2*>::Handle Handle) -> int
-		{
-			return Graph.Scene->Textures.GetDenseIndex(Handle);
-		};
-
-		const auto GetMaterialDenseIndex = [&Graph](TStableSparseArray<Material>::Handle Handle) -> int
-		{
-			return Graph.Scene->Materials.GetDenseIndex(Handle);
-		};
-
-		const auto GetMaterialFlags = [&Graph](const Material& Mat) -> int
-		{
-			Texture2** ppNormalTexture = Graph.Scene->Textures.Get(Mat.NormalId);
-			if (ppNormalTexture != nullptr && *ppNormalTexture != nullptr)
-			{
-				if ((*ppNormalTexture)->GetDesc().Format == TextureFormat::BC5)
-				{
-					return GPUMATERIAL_FLAG_NORMAL_RG;
-				}
-			}
-
-			return 0;
-		};
 
 		// Scene
 		{
@@ -434,7 +415,7 @@ namespace Columbus
 					.TangentsBufferAddress = bUseDeform ? Deform->Tangents->GetDeviceAddress() : Mesh.MeshResource->Tangents->GetDeviceAddress(),
 					.VertexCount = Mesh.MeshResource->VertexCount,
 					.IndexCount = Mesh.MeshResource->IndicesCount,
-					.MaterialId = GetMaterialDenseIndex(Mesh.MaterialId),
+					.MaterialId = Resources.Slot(Mesh.MaterialId),
 					.LightmapId = Graph.Scene->GetLightmapTextureIndex(Mesh.LightmapId), // bindless atlas texture
 					.PrevVertexBufferAddress = bUseDeform ? Deform->PrevVertices->GetDeviceAddress() : 0,
 					.MotionHistoryValid = (u32)Mesh.MotionHistoryValid,
@@ -444,33 +425,6 @@ namespace Columbus
 
 				((GPUSceneMeshCompact*)Ptr)[i] = Compact;
 				Mesh.UploadedThisFrame = true;
-			}
-		}
-
-		// Materials
-		if (Graph.Scene->Materials.Size() > 0)
-		{
-			u32 NumMaterials = (u32)Graph.Scene->Materials.Size();
-
-			void* Ptr = Graph.Device->UploadRing.UploadBufferMap(NumMaterials * sizeof(GPUMaterialCompact), 0, Graph.Scene->MaterialsBuffer);
-
-			for (u32 i = 0; i < NumMaterials; i++)
-			{
-				Material& Mat = Graph.Scene->Materials[i];
-				GPUMaterialCompact Compact{
-					.AlbedoFactor = Mat.AlbedoFactor,
-					.EmissiveFactor = Mat.EmissiveFactor,
-					.AlbedoId = GetTextureDenseIndex(Mat.AlbedoId),
-					.NormalId = GetTextureDenseIndex(Mat.NormalId),
-					.OrmID = GetTextureDenseIndex(Mat.OrmId),
-					.EmissiveId = GetTextureDenseIndex(Mat.EmissiveId),
-					.Roughness = Mat.Roughness,
-					.Metallic = Mat.Metallic,
-					.Flags = GetMaterialFlags(Mat),
-					.ShadingMode = (int)Mat.ShadingMode,
-					.AlphaCutoff = Mat.AlphaCutoff,
-				};
-				((GPUMaterialCompact*)Ptr)[i] = Compact;
 			}
 		}
 
@@ -531,8 +485,7 @@ namespace Columbus
 						: Mesh.MeshResource->BLAS;
 					Instance.Transform = Mesh.Transform;
 
-					const Material* Mat = Context.Scene->Materials.Get(Mesh.MaterialId);
-					Instance.AlphaTested = Mat != nullptr && Mat->ShadingMode == MaterialShadingMode::Masked;
+					Instance.AlphaTested = Context.Scene->GetShadingMode(Mesh) == MaterialShadingMode::Masked;
 				}
 
 				Context.Device->UpdateAccelerationStructureBuffer(Context.Scene->TLAS, Context.CommandBuffer, (u32)Context.Scene->Meshes.Size());

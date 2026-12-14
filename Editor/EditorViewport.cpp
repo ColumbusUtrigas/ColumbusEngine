@@ -3,6 +3,7 @@
 #include "Core/CVar.h"
 #include "Graphics/UIIcons.h"
 #include "Graphics/DebugUI.h"
+#include "Graphics/GPUResources.h"
 #include "Editor/CommonUI.h"
 
 #include <BulletCollision/CollisionShapes/btConvexHullShape.h>
@@ -288,14 +289,48 @@ namespace Columbus
 		Scene->Sky           = View.EffectsSettings.Sky;
 	}
 
+	void HPreviewViewport::TakeRenderer(HPreviewViewport& From)
+	{
+		if (&From == this || !From.IsInitialised())
+		{
+			return;
+		}
+
+		COLUMBUS_ASSERT_MESSAGE(!IsInitialised(), "TakeRenderer: this preview already has a renderer");
+
+		Scene           = std::move(From.Scene);
+		Graph           = std::move(From.Graph);
+		DeferredContext = std::move(From.DeferredContext);
+		BuildGraph      = std::move(From.BuildGraph);
+		KeyLight        = From.KeyLight;
+		KeyLightHandle  = From.KeyLightHandle;
+		DefaultMaterial = From.DefaultMaterial;
+
+		From.BuildGraph     = {};
+		From.Texture        = nullptr;
+		From.RenderedSize   = iVector2(0, 0);
+		From.KeyLight       = {};
+		From.KeyLightHandle = {};
+		From.DefaultMaterial = {};
+
+		// The last image and the temporal history belong to the previous owner's view.
+		Texture      = nullptr;
+		RenderedSize = iVector2(0, 0);
+		Scene->ResetHistory = true;
+	}
+
 	void HPreviewViewport::Destroy()
 	{
+		if (Scene != nullptr)
+		{
+			Scene->Device->Resources->RemoveMaterial(DefaultMaterial);
+		}
+
 		Texture = nullptr;
 		Graph.reset();
 		DeferredContext.reset();
 		Scene.reset();
 
-		TextureBindings.clear();
 		KeyLight        = {};
 		KeyLightHandle  = {};
 		DefaultMaterial = {};
@@ -320,11 +355,9 @@ namespace Columbus
 		Fallback.Roughness    = Roughness;
 		Fallback.Metallic     = Metallic;
 
-		DefaultMaterial = Scene->Materials.Add(Fallback);
-		if (Material* AddedMaterial = Scene->Materials.Get(DefaultMaterial))
-		{
-			AddedMaterial->StableId = DefaultMaterial;
-		}
+		GPUResources& Resources = *Scene->Device->Resources;
+		Resources.RemoveMaterial(DefaultMaterial);
+		DefaultMaterial = Resources.AddMaterial(Fallback);
 	}
 
 	void HPreviewViewport::BeginFrame()
@@ -409,93 +442,10 @@ namespace Columbus
 		return Results.FinishSemaphore;
 	}
 
-	HStableTextureId HPreviewViewport::AcquireTexture(Texture2* TextureToBind)
-	{
-		if (TextureToBind == nullptr)
-		{
-			return {};
-		}
-
-		HTextureBinding& Binding = TextureBindings[TextureToBind];
-		if (Binding.RefCount == 0)
-		{
-			Binding.Handle = Scene->Textures.Add(TextureToBind);
-		}
-
-		Binding.RefCount++;
-		return Binding.Handle;
-	}
-
-	void HPreviewViewport::ReleaseTexture(Texture2* TextureToRelease)
-	{
-		if (TextureToRelease == nullptr)
-		{
-			return;
-		}
-
-		const auto It = TextureBindings.find(TextureToRelease);
-		if (It == TextureBindings.end())
-		{
-			COLUMBUS_ASSERT_MESSAGE(false, "Releasing a texture that is not bound to the preview scene");
-			return;
-		}
-
-		It->second.RefCount--;
-		if (It->second.RefCount <= 0)
-		{
-			Scene->Textures.Remove(It->second.Handle);
-			TextureBindings.erase(It);
-		}
-	}
-
 	HPreviewMeshInstance HPreviewViewport::AddMesh(Mesh2& Mesh, std::span<const Matrix> SkinMatrices, std::span<const float> MorphWeights)
 	{
 		HPreviewMeshInstance Instance;
 		Instance.Mesh = &Mesh;
-
-		// Primitives sharing a source material share its preview copy.
-		std::unordered_map<Material*, HStableMaterialId> CopiedMaterials;
-
-		const auto AcquireInstanceTexture = [this, &Instance](Texture2* TextureToBind) -> HStableTextureId
-		{
-			if (TextureToBind == nullptr)
-			{
-				return {};
-			}
-
-			Instance.BoundTextures.push_back(TextureToBind);
-			return AcquireTexture(TextureToBind);
-		};
-
-		const auto GetPrimitiveMaterial = [&](AssetRef<Material>& MaterialRef) -> HStableMaterialId
-		{
-			if (!MaterialRef.IsValid())
-			{
-				return DefaultMaterial;
-			}
-
-			Material* SourceMaterial = MaterialRef.Get();
-			if (const auto It = CopiedMaterials.find(SourceMaterial); It != CopiedMaterials.end())
-			{
-				return It->second;
-			}
-
-			Material PreviewMaterial = *SourceMaterial;
-			PreviewMaterial.AlbedoId   = AcquireInstanceTexture(PreviewMaterial.Albedo.Get());
-			PreviewMaterial.NormalId   = AcquireInstanceTexture(PreviewMaterial.Normal.Get());
-			PreviewMaterial.OrmId      = AcquireInstanceTexture(PreviewMaterial.Orm.Get());
-			PreviewMaterial.EmissiveId = AcquireInstanceTexture(PreviewMaterial.Emissive.Get());
-
-			const HStableMaterialId Handle = Scene->Materials.Add(PreviewMaterial);
-			if (Material* AddedMaterial = Scene->Materials.Get(Handle))
-			{
-				AddedMaterial->StableId = Handle;
-			}
-
-			Instance.OwnedMaterials.push_back(Handle);
-			CopiedMaterials[SourceMaterial] = Handle;
-			return Handle;
-		};
 
 		Instance.PrimitiveMaterials.reserve(Mesh.Primitives.size());
 		for (MeshPrimitive& Primitive : Mesh.Primitives)
@@ -503,7 +453,7 @@ namespace Columbus
 			COLUMBUS_ASSERT(Primitive.GPU.Vertices != nullptr);
 			COLUMBUS_ASSERT(Primitive.GPU.Indices != nullptr);
 
-			Instance.PrimitiveMaterials.push_back(GetPrimitiveMaterial(Primitive.DefaultMaterial));
+			Instance.PrimitiveMaterials.push_back(Primitive.DefaultMaterial.IsValid() ? Primitive.DefaultMaterial->GPU : DefaultMaterial);
 		}
 
 		if (!Mesh.Primitives.empty())
@@ -541,16 +491,6 @@ namespace Columbus
 			if (Scene->IsMeshInstanceValid(Instance.Handle))
 			{
 				Scene->RemoveMeshInstance(Instance.Handle);
-			}
-
-			for (HStableMaterialId Handle : Instance.OwnedMaterials)
-			{
-				Scene->Materials.Remove(Handle);
-			}
-
-			for (Texture2* BoundTexture : Instance.BoundTextures)
-			{
-				ReleaseTexture(BoundTexture);
 			}
 		}
 

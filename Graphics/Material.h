@@ -16,6 +16,31 @@ namespace Columbus
 		Masked = 3,
 	};
 
+	// Shader-visible packed material, see GPUScene.hlsli. Texture ids are bindless slots.
+	struct GPUMaterialCompact
+	{
+		Vector4 AlbedoFactor;
+		Vector4 EmissiveFactor;
+
+		int AlbedoId;
+		int NormalId;
+		int OrmID;
+		int EmissiveId;
+
+		float Roughness;
+		float Metallic;
+
+		int Flags;
+		int ShadingMode;
+		float AlphaCutoff;
+		int _pad[3];
+	};
+
+	static constexpr int GPUMATERIAL_FLAG_NORMAL_RG = 1 << 0;
+
+	// Slot of a material in the shared material table, see GPUResources.
+	using HGPUMaterial = TStableSparseArray<GPUMaterialCompact>::Handle;
+
 	struct Material
 	{
 		Vector4 AlbedoFactor;
@@ -29,18 +54,13 @@ namespace Columbus
 		AssetRef<Texture2> Orm; // r - occlusion, g - roughness, b - metallic, a - unused
 		AssetRef<Texture2> Emissive;
 
-		// texture GPU scene proxies
-		TStableSparseArray<Texture2*>::Handle AlbedoId;
-		TStableSparseArray<Texture2*>::Handle NormalId;
-		TStableSparseArray<Texture2*>::Handle OrmId;
-		TStableSparseArray<Texture2*>::Handle EmissiveId;
-
 		// used when no Orm
 		float Roughness = 1;
 		float Metallic = 0;
 
-		// GPUScene ref
-		TStableSparseArray<Material>::Handle StableId;
+		// Slot in GPUResources, owned by whoever added it (the asset loader for assets).
+		// After changing the fields above, call GPUResources::UpdateMaterial.
+		HGPUMaterial GPU;
 	};
 
 }

@@ -198,8 +198,8 @@ namespace Columbus
 
 	static bool IsTransparentMesh(const SPtr<GPUScene>& Scene, const GPUSceneMesh& Mesh)
 	{
-		const Material* Mat = Scene->Materials.Get(Mesh.MaterialId);
-		return Mat != nullptr && (Mat->ShadingMode == MaterialShadingMode::Transparent || Mat->ShadingMode == MaterialShadingMode::Refractive);
+		const MaterialShadingMode Mode = Scene->GetShadingMode(Mesh);
+		return Mode == MaterialShadingMode::Transparent || Mode == MaterialShadingMode::Refractive;
 	}
 
 	static float DistanceSquared(const Vector3& A, const Vector3& B)

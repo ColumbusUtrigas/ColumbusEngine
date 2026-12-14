@@ -76,7 +76,7 @@ namespace Columbus
 		Reflection::EnforceTypeLinkage<AnimKeyFloat>();
 		Reflection::EnforceTypeLinkage<EAnimInterpolation>();
 
-		Assets.AssetLoaderFunctions[Reflection::FindStruct<Skeleton>()] = [](const char* Path) -> void*
+		Assets.AssetLoaderFunctions[Reflection::FindStruct<Skeleton>()] = [](const char* Path, void*) -> void*
 		{
 			return LoadSkeletonAssetFromFile(Path);
 		};
@@ -86,7 +86,7 @@ namespace Columbus
 		};
 		Assets.AssetExtensions[Reflection::FindStruct<Skeleton>()] = "cskel";
 
-		Assets.AssetLoaderFunctions[Reflection::FindStruct<AnimClip>()] = [](const char* Path) -> void*
+		Assets.AssetLoaderFunctions[Reflection::FindStruct<AnimClip>()] = [](const char* Path, void*) -> void*
 		{
 			return LoadAnimClipAssetFromFile(Path);
 		};

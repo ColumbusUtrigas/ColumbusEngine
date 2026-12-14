@@ -33,7 +33,6 @@ namespace Columbus
 	struct GPUSceneMesh;
 	struct GPUSceneMeshInstance;
 
-	using HStableMaterialId       = TStableSparseArray<Material>::Handle;
 	using HStableMeshId           = TStableSparseArray<GPUSceneMesh>::Handle;
 	using HStableMeshInstanceId   = TStableSparseArray<GPUSceneMeshInstance>::Handle;
 
@@ -73,7 +72,7 @@ namespace Columbus
 
 		Matrix Transform;
 		Matrix PrevTransform = Matrix(1);
-		HStableMaterialId MaterialId{};
+		HGPUMaterial MaterialId{};
 		// Lightmap atlas of the owning instance, or -1; see ApplyLightmapLayout.
 		int LightmapId = -1;
 		int LightmapAtlasSize = 0;
@@ -86,7 +85,7 @@ namespace Columbus
 	struct GPUSceneMeshInstanceState
 	{
 		Matrix Transform = Matrix(1);
-		std::span<const HStableMaterialId> Materials;
+		std::span<const HGPUMaterial> Materials;
 		std::span<const Matrix> SkinMatrices;
 		std::span<const float> MorphWeights;
 	};
@@ -198,29 +197,8 @@ namespace Columbus
 	{
 		Matrix Model;
 		Matrix ModelInverse;
-		Texture2* Texture;
+		HGPUTexture Texture{}; // GPUResources texture, owned by the decal's texture asset
 	};
-
-	struct GPUMaterialCompact
-	{
-		Vector4 AlbedoFactor;
-		Vector4 EmissiveFactor;
-
-		int AlbedoId;
-		int NormalId;
-		int OrmID;
-		int EmissiveId;
-
-		float Roughness;
-		float Metallic;
-
-		int Flags;
-		int ShadingMode;
-		float AlphaCutoff;
-		int _pad[3];
-	};
-
-	static constexpr int GPUMATERIAL_FLAG_NORMAL_RG = 1 << 0;
 
 	struct GPUViewCamera
 	{
@@ -312,11 +290,11 @@ namespace Columbus
 
 	// One lightmap atlas: a texture of 3 x 3 tiles of AtlasSize texels, one tile per SG lobe
 	// (see Shaders/Lightmaps/LightmapSG.hlsli). BC6H once baked; RGBA16F while a bake is
-	// in progress. The texture is registered in GPUScene::Textures for bindless sampling.
+	// in progress. The texture takes a slot in GPUResources for bindless sampling.
 	struct GPULightmapAtlas
 	{
 		Texture2* Texture = nullptr;
-		TStableSparseArray<Texture2*>::Handle TextureId{};
+		HGPUTexture TextureId{};
 		int AtlasSize = 0;
 	};
 
@@ -350,7 +328,6 @@ namespace Columbus
 	};
 
 	using HStableLightId     = TStableSparseArray<GPULight>::Handle;
-	using HStableTextureId   = TStableSparseArray<Texture2*>::Handle;
 	using HStableDecalId     = TStableSparseArray<GPUDecal>::Handle;
 	using HStableParticlesId = TStableSparseArray<GPUSceneParticles>::Handle;
 	using HStableIrradianceVolumeId  = TStableSparseArray<GPUIrradianceVolume>::Handle;
@@ -359,7 +336,6 @@ namespace Columbus
 	struct GPUScene
 	{
 		static constexpr int MaxMeshes    = 8192;
-		static constexpr int MaxMaterials = 8192;
 		static constexpr int MaxGPULights = 8192;
 		static constexpr int MaxDecals    = 8192;
 		static constexpr int MaxSkinMatrices = 65536;
@@ -369,8 +345,6 @@ namespace Columbus
 
 		TStableSparseArray<GPUSceneMeshInstance> MeshInstances;
 		TStableSparseArray<GPUSceneMesh> Meshes;
-		TStableSparseArray<Material>     Materials;
-		TStableSparseArray<Texture2*>    Textures;
 		TStableSparseArray<GPULight>     Lights;
 		TStableSparseArray<GPUDecal>     Decals;
 		TStableSparseArray<GPUSceneParticles> Particles;
@@ -401,10 +375,14 @@ namespace Columbus
 		Buffer* SceneBuffer = nullptr;
 		Buffer* LightsBuffer = nullptr;
 		Buffer* MeshesBuffer = nullptr;
-		Buffer* MaterialsBuffer = nullptr;
 		Buffer* DecalsBuffers = nullptr;
 		Buffer* SkinMatricesBuffer = nullptr;
 		Buffer* MorphWeightsBuffer = nullptr;
+
+		// Set 1 of the GPUScene shaders: the buffers above, GPUResources' materials and the scene
+		// sampler. Made once with the scene (the buffers never move); set 0 is GPUResources' textures.
+		VkDescriptorSetLayout SceneSetLayout = VK_NULL_HANDLE;
+		VkDescriptorSet       SceneSet       = VK_NULL_HANDLE;
 
 		// Linearly Transformed Cosines (LTC)
 		Texture2* LTC_1 = nullptr;
@@ -420,6 +398,8 @@ namespace Columbus
 		void Update();
 		void SavePreviousMeshTransforms();
 		Box GetMeshBounds(const GPUSceneMesh& Mesh);
+		// Shading mode of the mesh's material in GPUResources; Opaque when it has none.
+		MaterialShadingMode GetShadingMode(const GPUSceneMesh& Mesh) const;
 		void UpdateShadowCaster(HStableMeshId Id, bool Removed = false);
 		void RebuildShadowCasters(GPULight& Light);
 

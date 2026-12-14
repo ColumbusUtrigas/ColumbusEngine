@@ -7,6 +7,7 @@
 #include <Core/Blob.h>
 #include <Graphics/Core/Types.h>
 #include <Core/Reflection.h>
+#include <Core/StableSparseArray.h>
 
 namespace Columbus
 {
@@ -180,6 +181,11 @@ namespace Columbus
 		Blob Pixels;
 	};
 
+	class Texture2;
+
+	// Slot of a texture in the shared bindless table, see GPUResources.
+	using HGPUTexture = TStableSparseArray<Texture2*>::Handle;
+
 	class Texture2
 	{
 	private:
@@ -195,6 +201,9 @@ namespace Columbus
 		TextureImportSettings ImportSettings;
 		TextureStoredPixels Source;
 		TextureStoredPixels Cooked;
+
+		// Bindless slot, set by whoever added the texture to GPUResources (the asset loader for assets).
+		HGPUTexture GPU;
 
 		const TextureDesc2& GetDesc() const { return _Desc; }
 		u64 GetSize() const { return Size; }
