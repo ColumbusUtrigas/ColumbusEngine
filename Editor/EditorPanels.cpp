@@ -18,6 +18,7 @@
 #include <array>
 #include <filesystem>
 #include <optional>
+#include <unordered_set>
 
 #ifdef _WIN32
 	#define WIN32_LEAN_AND_MEAN
@@ -194,6 +195,7 @@ namespace Columbus
 		std::string FullPath;    // absolute path
 		bool bIsDirectory = false;
 		std::string Extension;   // e.g. ".clvl" or ".cas"
+		std::string RelativePath; // to DataPath, with '/': the asset's path in refs and the index
 		const Reflection::Struct* AssetType = nullptr;
 	};
 
@@ -270,7 +272,10 @@ namespace Columbus
 			const std::filesystem::path RelativePath = std::filesystem::relative(It->path(), DataPath, RelativeError); // full relative path
 			AssetEntry Entry;
 			if (!RelativeError && MakeAssetEntry(*It, RelativePath, false, Entry))
+			{
+				Entry.RelativePath = RelativePath.generic_string();
 				OutAll.push_back(std::move(Entry));
+			}
 		}
 
 		// sort by relative path
@@ -293,7 +298,10 @@ namespace Columbus
 		{
 			AssetEntry Entry;
 			if (MakeAssetEntry(*It, It->path().filename(), true, Entry))
+			{
+				Entry.RelativePath = (std::filesystem::path(s_CurrentRelPath) / It->path().filename()).generic_string();
 				s_CurrentEntries.push_back(std::move(Entry));
+			}
 		}
 
 		// sort: directories first, then files, both alphabetical
@@ -367,24 +375,165 @@ namespace Columbus
 		return s_AssetFilter == EAssetFilter::All || Entry.bIsDirectory || GetAssetFilterGroup(Entry.AssetType) == s_AssetFilter;
 	}
 
-	// One asset browser row: a selectable with the type icon tinted, the name, and the type faint on the right.
-	static void DrawAssetRow(const AssetEntry& Entry, const char* Icon, const std::string& Text, bool bSelected)
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Asset items: rows (the default) or a grid of tiles, each in three sizes, with thumbnails
+
+	enum class EAssetView { List, Grid };
+	static int s_AssetView = (int)EAssetView::List;
+	static int s_AssetViewSize = 0; // small, medium, large
+	static const char* const GAssetViewSizeNames[] = { "Small", "Medium", "Large" };
+
+	// Laid out per frame: grid tiles flow and wrap; the hovered asset gets its card after the list
+	static int                       s_AssetItemCount = 0;
+	static float                     s_AssetItemsRightX = 0.0f;
+	static std::optional<AssetEntry> s_HoverCardEntry;
+
+	// The search's matches, from the asset index (HAssetIndex::Query); run again when the text
+	// changes or the index has scanned. Until the index is open, the text matches paths.
+	struct HAssetSearch
+	{
+		std::string Text;
+		u64 ScansDone = 0;
+		bool bRun = false;
+		bool bIndexed = false;
+		std::unordered_set<std::string> Paths; // lower case
+		std::string Error;
+	};
+	static HAssetSearch s_AssetSearch;
+
+	static const char* const GAssetSearchHelp =
+		"Words match the path, all of them:  ladder rail\n"
+		"\"office light\"        a phrase\n"
+		"-glass               leaves out what a term matches\n"
+		"type:mesh,texture    level, mesh, texture, material, particle, anim, sound\n"
+		"in:Levels/01_office  that folder and those in it\n"
+		"uses:Concrete.mat    assets using it (direct references)\n"
+		"usedby:01_office     assets it uses\n"
+		"is:unused            nothing references it\n"
+		"is:broken            references a missing file\n"
+		"is:error             the file could not be read\n"
+		"Triangles>10k  Cooked.Width>=2048  Compression:BC7  Things>64\n"
+		"                     facts, as the hover card lists them\n"
+		"size>1mb             file size (kb, mb, gb; k, m, g are 1000s)";
+
+	static void UpdateAssetSearch(HEditorState& EditorState, const std::string& Text)
+	{
+		HAssetIndex* Index = EditorState.Thumbnails.GetIndex();
+		const u64 ScansDone = EditorState.AssetIndexer.GetStatus().ScansDone;
+		HAssetSearch& Search = s_AssetSearch;
+		if (Search.bRun && Search.Text == Text && Search.ScansDone == ScansDone && Search.bIndexed == (Index != nullptr))
+			return;
+
+		Search.Text = Text;
+		Search.ScansDone = ScansDone;
+		Search.bRun = true;
+		Search.bIndexed = Index != nullptr;
+		Search.Paths.clear();
+		Search.Error.clear();
+		if (Index == nullptr)
+			return;
+
+		std::vector<HAssetIndexAsset> Assets;
+		if (!Index->Query(Text, Assets))
+		{
+			Search.Error = Index->GetError();
+			return;
+		}
+		for (const HAssetIndexAsset& Asset : Assets)
+		{
+			std::string Path = Asset.Path;
+			std::transform(Path.begin(), Path.end(), Path.begin(), ::tolower);
+			Search.Paths.insert(std::move(Path));
+		}
+	}
+
+	static bool PassesAssetSearch(const AssetEntry& Entry)
+	{
+		std::string Path = s_AssetSearch.bIndexed ? Entry.RelativePath : Entry.DisplayName;
+		std::transform(Path.begin(), Path.end(), Path.begin(), ::tolower);
+		if (s_AssetSearch.bIndexed)
+			return s_AssetSearch.Paths.contains(Path);
+
+		std::string Text = s_AssetSearch.Text;
+		std::transform(Text.begin(), Text.end(), Text.begin(), ::tolower);
+		return Path.find(Text) != std::string::npos;
+	}
+
+	static float GetAssetRowHeight()
+	{
+		const float Heights[] = { ImGui::GetFrameHeight() - 2.0f, 34.0f, 52.0f };
+		return Heights[s_AssetViewSize];
+	}
+
+	static float GetAssetTileSize()
+	{
+		const float Sizes[] = { 64.0f, 96.0f, 136.0f };
+		return Sizes[s_AssetViewSize];
+	}
+
+	static bool HasAssetThumbnail(const AssetEntry& Entry)
+	{
+		const EAssetFilter Group = GetAssetFilterGroup(Entry.AssetType);
+		return !Entry.bIsDirectory && (Group == EAssetFilter::Levels || Group == EAssetFilter::Meshes || Group == EAssetFilter::Textures || Group == EAssetFilter::Materials);
+	}
+
+	// The type's name without its namespace, or null
+	static const char* GetAssetTypeLabel(const AssetEntry& Entry)
+	{
+		if (Entry.bIsDirectory || Entry.AssetType == nullptr || Entry.AssetType->Name == nullptr)
+			return nullptr;
+		const char* Separator = strrchr(Entry.AssetType->Name, ':');
+		return Separator != nullptr ? Separator + 1 : Entry.AssetType->Name;
+	}
+
+	static ImVec4 GetAssetIconColour(const AssetEntry& Entry)
+	{
+		return Entry.bIsDirectory ? DebugUI::Srgb(0xC9A55A) : GetAssetFilterColour(GetAssetFilterGroup(Entry.AssetType));
+	}
+
+	// The thumbnail filling the box, or the type icon centred on a field-coloured square
+	static void DrawAssetPicture(HEditorState& Editor, const AssetEntry& Entry, const char* Icon, ImVec2 Min, ImVec2 Max, bool bBackground)
+	{
+		ImDrawList* Draw = ImGui::GetWindowDrawList();
+		const ImTextureID Thumbnail = HasAssetThumbnail(Entry) ? Editor.Thumbnails.Get(Entry.RelativePath) : ImTextureID{};
+		if (Thumbnail != ImTextureID{})
+		{
+			Draw->AddImageRounded(Thumbnail, Min, Max, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 3.0f);
+			return;
+		}
+
+		if (bBackground)
+			Draw->AddRectFilled(Min, Max, ImGui::GetColorU32(DebugUI::GetTheme().Field), 3.0f);
+		ImFont* Font = DebugUI::GetFont(DebugUI::EFont::Regular);
+		const float FontSize = bBackground ? Math::Max(DebugUI::DefaultFontSize, (Max.y - Min.y) * 0.42f) : DebugUI::DefaultFontSize;
+		const ImVec2 Size = Font->CalcTextSizeA(FontSize, FLT_MAX, 0.0f, Icon);
+		const ImVec2 Pos(IM_TRUNC((Min.x + Max.x - Size.x) * 0.5f), IM_TRUNC((Min.y + Max.y - Size.y) * 0.5f));
+		Draw->AddText(Font, FontSize, Pos, ImGui::GetColorU32(GetAssetIconColour(Entry)), Icon);
+	}
+
+	// A row: picture, the name, and the type faint on the right
+	static void DrawAssetRow(HEditorState& Editor, const AssetEntry& Entry, const char* Icon, const std::string& Text, bool bSelected)
 	{
 		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
-		const float Height = ImGui::GetFrameHeight() - 2.0f;
+		const float Height = GetAssetRowHeight();
 		ImGui::Selectable("##AssetRow", bSelected, ImGuiSelectableFlags_SpanAvailWidth, ImVec2(0.0f, Height));
+		if (!ImGui::IsItemVisible())
+			return;
+
 		const ImVec2 Min = ImGui::GetItemRectMin();
 		const ImVec2 Max = ImGui::GetItemRectMax();
 		const float Y = IM_TRUNC((Min.y + Max.y - ImGui::GetFontSize()) * 0.5f);
 		ImDrawList* Draw = ImGui::GetWindowDrawList();
-		const ImVec4 IconColour = Entry.bIsDirectory ? DebugUI::Srgb(0xC9A55A) : GetAssetFilterColour(GetAssetFilterGroup(Entry.AssetType));
-		Draw->AddText(ImVec2(Min.x + 4.0f, Y), ImGui::GetColorU32(IconColour), Icon);
-		const float TextX = Min.x + 4.0f + ImGui::CalcTextSize(Icon).x + 7.0f;
+
+		const float Inset = s_AssetViewSize == 0 ? 1.0f : 3.0f;
+		const float Box = Height - Inset * 2.0f;
+		const ImVec2 BoxMin(Min.x + 3.0f, Min.y + Inset);
+		DrawAssetPicture(Editor, Entry, Icon, BoxMin, ImVec2(BoxMin.x + Box, BoxMin.y + Box), s_AssetViewSize > 0);
+		const float TextX = BoxMin.x + Box + 7.0f;
 
 		float RightX = Max.x - 6.0f;
-		if (!Entry.bIsDirectory && Entry.AssetType != nullptr && Entry.AssetType->Name)
+		if (const char* TypeName = GetAssetTypeLabel(Entry))
 		{
-			const char* TypeName = Entry.AssetType->Name;
 			const float TypeWidth = ImGui::CalcTextSize(TypeName).x;
 			if (Max.x - TextX > TypeWidth + 80.0f)
 			{
@@ -395,6 +544,191 @@ namespace Columbus
 		Draw->PushClipRect(ImVec2(TextX, Min.y), ImVec2(RightX, Max.y), true);
 		Draw->AddText(ImVec2(TextX, Y), ImGui::GetColorU32(Theme.Text), Text.c_str());
 		Draw->PopClipRect();
+	}
+
+	// A tile: picture, the file name under it
+	static void DrawAssetTile(HEditorState& Editor, const AssetEntry& Entry, const char* Icon, const std::string& Text, bool bSelected)
+	{
+		const float Tile = GetAssetTileSize();
+		const float LabelHeight = ImGui::GetTextLineHeight() + 6.0f;
+		ImGui::Selectable("##AssetTile", bSelected, ImGuiSelectableFlags_None, ImVec2(Tile, Tile + LabelHeight));
+		if (!ImGui::IsItemVisible())
+			return;
+
+		const ImVec2 Min = ImGui::GetItemRectMin();
+		const ImVec2 Max = ImGui::GetItemRectMax();
+		DrawAssetPicture(Editor, Entry, Icon, ImVec2(Min.x + 4.0f, Min.y + 4.0f), ImVec2(Max.x - 4.0f, Min.y + Tile - 4.0f), true);
+
+		const size_t Slash = Text.find_last_of('/');
+		const char* Name = Text.c_str() + (Slash == std::string::npos ? 0 : Slash + 1);
+		const float NameWidth = ImGui::CalcTextSize(Name).x;
+		const float LabelY = Min.y + Tile;
+		const float LabelX = NameWidth < Tile - 8.0f ? IM_TRUNC(Min.x + (Tile - NameWidth) * 0.5f) : Min.x + 4.0f;
+		ImGui::PushStyleColor(ImGuiCol_Text, DebugUI::GetTheme().Text);
+		ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), ImVec2(LabelX, LabelY), ImVec2(Max.x - 4.0f, Max.y), Max.x - 4.0f, Name, nullptr, nullptr);
+		ImGui::PopStyleColor();
+	}
+
+	// One asset in the current view; afterwards the item is its selectable, for clicks and menus
+	static void DrawAssetItem(HEditorState& Editor, const AssetEntry& Entry, const char* Icon, const std::string& Text, bool bSelected)
+	{
+		if (s_AssetView == (int)EAssetView::Grid)
+		{
+			if (s_AssetItemCount > 0)
+			{
+				ImGui::SameLine();
+				if (ImGui::GetCursorScreenPos().x + GetAssetTileSize() > s_AssetItemsRightX)
+					ImGui::NewLine();
+			}
+			DrawAssetTile(Editor, Entry, Icon, Text, bSelected);
+		}
+		else
+		{
+			DrawAssetRow(Editor, Entry, Icon, Text, bSelected);
+		}
+		s_AssetItemCount++;
+
+		// Drag it into the viewport, Things or an asset field: its picture and name go along
+		if (!Entry.bIsDirectory && Entry.AssetType != nullptr && ImGui::BeginDragDropSource())
+		{
+			Editor::SetAssetDragPayload(Entry.AssetType, Entry.RelativePath);
+			const float Box = ImGui::GetFrameHeight() * 1.5f;
+			const ImVec2 Min = ImGui::GetCursorScreenPos();
+			ImGui::Dummy(ImVec2(Box, Box));
+			DrawAssetPicture(Editor, Entry, Icon, Min, ImVec2(Min.x + Box, Min.y + Box), true);
+			ImGui::SameLine();
+			ImGui::AlignTextToFramePadding();
+			const size_t Slash = Entry.RelativePath.find_last_of('/');
+			ImGui::TextUnformatted(Entry.RelativePath.c_str() + (Slash == std::string::npos ? 0 : Slash + 1));
+			ImGui::EndDragDropSource();
+		}
+		else if (!Entry.bIsDirectory && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) && ImGui::GetDragDropPayload() == nullptr)
+		{
+			s_HoverCardEntry = Entry;
+		}
+	}
+
+	static std::string FormatAssetCount(double Value)
+	{
+		std::string Digits = std::to_string((u64)Math::Max(Value, 0.0));
+		for (int i = (int)Digits.size() - 3; i > 0; i -= 3)
+			Digits.insert((size_t)i, ",");
+		return Digits;
+	}
+
+	static std::string FormatAssetFileSize(u64 Bytes)
+	{
+		char Buffer[32];
+		if (Bytes >= 1024ull * 1024)
+			snprintf(Buffer, sizeof(Buffer), "%.1f MB", Bytes / (1024.0 * 1024.0));
+		else if (Bytes >= 1024)
+			snprintf(Buffer, sizeof(Buffer), "%.0f KB", Bytes / 1024.0);
+		else
+			snprintf(Buffer, sizeof(Buffer), "%llu bytes", (unsigned long long)Bytes);
+		return Buffer;
+	}
+
+	// Large thumbnail, name, type and size, the facts that say most about it, and what uses it
+	static void DrawAssetHoverCard(HEditorState& Editor, const AssetEntry& Entry)
+	{
+		struct HCard
+		{
+			std::string Path;
+			int         Frame = 0;
+			std::string Size;
+			std::string Facts;
+			std::string Uses;
+		};
+		static HCard Card;
+
+		HAssetIndex* Index = Editor.Thumbnails.GetIndex();
+		if (Card.Path != Entry.RelativePath || ImGui::GetFrameCount() - Card.Frame > 60)
+		{
+			Card = HCard();
+			Card.Path = Entry.RelativePath;
+			Card.Frame = ImGui::GetFrameCount();
+
+			HAssetIndexAsset Asset;
+			std::vector<HAssetIndexFact> Facts;
+			std::vector<std::string> Uses, UsedBy;
+			if (Index != nullptr && Index->GetAsset(Entry.RelativePath, Asset))
+			{
+				Card.Size = FormatAssetFileSize(Asset.Size);
+				Index->GetFacts(Entry.RelativePath, Facts);
+				Index->GetDependencies(Entry.RelativePath, false, Uses);
+				Index->GetDependencies(Entry.RelativePath, true, UsedBy);
+			}
+
+			const auto Find = [&](const char* Key) -> const HAssetIndexFact*
+			{
+				for (const HAssetIndexFact& Fact : Facts)
+					if (Fact.Key == Key)
+						return &Fact;
+				return nullptr;
+			};
+
+			const EAssetFilter Group = GetAssetFilterGroup(Entry.AssetType);
+			if (Group == EAssetFilter::Textures)
+			{
+				const HAssetIndexFact* Width = Find("Width");
+				const HAssetIndexFact* Height = Find("Height");
+				const HAssetIndexFact* Compression = Find("Compression");
+				if (Width && Height)
+					Card.Facts = FormatAssetCount(Width->Number) + " x " + FormatAssetCount(Height->Number);
+				if (Compression && Compression->bHasText)
+					Card.Facts += (Card.Facts.empty() ? "" : "  ") + Compression->Text;
+			}
+			else if (Group == EAssetFilter::Meshes)
+			{
+				const HAssetIndexFact* Vertices = Find("Vertices");
+				const HAssetIndexFact* Triangles = Find("Triangles");
+				if (Vertices)
+					Card.Facts = FormatAssetCount(Vertices->Number) + " vertices";
+				if (Triangles)
+					Card.Facts += (Card.Facts.empty() ? "" : "  ") + FormatAssetCount(Triangles->Number) + " triangles";
+			}
+			else if (Group == EAssetFilter::Levels)
+			{
+				if (const HAssetIndexFact* Things = Find("Things"))
+					Card.Facts = FormatAssetCount(Things->Number) + (Things->Number == 1 ? " thing" : " things");
+			}
+
+			if (!Uses.empty())
+				Card.Uses = "Uses " + std::to_string(Uses.size());
+			if (!UsedBy.empty())
+				Card.Uses += (Card.Uses.empty() ? "Used by " : ", used by ") + std::to_string(UsedBy.size());
+		}
+
+		if (!ImGui::BeginTooltip())
+			return;
+
+		const ImTextureID Thumbnail = HasAssetThumbnail(Entry) ? Editor.Thumbnails.Get(Entry.RelativePath) : ImTextureID{};
+		if (Thumbnail != ImTextureID{})
+			ImGui::Image(Thumbnail, ImVec2((float)HAssetIndex::ThumbnailSize, (float)HAssetIndex::ThumbnailSize));
+
+		const size_t Slash = Entry.RelativePath.find_last_of('/');
+		ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Bold), 0.0f);
+		ImGui::TextUnformatted(Entry.RelativePath.c_str() + (Slash == std::string::npos ? 0 : Slash + 1));
+		ImGui::PopFont();
+
+		if (const char* TypeName = GetAssetTypeLabel(Entry))
+		{
+			ImGui::TextColored(GetAssetIconColour(Entry), "%s", TypeName);
+			if (!Card.Size.empty())
+			{
+				ImGui::SameLine();
+				ImGui::TextDisabled("%s", Card.Size.c_str());
+			}
+		}
+		if (!Card.Facts.empty())
+		{
+			ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Mono), 0.0f);
+			ImGui::TextUnformatted(Card.Facts.c_str());
+			ImGui::PopFont();
+		}
+		if (!Card.Uses.empty())
+			ImGui::TextDisabled("%s", Card.Uses.c_str());
+		ImGui::EndTooltip();
 	}
 
 	void DrawAssetBrowser(EngineWorld& World, HEditorState& EditorState, Camera& camera)
@@ -556,7 +890,28 @@ namespace Columbus
 					ImportAsset();
 			}
 
-			Editor::SearchField("##asset_search", SearchText, "Search all assets");
+			// Search, then the view: list or grid, and its size (also Ctrl+wheel over the assets)
+			{
+				const float SizeButton = ImGui::GetFrameHeight();
+				const float ViewWidth = SizeButton * 3.0f + Style.ItemSpacing.x;
+				Editor::SearchField("##asset_search", SearchText, "Search all assets (hover for filters)", ImGui::GetContentRegionAvail().x - ViewWidth - Style.ItemSpacing.x);
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay))
+				{
+					ImGui::BeginTooltip();
+					ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Mono), 0.0f);
+					ImGui::TextUnformatted(GAssetSearchHelp);
+					ImGui::PopFont();
+					ImGui::EndTooltip();
+				}
+				ImGui::SameLine();
+				const char* const ViewIcons[] = { ICON_LIST, ICON_GRID };
+				const char* const ViewTooltips[] = { "List", "Grid" };
+				Editor::Segmented("##AssetView", s_AssetView, ViewIcons, ViewTooltips, 2);
+				ImGui::SameLine();
+				const std::string SizeTooltip = std::string("Size: ") + GAssetViewSizeNames[s_AssetViewSize] + " (Ctrl+wheel)";
+				if (Editor::IconButton("##AssetViewSize", s_AssetViewSize == 2 ? ICON_ZOOM_OUT : ICON_ZOOM_IN, SizeTooltip.c_str()))
+					s_AssetViewSize = (s_AssetViewSize + 1) % 3;
+			}
 
 			// Type filter chips, wrapping
 			{
@@ -596,9 +951,18 @@ namespace Columbus
 			ImGui::PushStyleColor(ImGuiCol_ChildBg, Theme.Background);
 			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 4.0f));
 			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(Style.ItemSpacing.x, 1.0f));
-			ImGui::BeginChild("assets_list", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
+			const bool bGrid = s_AssetView == (int)EAssetView::Grid;
+			ImGui::BeginChild("assets_list", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding, ImGui::GetIO().KeyCtrl ? ImGuiWindowFlags_NoScrollWithMouse : 0);
 			ImGui::PopStyleVar();
 			ImGui::PopStyleColor();
+			if (bGrid)
+				ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 4.0f));
+
+			if (ImGui::IsWindowHovered() && ImGui::GetIO().KeyCtrl && ImGui::GetIO().MouseWheel != 0.0f)
+				s_AssetViewSize = Math::Clamp(s_AssetViewSize + (ImGui::GetIO().MouseWheel > 0.0f ? 1 : -1), 0, 2);
+			s_AssetItemCount = 0;
+			s_AssetItemsRightX = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+			s_HoverCardEntry.reset();
 
 			if (SearchText.empty())
 			{
@@ -613,7 +977,7 @@ namespace Columbus
 					if (E.bIsDirectory)
 					{
 						const bool bRevealed = !s_RevealedAssetRelPath.empty() && s_RevealedAssetRelPath == ((std::filesystem::path(s_CurrentRelPath) / E.DisplayName).generic_string());
-						DrawAssetRow(E, GetEntryIcon(E), E.DisplayName, bRevealed);
+						DrawAssetItem(EditorState, E, GetEntryIcon(E), E.DisplayName, bRevealed);
 
 						// click to descend
 						if (ImGui::IsItemClicked())
@@ -651,7 +1015,7 @@ namespace Columbus
 					{
 						const std::string RelativePath = AssetSystem::Get().MakePathRelativeToBakedFolder(E.FullPath);
 						const bool bRevealed = !s_RevealedAssetRelPath.empty() && s_RevealedAssetRelPath == RelativePath;
-						DrawAssetRow(E, GetEntryIcon(E), E.DisplayName, bRevealed);
+						DrawAssetItem(EditorState, E, GetEntryIcon(E), E.DisplayName, bRevealed);
 
 						// double-click levels to spawn, other assets to open
 						if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
@@ -690,22 +1054,25 @@ namespace Columbus
 			}
 			else
 			{
-				// Show flat filtered list from global index
-				std::string lowSearch = SearchText;
-				std::transform(lowSearch.begin(), lowSearch.end(), lowSearch.begin(), ::tolower);
+				// Every asset the search matches
+				UpdateAssetSearch(EditorState, SearchText);
+				if (!s_AssetSearch.Error.empty())
+				{
+					const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+					ImGui::PushStyleColor(ImGuiCol_Text, Theme.ErrorText);
+					ImGui::TextWrapped(ICON_WARNING "  %s", s_AssetSearch.Error.c_str());
+					ImGui::PopStyleColor();
+				}
 
 				for (size_t i = 0; i < s_CurrentEntriesFull.size(); ++i)
 				{
 					const AssetEntry& E = s_CurrentEntriesFull[i];
-					std::string lowRel = E.DisplayName;
-					std::transform(lowRel.begin(), lowRel.end(), lowRel.begin(), ::tolower);
-
-					if (lowRel.find(lowSearch) == std::string::npos || !PassesAssetFilter(E))
+					if (!PassesAssetSearch(E) || !PassesAssetFilter(E))
 						continue;
 
 					ImGui::PushID((int)i);
 					const bool bRevealed = !s_RevealedAssetRelPath.empty() && s_RevealedAssetRelPath == E.DisplayName;
-					DrawAssetRow(E, GetEntryIcon(E), E.DisplayName, bRevealed);
+					DrawAssetItem(EditorState, E, GetEntryIcon(E), E.DisplayName, bRevealed);
 
 					// double-click levels to spawn, others open
 					if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0))
@@ -755,6 +1122,10 @@ namespace Columbus
 				}
 			}
 
+			if (bGrid)
+				ImGui::PopStyleVar();
+			if (s_HoverCardEntry)
+				DrawAssetHoverCard(EditorState, *s_HoverCardEntry);
 			ImGui::EndChild();
 			ImGui::PopStyleVar();
 		}

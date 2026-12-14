@@ -8,6 +8,7 @@
 #include "Graphics/World.h"
 #include "Scene/AssetImport.h"
 #include "Scene/AssetIndex.h"
+#include "Lib/STB/stb_image_write.h"
 #include "Scene/TextureAsset.h"
 #include "Scene/Project.h"
 
@@ -1267,7 +1268,7 @@ namespace
 			"things": [
 				{ "0_type_guid": "x", "Mesh": "a===Index/Meshes/Crate.cas", "Name": "Crate A" },
 				{ "0_type_guid": "x", "Mesh": "a===Index/Meshes/Crate.cas", "Name": "Crate B" },
-				{ "0_type_guid": "x", "Prefab": "b===Index/Levels/Lamp.clvl" }
+				{ "0_type_guid": "x", "Prefab": "b===Index/Levels/Lamp.clvl", "Target": "c===7100000000000000010" }
 			]
 		})");
 		WriteTestTextFile(Data / "Index/Broken.json", "{ \"a\": 1 \"b\": 2 }");
@@ -1330,7 +1331,7 @@ TEST_CASE(World, AssetIndexReadsFactsAndDependencies)
 	REQUIRE(Index.GetDependencies("Index/Meshes/Crate.cas", true, Paths));
 	CHECK(Paths == std::vector<std::string>{ "Index/Levels/Yard.clvl" });
 	REQUIRE(Index.GetDependencies("Index/Levels/Yard.clvl", false, Paths));
-	CHECK(Paths.size() == 2);
+	CHECK_MSG(Paths.size() == 2, "a reference to a thing in the level is no dependency");
 
 	// Filters
 	CHECK(CountIndexQuery(Index, "type:mesh Vertices>=8") == 1);
@@ -1345,6 +1346,18 @@ TEST_CASE(World, AssetIndexReadsFactsAndDependencies)
 	CHECK(CountIndexQuery(Index, "size>0") == 5);
 	CHECK(CountIndexQuery(Index, "Index/Levels") == 1);
 	CHECK_MSG(CountIndexQuery(Index, "Width>abc") == (size_t)-1, "a text compared with > is an error");
+	CHECK(CountIndexQuery(Index, "type:meshes") == 1);
+	CHECK(CountIndexQuery(Index, "type:level,material") == 2);
+	CHECK(CountIndexQuery(Index, "in:Index/Materials") == 1);
+	CHECK(CountIndexQuery(Index, "in:Index/Mat") == 0);
+	CHECK(CountIndexQuery(Index, "-type:mesh -type:material") == CountIndexQuery(Index, "") - 2);
+	CHECK(CountIndexQuery(Index, "-uses:Wood.mat crate") == 0);
+	CHECK(CountIndexQuery(Index, "size<1gb") == CountIndexQuery(Index, ""));
+	CHECK_MSG(CountIndexQuery(Index, "is:broken") == 2, "the yard's lamp and the wood's texture aren't there");
+	CHECK(CountIndexQuery(Index, "is:unused type:level") == 1);
+	CHECK(CountIndexQuery(Index, "is:unused type:mesh") == 0);
+	CHECK(CountIndexQuery(Index, "is:error") == 1);
+	CHECK(CountIndexQuery(Index, "is:nothing") == (size_t)-1);
 
 	// Read-only SQL refuses writes and runs reads
 	HAssetIndexSqlResult Result;
@@ -1407,4 +1420,115 @@ TEST_CASE(World, AssetIndexerRunsInBackground)
 	HAssetIndex Index;
 	REQUIRE(Index.Open(Data.string(), DatabasePath, true));
 	CHECK(CountIndexQuery(Index, "") == 5);
+}
+
+namespace
+{
+	// A Texture2 .cas with Size x Size RGBA8 source pixels of one colour
+	bool WriteTestIndexTexture(const std::filesystem::path& Path, int Size, u8 Red)
+	{
+		std::filesystem::create_directories(Path.parent_path());
+		const Reflection::Struct* Type = Reflection::FindStruct<Texture2>();
+		std::unique_ptr<void, std::function<void(void*)>> Texture(Type->Constructor(), Type->Destructor);
+		for (const Reflection::Field& Field : Type->Fields)
+		{
+			if (std::strcmp(Field.Name, "Source") != 0)
+				continue;
+			TextureStoredPixels& Source = *(TextureStoredPixels*)((char*)Texture.get() + Field.Offset);
+			Source.Width = Size;
+			Source.Height = Size;
+			Source.Format = "RGBA8";
+			Source.Type = "Image2D";
+			Source.Pixels.Bytes.assign((size_t)Size * Size * 4, 255);
+			for (size_t i = 0; i < Source.Pixels.Bytes.size(); i += 4)
+				Source.Pixels.Bytes[i] = Red;
+		}
+		DataStream Stream = DataStream::CreateFromFile(Path.string().c_str(), "wb");
+		return Stream.IsValid() && Reflection_SerialiseStructBinary(Stream, (char*)Texture.get(), Type);
+	}
+}
+
+TEST_CASE(World, AssetIndexThumbnails)
+{
+	const std::filesystem::path Data = Testing::GetTempDirectory() / "AssetIndexThumbnails" / "Data";
+	std::filesystem::remove_all(Data.parent_path());
+	REQUIRE(WriteTestIndexTexture(Data / "Textures/Wood.cas", 512, 200));
+	{
+		// A raw image in Data is a texture too; it must not reach the binary loader
+		std::vector<u8> Pixels(8 * 4 * 4, 128);
+		std::filesystem::create_directories(Data / "Textures");
+		REQUIRE(stbi_write_png((Data / "Textures/Raw.png").string().c_str(), 8, 4, 4, Pixels.data(), 8 * 4) != 0);
+	}
+	WriteTestTextFile(Data / "Materials/Wood.mat", R"({
+		"0_type_guid": "F83F16E6-9E7E-4A8A-B2DC-C11216858BE7",
+		"Albedo": "1B4AF05B-674A-4B68-8C72-1B46644DA0EC===Textures/Wood.cas"
+	})");
+
+	HAssetIndex Index;
+	REQUIRE_MSG(Index.Open(Data.string(), (Data.parent_path() / "Intermediate/AssetIndex.db").string()), Index.GetError().c_str());
+	HAssetIndexScanStats Stats;
+	REQUIRE(Index.Scan(Stats));
+
+	// Textures are made from their pixels, scaled to fit the thumbnail size
+	u32 Made = 0;
+	REQUIRE_MSG(Index.UpdateTextureThumbnails(16, nullptr, Made), Index.GetError().c_str());
+	CHECK(Made == 2);
+	HAssetThumbnail Thumbnail;
+	REQUIRE(Index.GetThumbnail("Textures/Wood.cas", Thumbnail));
+	CHECK(Thumbnail.Width == HAssetIndex::ThumbnailSize && Thumbnail.Height == HAssetIndex::ThumbnailSize && !Thumbnail.Image.empty());
+	REQUIRE(Index.GetThumbnail("Textures/Raw.png", Thumbnail));
+	CHECK(Thumbnail.Width == 8 && Thumbnail.Height == 4);
+	REQUIRE(Index.UpdateTextureThumbnails(16, nullptr, Made));
+	CHECK_MSG(Made == 0, "current thumbnails are not made again");
+
+	// A material's thumbnail is out of date when a texture it uses changes
+	std::vector<HAssetThumbnailWork> Work;
+	REQUIRE(Index.FindThumbnailWork({ "Material" }, 8, Work));
+	REQUIRE(Work.size() == 1);
+	CHECK(Index.PutThumbnail(Work[0].Path, Work[0].Key, 0, 0, {}));
+	REQUIRE(Index.FindThumbnailWork({ "Material" }, 8, Work));
+	CHECK_MSG(Work.empty(), "an empty thumbnail records that none can be made");
+	REQUIRE(Index.GetThumbnail("Materials/Wood.mat", Thumbnail));
+	CHECK(Thumbnail.Width == 0 && Thumbnail.Image.empty());
+
+	std::filesystem::last_write_time(Data / "Textures/Wood.cas", std::filesystem::last_write_time(Data / "Textures/Wood.cas") + std::chrono::seconds(10));
+	REQUIRE(Index.Scan(Stats));
+	REQUIRE(Index.FindThumbnailWork({ "Material", "Texture2" }, 8, Work));
+	CHECK(Work.size() == 2);
+}
+
+// A level can hold a thing whose type this program doesn't have (a test-only or removed type):
+// loading leaves that thing out and keeps the rest, its children placed at the top level.
+TEST_CASE(World, LevelWithUnknownThingTypeLoads)
+{
+	EngineWorld& World = GetTestWorld();
+	const std::string RelPath = "PrefabTests/unknown_thing_type.clvl";
+	const std::filesystem::path AbsPath = GetPrefabTestDirectory() / "unknown_thing_type.clvl";
+
+	CloseCurrentLevelDocument();
+	REQUIRE(SaveDummyPrefab(World, AbsPath));
+	World.ClearWorld();
+
+	nlohmann::json Json;
+	REQUIRE(LoadSavedLevelJson(AbsPath, Json));
+	nlohmann::json* Light = nullptr;
+	nlohmann::json* Volume = nullptr;
+	for (nlohmann::json& Thing : Json["things"])
+		(Thing["Name"] == "Stage1Light" ? Light : Volume) = &Thing;
+	REQUIRE(Light != nullptr && Volume != nullptr);
+	(*Volume)["0_type_guid"] = "00000000-0000-0000-0000-00000000BEEF";
+	(*Light)["1_Parent"] = (*Volume)["1_Guid"];
+	std::ofstream(AbsPath) << Json.dump(1, '\t');
+
+	{
+		AssetRef<HLevel> Level(RelPath);
+		Level.Resolve();
+		REQUIRE(Level.IsValid());
+		REQUIRE(Level->Things.size() == 1);
+		CHECK(Level->Things[0]->Name == "Stage1Light");
+		CHECK(Level->Things[0]->Parent == nullptr);
+	}
+
+	std::error_code Ignored;
+	std::filesystem::remove(AbsPath, Ignored);
 }

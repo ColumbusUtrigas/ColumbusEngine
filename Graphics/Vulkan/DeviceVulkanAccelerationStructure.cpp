@@ -212,6 +212,17 @@ namespace Columbus
 		return result;
 	}
 
+	void DeviceVulkan::DestroyAccelerationStructureDeferred(AccelerationStructure* AS)
+	{
+		if (AS == nullptr)
+			return;
+
+		AccelerationStructureDeferredDestroys.push_back(ResourceDeferredDestroyVulkan<AccelerationStructure*> {
+			.Resource = AS,
+			.FramesLasted = 0,
+		});
+	}
+
 	void DeviceVulkan::DestroyAccelerationStructure(AccelerationStructure* AS)
 	{
 		if (AS == nullptr)

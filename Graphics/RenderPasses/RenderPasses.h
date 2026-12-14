@@ -33,6 +33,12 @@ namespace Columbus
 
 	void ScreenshotPass(RenderGraph& Graph, RenderView& View, RenderGraphTextureRef Texture);
 
+	// Copies a 2D texture's first mip into Destination as part of the graph, without waiting for
+	// it. Destination is host visible with BufferCpuAccess::Read and holds the texture's bytes.
+	// Read it with ReadReadbackBuffer once the frame's GPU work is done, MaxFramesInFlight frames later.
+	void ReadbackTexturePass(RenderGraph& Graph, RenderGraphTextureRef Texture, Buffer* Destination);
+	bool ReadReadbackBuffer(DeviceVulkan& Device, Buffer* Source, std::vector<u8>& Out);
+
 	void ShaderMemsetTexture(RenderGraph& Graph, RenderGraphTextureRef Texture, Vector4 Value);
 
 	// **********************************
@@ -88,6 +94,19 @@ namespace Columbus
 		Texture2* RoughnessMetallic = nullptr;
 		Texture2* Normals = nullptr;
 		Texture2* VolumetricFogFroxels = nullptr;
+
+		// The fog settings the froxel history was made with: other settings drop it. Per view, so
+		// views with different fog (the level, previews, thumbnails) don't reset each other's.
+		struct
+		{
+			int      ShadowSamples    = -1;
+			float    ShadowJitter     = -1.0f;
+			float    FroxelJitter     = -1.0f;
+			float    TemporalBlend    = -1.0f;
+			float    HistoryClip      = -1.0f;
+			iVector3 FroxelResolution = iVector3(0, 0, 0);
+			bool     bEnabled         = false;
+		} VolumetricFogSettings;
 
 		Texture2* TAAHistory = nullptr;
 		Texture2* RTReflectionsRadiance = nullptr;

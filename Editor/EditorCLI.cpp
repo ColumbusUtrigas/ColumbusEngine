@@ -70,6 +70,7 @@ namespace
 			"       TestGameEditor.exe [--project=<directory>] --cli generate-lightmap-uvs <mesh.cas|folder>\n"
 			"                         [--force] [--set LightmapUVResolution=N]\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli assets reindex [--full]\n"
+			"       TestGameEditor.exe [--project=<directory>] --cli assets thumbnails\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli assets query \"<filter>\"\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli assets info <asset>\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli assets sql \"<SELECT ...>\"\n"
@@ -130,14 +131,18 @@ namespace
 			"(default: the working directory). It is a disposable SQLite database of facts read\n"
 			"from every file under Data/; each command first brings it up to date (only new and\n"
 			"changed files are read; progress goes to stderr). reindex --full rebuilds it.\n"
-			"query filters: words match the path; type:mesh matches the type name; Key>N, Key>=N,\n"
-			"Key<N, Key<=N, Key=V, Key!=V and Key:V (V within a text) compare facts, N takes k/m/g\n"
-			"suffixes, size is the file size; uses:Path and usedby:Path follow references. All\n"
-			"terms must match, e.g. query \"type:mesh Vertices>1m\" or \"type:texture Width>=4096\".\n"
+			"query filters: words match the path; type:mesh,texture names types (level, mesh,\n"
+			"texture, material, particle, anim or part of a type name); in:Folder takes a folder\n"
+			"and those in it; Key>N, Key>=N, Key<N, Key<=N, Key=V, Key!=V and Key:V (V within a\n"
+			"text) compare facts, N takes k/m/g suffixes and kb/mb/gb in 1024s, size is the file\n"
+			"size; uses:Path and usedby:Path follow direct references; is:unused, is:broken\n"
+			"(references a missing file), is:error (unreadable); -term leaves out what it matches.\n"
+			"All terms must match, e.g. query \"type:mesh Vertices>1m\" or \"is:unused -in:Old\".\n"
 			"Facts are reflected fields outside arrays by dotted path (Source.Width), array\n"
 			"element counts summed over enclosing arrays (Primitives.CPU.Vertices), and aliases:\n"
 			"Mesh2 Vertices, Triangles; Texture2 Width, Height, Compression; HLevel Things.\n"
 			"info lists one asset's facts, what it uses and what uses it (paths follow inspect).\n"
+			"thumbnails makes the missing texture thumbnails (the editor makes the others).\n"
 			"sql runs one read-only statement on tables assets(id, path, type, size, mtime, error),\n"
 			"facts(asset, key, number, text), dependencies(asset, path) and thumbnails, or views\n"
 			"asset_facts(path, type, key, number, text) and asset_dependencies(path, uses).\n"
@@ -153,6 +158,11 @@ namespace
 			const std::string_view Arg(argv[Index]);
 			if (Arg == "--cli")
 				continue;
+			if (Positional.size() == 2 && Positional[0] == "assets" && Positional[1] == "query")
+			{
+				Positional.emplace_back(Arg); // the filter, which may start with -term
+				continue;
+			}
 			if (Arg == "--full")
 				Options.Full = true;
 			else if (Arg == "--force")
@@ -234,11 +244,11 @@ namespace
 		else if (!Positional.empty() && Positional[0] == "assets")
 		{
 			const bool bValid = Positional.size() >= 2 &&
-				((Positional[1] == "reindex" && Positional.size() == 2) ||
+				(((Positional[1] == "reindex" || Positional[1] == "thumbnails") && Positional.size() == 2) ||
 				((Positional[1] == "query" || Positional[1] == "info" || Positional[1] == "sql") && Positional.size() == 3 && !Positional[2].empty()));
 			if (!bValid || (Options.Full && Positional[1] != "reindex"))
 			{
-				return CLI::Invalid("Expected: --cli assets reindex [--full] | query \"<filter>\" | info <asset> | sql \"<SELECT ...>\"");
+				return CLI::Invalid("Expected: --cli assets reindex [--full] | thumbnails | query \"<filter>\" | info <asset> | sql \"<SELECT ...>\"");
 			}
 			Options.Command = CliCommand::Assets;
 			Options.AssetsAction = Positional[1];
@@ -1211,6 +1221,22 @@ namespace
 		if (Options.AssetsAction == "reindex")
 		{
 			return Json{{"database", DatabasePath}, {"files", Stats.Files}, {"indexed", Stats.Indexed}, {"removed", Stats.Removed}, {"unreadable", Stats.Failed}};
+		}
+
+		if (Options.AssetsAction == "thumbnails")
+		{
+			u32 Total = 0, Made = 0;
+			do
+			{
+				if (!Index.UpdateTextureThumbnails(16, nullptr, Made))
+				{
+					return CLI::Failed(Index.GetError());
+				}
+				Total += Made;
+				if (Made > 0)
+					std::fprintf(stderr, "[assets] Made %u texture thumbnails\n", Total);
+			} while (Made > 0);
+			return Json{{"database", DatabasePath}, {"texture_thumbnails_made", Total}};
 		}
 
 		if (Options.AssetsAction == "query")

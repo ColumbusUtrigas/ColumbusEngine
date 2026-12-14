@@ -1,4 +1,5 @@
 #include <Editor/CommonUI.h>
+#include "Editor/AssetThumbnails.h"
 #include "Graphics/UIIcons.h"
 #include <Core/Reflection.h>
 #include <Core/Serialisation.h>
@@ -31,6 +32,34 @@ namespace Columbus::Editor
 	_CommonUISettings CommonUISettings;
 	std::function<void(const std::string& Path, const Reflection::Struct* Type)> OnOpenAssetRequested;
 	std::function<void(const std::string& Path)> OnRevealAssetRequested;
+	HAssetThumbnails* AssetThumbnails = nullptr;
+
+	void SetAssetDragPayload(const Reflection::Struct* Type, const std::string& Path)
+	{
+		HAssetDragPayload Payload;
+		Payload.Type = Type;
+		snprintf(Payload.Path, sizeof(Payload.Path), "%s", Path.c_str());
+		ImGui::SetDragDropPayload(AssetDragPayloadType, &Payload, sizeof(Payload));
+	}
+
+	const HAssetDragPayload* GetDraggedAsset()
+	{
+		const ImGuiPayload* Payload = ImGui::GetDragDropPayload();
+		return Payload != nullptr && Payload->IsDataType(AssetDragPayloadType) ? static_cast<const HAssetDragPayload*>(Payload->Data) : nullptr;
+	}
+
+	const HAssetDragPayload* AcceptAssetDrop(ImGuiDragDropFlags Flags)
+	{
+		const ImGuiPayload* Payload = ImGui::AcceptDragDropPayload(AssetDragPayloadType, Flags);
+		return Payload != nullptr && Payload->IsDelivery() ? static_cast<const HAssetDragPayload*>(Payload->Data) : nullptr;
+	}
+
+	// Asset types with thumbnails (see HAssetThumbnails)
+	static bool HasAssetThumbnailType(const Reflection::Struct* Type)
+	{
+		return Type == Reflection::FindStruct<Texture2>() || Type == Reflection::FindStruct<Material>()
+			|| Type == Reflection::FindStruct<Mesh2>() || Type == Reflection::FindStruct<HLevel>();
+	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Helper for UI property metadata
@@ -2241,11 +2270,44 @@ namespace Columbus::Editor
 			const float SquareButtonSize = ImGui::GetFrameHeight();
 			const float ButtonsWidth = SquareButtonSize * 4.0f + Style.ItemInnerSpacing.x * 3.0f;
 			PropertyLabel(GetDisplayName(Field.Name));
+
+			// The thumbnail, larger on hover, for types that have them
+			const bool bThumbnail = AssetThumbnails != nullptr && HasAssetThumbnailType(AssetType);
+			if (bThumbnail)
+			{
+				const ImTextureID Thumbnail = AssetRef->Path.empty() ? ImTextureID{} : AssetThumbnails->Get(AssetRef->Path);
+				const ImVec2 Min = ImGui::GetCursorScreenPos();
+				const ImVec2 Max(Min.x + SquareButtonSize, Min.y + SquareButtonSize);
+				ImGui::Dummy(ImVec2(SquareButtonSize, SquareButtonSize));
+				if (Thumbnail != ImTextureID{})
+					ImGui::GetWindowDrawList()->AddImageRounded(Thumbnail, Min, Max, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, Style.FrameRounding);
+				else
+					ImGui::GetWindowDrawList()->AddRectFilled(Min, Max, ImGui::GetColorU32(ImGuiCol_FrameBg), Style.FrameRounding);
+				if (Thumbnail != ImTextureID{} && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) && ImGui::BeginTooltip())
+				{
+					ImGui::Image(Thumbnail, ImVec2(256.0f, 256.0f));
+					ImGui::TextUnformatted(AssetRef->Path.c_str());
+					ImGui::EndTooltip();
+				}
+				ImGui::SameLine(0.0f, Style.ItemInnerSpacing.x);
+			}
+
 			std::string DisplayPath = AssetRef->Path;
 			ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - ButtonsWidth - Style.ItemInnerSpacing.x));
 			ImGui::InputTextWithHint("##path", "None", &DisplayPath, ImGuiInputTextFlags_ReadOnly);
 			if (!AssetRef->Path.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
 				ImGui::SetTooltip("%s", AssetRef->Path.c_str());
+
+			// An asset of this type dragged from the Assets panel
+			if (const HAssetDragPayload* Dragged = GetDraggedAsset(); Dragged != nullptr && Dragged->Type == AssetType && ImGui::BeginDragDropTarget())
+			{
+				if (const HAssetDragPayload* Dropped = AcceptAssetDrop())
+				{
+					AssetRef->Path = Dropped->Path;
+					bChanged = true;
+				}
+				ImGui::EndDragDropTarget();
+			}
 			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(Style.ItemInnerSpacing.x, Style.ItemSpacing.y));
 			ImGui::SameLine();
 

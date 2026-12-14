@@ -238,6 +238,7 @@ namespace Columbus
 
 		std::vector<ResourceDeferredDestroyVulkan<Buffer*>>       BufferDeferredDestroys;
 		std::vector<ResourceDeferredDestroyVulkan<Texture2*>>     TextureDeferredDestroys;
+		std::vector<ResourceDeferredDestroyVulkan<AccelerationStructure*>> AccelerationStructureDeferredDestroys;
 		std::vector<ResourceDeferredDestroyVulkan<VkRenderPass>>  RenderPassDeferredDestroys;
 		std::vector<ResourceDeferredDestroyVulkan<VkFramebuffer>> FramebufferDeferredDestroys;
 	private:
@@ -325,6 +326,8 @@ namespace Columbus
 
 		AccelerationStructure* CreateAccelerationStructure(const AccelerationStructureDesc& Desc);
 		void                   DestroyAccelerationStructure(AccelerationStructure* AS);
+		// Destroys AS once no frame in flight can still use it: for scene geometry removed at runtime
+		void                   DestroyAccelerationStructureDeferred(AccelerationStructure* AS);
 		void                   UpdateAccelerationStructureBuffer(AccelerationStructure* AS, CommandBufferVulkan* CmdBuf, u32 NumPrimitives);
 
 		void SetDebugName(const CommandBufferVulkan* CmdBuf, const char* Name);

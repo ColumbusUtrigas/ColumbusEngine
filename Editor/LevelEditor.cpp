@@ -71,6 +71,16 @@ namespace Columbus
 			u64 AttachTo = 0;     // or the thing to attach DraggedThings to
 		};
 		std::optional<HFolderDrop> PendingDrop;
+		// An asset dropped on Things, placed once the list is drawn (PlaceAsset)
+		struct HAssetDrop
+		{
+			const Reflection::Struct* Type = nullptr;
+			std::string Path;
+			std::string Folder; // at the top level in this folder
+			u64 AttachTo = 0;   // or attached to this thing, at its origin
+		};
+		std::optional<HAssetDrop> PendingAssetDrop;
+		std::string CaptureThumbnailPath; // a saved level whose view the next render captures (CaptureView)
 		std::string RenameFolderPath;
 		std::string RenameFolderText;
 		bool bRenameFolderRequested = false;
@@ -637,6 +647,11 @@ namespace Columbus
 		HLevel* LevelDocument = EnsureCurrentLevelDocument();
 		World.SaveWorldLevel(GCurrentLevelPath.c_str(), LevelDocument->LightingData, LevelDocument);
 		State.History.MarkSaved();
+
+		// A level too big to render for its thumbnail gets the view it was saved with
+		const size_t SavedThings = std::count_if(World.AllThings.begin(), World.AllThings.end(), [](const AThing* Thing) { return !Thing->bTransientThing; });
+		if (SavedThings > (size_t)HAssetThumbnails::MaxLevelThingsForThumbnail && AssetSystem::Get().IsPathInBakedFolder(GCurrentLevelPath))
+			State.CaptureThumbnailPath = AssetSystem::Get().MakePathRelativeToBakedFolder(GCurrentLevelPath);
 		return true;
 	}
 
@@ -828,6 +843,89 @@ namespace Columbus
 		while (IsNameUsed(Candidate))
 			Candidate = Base + " (" + std::to_string(++Index) + ")";
 		return Candidate;
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Placing dragged assets
+
+	// Levels are placed as prefab instances, meshes as mesh instances, particle emitters as particle systems.
+	static bool CanPlaceAsset(const Reflection::Struct* Type)
+	{
+		return Type == Reflection::FindStruct<HLevel>() || Type == Reflection::FindStruct<Mesh2>() || Type == Reflection::FindStruct<HParticleEmitterSettings>();
+	}
+
+	// A new thing for the asset, named after it: attached to Parent at its origin, or at the top level
+	// in Folder at Position. bRestOnSurface: a mesh is raised so that its bounds' bottom is at Position.
+	// Selected, and one step of the level's history.
+	static AThing* PlaceAsset(HLevelEditorState& Level, EngineWorld& World, const Reflection::Struct* Type, const std::string& Path,
+		Vector3 Position, AThing* Parent, const std::string& Folder, bool bRestOnSurface)
+	{
+		const std::string Stem = std::filesystem::path(Path).stem().string();
+		const Vector3 Placed = Parent != nullptr ? Vector3(0.0f) : Position;
+
+		AThing* Thing = nullptr;
+		if (Type == Reflection::FindStruct<HLevel>())
+		{
+			Thing = World.AddLevelInstance(AssetRef<HLevel>(Path));
+			if (Thing == nullptr)
+				return nullptr;
+			Thing->Trans.Position = Placed;
+		}
+		else
+		{
+			if (Type == Reflection::FindStruct<Mesh2>())
+			{
+				AMeshInstance* Mesh = new AMeshInstance();
+				Mesh->Mesh = AssetRef<Mesh2>(Path);
+				Thing = Mesh;
+			}
+			else if (Type == Reflection::FindStruct<HParticleEmitterSettings>())
+			{
+				AParticleSystem* Particles = new AParticleSystem();
+				Particles->ParticleAsset = AssetRef<HParticleEmitterSettings>(Path);
+				Thing = Particles;
+			}
+			else
+			{
+				return nullptr;
+			}
+
+			Thing->World = &World;
+			Thing->Name = Stem;
+			Thing->OnLoad(); // loads the asset
+			Thing->Trans.Position = Placed;
+			if (AMeshInstance* Mesh = Reflection::Cast<AMeshInstance>(Thing); Mesh != nullptr && bRestOnSurface && Parent == nullptr && Mesh->Mesh.IsValid())
+				Thing->Trans.Position.Y -= Mesh->Mesh->BoundingBox.Min.Y;
+			Thing->Trans.Update();
+			World.AddThing(Thing);
+		}
+
+		Thing->Name = MakeUniqueThingName(World, Folder.empty() ? Thing->Name : Folder + "/" + Thing->GetShortName());
+		if (Parent != nullptr)
+			World.SetThingParent(Thing, Parent, false);
+		Thing->Trans.Update();
+		Thing->OnUpdateRenderState();
+
+		Level.SetSelectedThing(Thing);
+		RecordThingCreated(Level, World, Thing, "Place");
+		return Thing;
+	}
+
+	static void ApplyPendingAssetDrop(HLevelEditorState& Level, EngineWorld& World)
+	{
+		if (!Level.PendingAssetDrop)
+			return;
+
+		const HLevelEditorState::HAssetDrop Drop = *Level.PendingAssetDrop;
+		Level.PendingAssetDrop.reset();
+		AThing* Parent = Drop.AttachTo != 0 ? World.FindThingByGuid(Drop.AttachTo) : nullptr;
+		if (Drop.AttachTo != 0 && Parent == nullptr)
+			return;
+
+		const Camera& Cam = World.MainView.CameraCur;
+		PlaceAsset(Level, World, Drop.Type, Drop.Path, Cam.Pos + Cam.Direction() * 5.0f, Parent, Drop.Folder, false);
+		if (!Drop.Folder.empty() && GCurrentLevelDocument != nullptr)
+			RevealThingFolder(*GCurrentLevelDocument, Drop.Folder);
 	}
 
 	// Adds copies of saved things with new GUIDs and unique names. References between the copied
@@ -1272,6 +1370,20 @@ namespace Columbus
 				ViewSettings.ForceOpaqueAlpha = true;
 				DebugUI::TextureWidget(FinalTexture, InOutViewSize, ViewSettings, InvalidateViewport);
 
+				// Assets dropped on the view land where the cursor points, or in front of the camera
+				if (const Editor::HAssetDragPayload* Dragged = Editor::GetDraggedAsset(); Dragged != nullptr && CanPlaceAsset(Dragged->Type) && ImGui::BeginDragDropTarget())
+				{
+					if (const Editor::HAssetDragPayload* Dropped = Editor::AcceptAssetDrop())
+					{
+						const Vector2 NDC = OutRelativeMousePosition / Vector2(InOutViewSize);
+						const HWorldIntersectionResult Hit = World.CastCameraRayClosestHit(NDC, 1000.0f, ~0);
+						const Vector3 Position = Hit.bHasIntersection ? Hit.IntersectionPoint : camera.Pos + camera.Direction() * 5.0f;
+						const bool bOnFloor = Hit.bHasIntersection && Hit.IntersectionNormal.Y > 0.5f;
+						PlaceAsset(Level, World, Dropped->Type, Dropped->Path, Position, nullptr, std::string(), bOnFloor);
+					}
+					ImGui::EndDragDropTarget();
+				}
+
 				// to column-major for ImGuizmo
 				Matrix ViewMatrix = camera.GetViewMatrix();
 				Matrix ProjectionMatrix = camera.GetProjectionMatrix();
@@ -1472,6 +1584,17 @@ namespace Columbus
 	// Rows accept dragged things and folders into Target; a folder is not moved into itself.
 	static void AcceptFolderDrop(HLevelEditorState& Level, const std::string& Target)
 	{
+		if (const Editor::HAssetDragPayload* Dragged = Editor::GetDraggedAsset())
+		{
+			if (CanPlaceAsset(Dragged->Type) && ImGui::BeginDragDropTarget())
+			{
+				if (const Editor::HAssetDragPayload* Dropped = Editor::AcceptAssetDrop())
+					Level.PendingAssetDrop = HLevelEditorState::HAssetDrop{ Dropped->Type, Dropped->Path, Target, 0 };
+				ImGui::EndDragDropTarget();
+			}
+			return;
+		}
+
 		if (!ImGui::BeginDragDropTarget())
 			return;
 
@@ -1496,6 +1619,42 @@ namespace Columbus
 	// dragged folders, into their folder.
 	static void AcceptThingRowDrop(HLevelEditorState& Level, EngineWorld& World, AThing* Target)
 	{
+		// Assets: placed like dragged things go, attached to the row's thing or beside it
+		if (const Editor::HAssetDragPayload* Dragged = Editor::GetDraggedAsset())
+		{
+			if (!CanPlaceAsset(Dragged->Type) || !ImGui::BeginDragDropTarget())
+				return;
+
+			const ImVec2 Min = ImGui::GetItemRectMin();
+			const ImVec2 Max = ImGui::GetItemRectMax();
+			const float Edge = (Max.y - Min.y) * 0.25f;
+			const float MouseY = ImGui::GetMousePos().y;
+			const bool bBeside = Target->bTransientThing || MouseY < Min.y + Edge || MouseY > Max.y - Edge;
+			AThing* NewParent = bBeside ? Target->Parent : Target;
+			while (NewParent != nullptr && NewParent->bTransientThing) // not into a prefab
+				NewParent = NewParent->Parent;
+
+			if (ImGui::AcceptDragDropPayload(Editor::AssetDragPayloadType, ImGuiDragDropFlags_AcceptBeforeDelivery | ImGuiDragDropFlags_AcceptNoDrawDefaultRect) != nullptr)
+			{
+				const ImU32 Colour = ImGui::GetColorU32(ImGuiCol_DragDropTarget);
+				ImDrawList* Draw = ImGui::GetWindowDrawList();
+				if (!bBeside)
+					Draw->AddRect(Min, Max, Colour, 0.0f, 0, 2.0f);
+				else
+				{
+					const float Y = MouseY < (Min.y + Max.y) * 0.5f ? Min.y : Max.y;
+					Draw->AddLine(ImVec2(Min.x, Y), ImVec2(Max.x, Y), Colour, 2.0f);
+				}
+				if (ImGui::GetDragDropPayload()->IsDelivery())
+				{
+					const std::string Folder = NewParent == nullptr ? GetThingFolder(Target->Name) : std::string();
+					Level.PendingAssetDrop = HLevelEditorState::HAssetDrop{ Dragged->Type, Dragged->Path, Folder, NewParent != nullptr ? (u64)NewParent->Guid : 0 };
+				}
+			}
+			ImGui::EndDragDropTarget();
+			return;
+		}
+
 		const ImGuiPayload* Active = ImGui::GetDragDropPayload();
 		if (Active != nullptr && Active->IsDataType(ThingFolderPayload) && Target->Parent == nullptr && !Target->bTransientThing)
 		{
@@ -2000,6 +2159,7 @@ namespace Columbus
 			else if (Tree.ClickedFolder)
 				ApplyFolderClick(Level, World, *Tree.ClickedFolder);
 			ApplyPendingFolderDrop(Level, World);
+			ApplyPendingAssetDrop(Level, World);
 
 			ImGui::EndChild();
 			ImGui::PopStyleVar();
@@ -2586,6 +2746,8 @@ namespace Columbus
 	{
 		Level.ValidateSelectedThing(World);
 		DrawDebugObjects(World, Level);
+		if (!Level.CaptureThumbnailPath.empty())
+			World.MainView.DebugRender.Clear(); // the thumbnail shows the level, not the editor's drawings
 
 		// World.MainView.RenderSize = World.MainView.OutputSize; // TODO: think of this logic
 		World.MainView.CameraPrev = World.MainView.CameraCur;
@@ -2610,6 +2772,16 @@ namespace Columbus
 			UploadGPUSceneRG(Graph, World.MainView, Level.DeferredContext.get());
 			World.LightingBake.AddPasses(Graph, World);
 			Level.FinalTexture = RenderDeferred(Graph, World.MainView, *Level.DeferredContext);
+		}
+
+		if (!Level.CaptureThumbnailPath.empty())
+		{
+			// Only while the saved level is still the one open
+			const bool bSameLevel = AssetSystem::Get().IsPathInBakedFolder(GCurrentLevelPath)
+				&& AssetSystem::Get().MakePathRelativeToBakedFolder(GCurrentLevelPath) == Level.CaptureThumbnailPath;
+			if (bSameLevel && Editor::AssetThumbnails != nullptr)
+				Editor::AssetThumbnails->CaptureView(Level.CaptureThumbnailPath, Graph, Level.FinalTexture);
+			Level.CaptureThumbnailPath.clear();
 		}
 	}
 

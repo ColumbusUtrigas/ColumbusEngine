@@ -278,8 +278,13 @@ static void Reflection_DeserialiseStructJson(T& Object, nlohmann::json& json)
 template <typename T>
 static T* Reflection_DeserialiseStructJson_NewInstance(nlohmann::json& json)
 {
+	if (!json.contains("0_type_guid") || !json["0_type_guid"].is_string())
+		return nullptr;
+
 	std::string Guid = json["0_type_guid"];
 	const Reflection::Struct* Struct = Reflection::FindStructByGuid(Guid.c_str());
+	if (Struct == nullptr || !Struct->Constructor)
+		return nullptr; // a type this program doesn't have
 
 	T* NewInstance = (T*)Struct->Constructor();
 

@@ -258,6 +258,9 @@ namespace Columbus
 		int Workspace = -1;         // the one being asked about
 		std::vector<int> Discarded; // answered Don't Save
 		HEditorWorkspace::Callback Continue;
+		// After a Save the prompt goes on a frame later, so the saved document is drawn once more
+		// before it can be replaced: a saved level captures its view then (see SaveLevel)
+		bool bAdvanceNextFrame = false;
 	};
 
 	static HUnsavedChangesPrompt GUnsavedPrompt;
@@ -322,6 +325,12 @@ namespace Columbus
 	{
 		if (!GUnsavedPrompt.bActive)
 			return;
+		if (GUnsavedPrompt.bAdvanceNextFrame)
+		{
+			GUnsavedPrompt.bAdvanceNextFrame = false;
+			AdvanceUnsavedChangesPrompt(Editor, World);
+			return;
+		}
 
 		const char* PopupName = "Unsaved Changes##Prompt";
 		if (!ImGui::IsPopupOpen(PopupName))
@@ -362,7 +371,7 @@ namespace Columbus
 		{
 		case EChoice::Save:
 			if (Workspace.SaveDocument && Workspace.SaveDocument(Editor, World))
-				AdvanceUnsavedChangesPrompt(Editor, World);
+				GUnsavedPrompt.bAdvanceNextFrame = true;
 			else
 				GUnsavedPrompt = {}; // not saved: as Cancel
 			break;
@@ -1153,6 +1162,7 @@ namespace Columbus
 		{
 			RevealAssetInBrowser(EditorState, Path);
 		};
+		Editor::AssetThumbnails = &EditorState.Thumbnails;
 
 		for (HEditorWorkspace& Workspace : GWorkspaces)
 		{
@@ -1289,6 +1299,7 @@ namespace Columbus
 				timer.Reset();
 				Editor.VramUsageBytes = device->GetUsedDeviceLocalMemoryBytes();
 			}
+			Editor.Thumbnails.Update(World, Editor.AssetIndexer);
 
 			// input
 			bool bWindowSizeChanged = false;
@@ -1407,6 +1418,7 @@ namespace Columbus
 
 				if (ActiveWorkspace.Render)
 					WaitSemaphore = ActiveWorkspace.Render(Editor, World, WaitSemaphore);
+				WaitSemaphore = Editor.Thumbnails.Render(WaitSemaphore);
 
 				// UI
 				{
@@ -1455,6 +1467,7 @@ namespace Columbus
 		}
 
 		device->QueueWaitIdle();
+		Editor.Thumbnails.Destroy();
 		EditorUI::ShutdownWindowFrame(Window.Window, WindowFrame, device);
 		DebugUI::Destroy(UiContext);
 		for (HEditorWorkspace& Workspace : GWorkspaces)

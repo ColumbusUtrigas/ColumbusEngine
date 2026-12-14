@@ -131,6 +131,8 @@ namespace Columbus
 	void UpdateMaterialPreview(HMaterialEditorState& MaterialState, EngineWorld& World);
 	void DrawMaterialWorkspace(EngineWorld& World, HMaterialEditorState& MaterialState, const HDocumentHost<HMaterialEditorState>& Host);
 	void DestroyMaterialEditor(HMaterialEditorState& MaterialState);
+	// The generated sphere materials are previewed on (also by asset thumbnails).
+	AssetRef<Mesh2> GetMaterialPreviewSphere(EngineWorld& World);
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Animation editor

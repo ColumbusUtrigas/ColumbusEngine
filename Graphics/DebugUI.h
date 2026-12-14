@@ -99,5 +99,7 @@ namespace Columbus::DebugUI
 	void ReleaseTextureWidget(Texture2* Texture);
 	void TextureWidget(Texture2* Texture, Vector2 Size, const TextureWidgetSettings& Settings, bool ForceInvalidate = false);
 	void TextureWidget(Texture2* Texture, Vector2 Size, bool ForceInvalidate = false);
+	// The texture's ImGui image id, for ImGui::Image or a draw list; ReleaseTextureWidget frees it.
+	ImTextureID GetTextureImageId(Texture2* Texture, const TextureWidgetSettings& Settings = {});
 
 }

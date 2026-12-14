@@ -132,21 +132,15 @@ namespace Columbus
 		const float HistoryClip = Math::Clamp(Fog.HistoryClip, 0.02f, 1.0f);
 		const int MaxLights = Math::Clamp(Fog.MaxLights, 1, 1024);
 
-		static int PrevShadowSamples = -1;
-		static float PrevShadowJitter = -1.0f;
-		static float PrevFroxelJitter = -1.0f;
-		static float PrevTemporalBlend = -1.0f;
-		static float PrevHistoryClip = -1.0f;
-		static iVector3 PrevFroxelResolution = iVector3(0, 0, 0);
-		static bool PrevFogEnabled = false;
+		auto& Prev = Textures.History.VolumetricFogSettings;
 
 		const bool bHistorySettingsChanged =
-			(PrevShadowSamples != ShadowSamples) ||
-			(Math::Abs(PrevShadowJitter - ShadowJitter) > 1e-4f) ||
-			(Math::Abs(PrevFroxelJitter - FroxelJitter) > 1e-4f) ||
-			(Math::Abs(PrevTemporalBlend - TemporalBlend) > 1e-4f) ||
-			(Math::Abs(PrevHistoryClip - HistoryClip) > 1e-4f) ||
-			(!PrevFogEnabled);
+			(Prev.ShadowSamples != ShadowSamples) ||
+			(Math::Abs(Prev.ShadowJitter - ShadowJitter) > 1e-4f) ||
+			(Math::Abs(Prev.FroxelJitter - FroxelJitter) > 1e-4f) ||
+			(Math::Abs(Prev.TemporalBlend - TemporalBlend) > 1e-4f) ||
+			(Math::Abs(Prev.HistoryClip - HistoryClip) > 1e-4f) ||
+			(!Prev.bEnabled);
 
 		TextureDesc2 SceneDesc = Graph.GetTextureDesc(SceneTexture);
 		TextureDesc2 FogOnlyDesc = SceneDesc;
@@ -155,7 +149,7 @@ namespace Columbus
 
 		if (!bFogEnabled)
 		{
-			PrevFogEnabled = false;
+			Prev.bEnabled = false;
 			Textures.VolumetricFog = Graph.CreateTexture(FogOnlyDesc, "VolumetricFog");
 			ShaderMemsetTexture(Graph, Textures.VolumetricFog, Vector4(0, 0, 0, 0));
 			return SceneTexture;
@@ -167,7 +161,7 @@ namespace Columbus
 			(View.RenderSize.X + FroxelPixelSize - 1) / FroxelPixelSize,
 			(View.RenderSize.Y + FroxelPixelSize - 1) / FroxelPixelSize,
 			FroxelSlices);
-		const bool bFroxelResolutionChanged = PrevFroxelResolution != FroxelResolution;
+		const bool bFroxelResolutionChanged = Prev.FroxelResolution != FroxelResolution;
 
 		TextureDesc2 FroxelDesc;
 		FroxelDesc.Type = TextureType::Texture3D;
@@ -256,13 +250,13 @@ namespace Columbus
 
 		Graph.ExtractTexture(FroxelScattering, &Textures.History.VolumetricFogFroxels);
 
-		PrevShadowSamples = ShadowSamples;
-		PrevShadowJitter = ShadowJitter;
-		PrevFroxelJitter = FroxelJitter;
-		PrevTemporalBlend = TemporalBlend;
-		PrevHistoryClip = HistoryClip;
-		PrevFroxelResolution = FroxelResolution;
-		PrevFogEnabled = true;
+		Prev.ShadowSamples = ShadowSamples;
+		Prev.ShadowJitter = ShadowJitter;
+		Prev.FroxelJitter = FroxelJitter;
+		Prev.TemporalBlend = TemporalBlend;
+		Prev.HistoryClip = HistoryClip;
+		Prev.FroxelResolution = FroxelResolution;
+		Prev.bEnabled = true;
 
 		return FoggedScene;
 	}

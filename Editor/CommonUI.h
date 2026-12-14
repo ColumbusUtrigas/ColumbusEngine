@@ -6,6 +6,8 @@
 #include <Core/Reflection.h>
 #include <functional>
 
+namespace Columbus { class HAssetThumbnails; }
+
 namespace Columbus::Editor
 {
 
@@ -17,6 +19,21 @@ namespace Columbus::Editor
 	extern _CommonUISettings CommonUISettings;
 	extern std::function<void(const std::string& Path, const Reflection::Struct* Type)> OnOpenAssetRequested;
 	extern std::function<void(const std::string& Path)> OnRevealAssetRequested;
+	// The editor's asset thumbnails, shown in asset fields; set by the editor shell, null without it
+	extern HAssetThumbnails* AssetThumbnails;
+
+	// Dragging assets: the Assets panel drags them; the viewport, Things and asset fields take them.
+	// A target that takes the dragged asset (GetDraggedAsset) opens BeginDragDropTarget, then
+	// AcceptAssetDrop highlights it and returns the asset once it is dropped.
+	inline constexpr const char* AssetDragPayloadType = "COLUMBUS_ASSET";
+	struct HAssetDragPayload
+	{
+		const Reflection::Struct* Type = nullptr;
+		char Path[1024]{}; // relative to the Data folder
+	};
+	void SetAssetDragPayload(const Reflection::Struct* Type, const std::string& Path); // inside BeginDragDropSource
+	const HAssetDragPayload* GetDraggedAsset();
+	const HAssetDragPayload* AcceptAssetDrop(ImGuiDragDropFlags Flags = 0);
 
 	void FlagButton(const char* name, bool& enabled, const char* tooltip = NULL);
 	bool ToolButton(const char* label, int* v, int v_button, const ImVec2& size = {0,0}, const char* tooltip = NULL);

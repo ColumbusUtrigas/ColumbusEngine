@@ -53,7 +53,8 @@ namespace Columbus
 		PROFILE_CPU(CpuCounter_Vulkan_UploadRingFlushTime);
 		AddProfilingCount(CountingCounter_Vulkan_UploadRingFlushes, 1);
 
-		UploadOffsets[CurrentFrame] = 0;
+		// The offset is not reset here: copies submitted by an earlier flush this frame may not have
+		// run yet, and later uploads (another view's scene) must not overwrite their source data.
 
 		if (ScheduledUploads[CurrentFrame].empty())
 			return;
@@ -87,6 +88,10 @@ namespace Columbus
 		CurrentFrame = (CurrentFrame + 1) % MaxFramesInFlight;
 		SetProfilingMemory(MemoryCounter_Vulkan_UploadRingUploadsSize, 0);
 
+		// this slot's copies, from MaxFramesInFlight frames ago, are done before it is written again
+		Device->WaitForFence(UploadFences[CurrentFrame], UINT64_MAX);
+		UploadOffsets[CurrentFrame] = 0;
+
 		COLUMBUS_ASSERT(ScheduledUploads[CurrentFrame].empty());
 	}
 
@@ -110,6 +115,7 @@ namespace Columbus
 		if (UploadBuffers[BufNum])
 		{
 			FlushUploads();
+			Device->WaitForFence(UploadFences[BufNum], UINT64_MAX); // copies still read the old buffer
 
 			RemoveProfilingMemory(MemoryCounter_Vulkan_UploadRingSize, UploadBuffers[BufNum]->GetDesc().Size);
 
@@ -121,6 +127,7 @@ namespace Columbus
 
 		UploadBuffers[BufNum] = Device->CreateBuffer(Desc, nullptr);
 		MappedBuffers[BufNum] = (u8*)Device->MapBuffer(UploadBuffers[BufNum]);
+		UploadOffsets[BufNum] = 0;
 
 		Device->SetDebugName(UploadBuffers[BufNum], "UploadRingBuffer");
 	}

@@ -1544,6 +1544,11 @@ namespace Columbus
 		}
 	}
 
+	AssetRef<Mesh2> GetMaterialPreviewSphere(EngineWorld& World)
+	{
+		return GetMaterialPreviewMesh(World, HMaterialEditorState::EPreviewShape::Sphere);
+	}
+
 	static void InitializeMaterialPreview(HMaterialEditorState& MaterialState, EngineWorld& World)
 	{
 		HPreviewViewport& Preview = MaterialState.Preview;

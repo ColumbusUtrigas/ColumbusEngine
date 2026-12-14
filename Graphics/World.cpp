@@ -414,6 +414,14 @@ namespace Columbus
 	static AThing* DeserialiseThingJson(EngineWorld* World, nlohmann::json& Json)
 	{
 		AThing* NewThing = Reflection_DeserialiseStructJson_NewInstance<AThing>(Json);
+		if (NewThing == nullptr)
+		{
+			const std::string Type = Json.contains("0_type_guid") && Json["0_type_guid"].is_string() ? Json["0_type_guid"].get<std::string>() : "(none)";
+			const std::string Name = Json.contains("Name") && Json["Name"].is_string() ? Json["Name"].get<std::string>() : "";
+			Log::Error("Thing %s has type %s, which this program doesn't have; it is left out", Name.c_str(), Type.c_str());
+			return nullptr;
+		}
+
 		if (Json["1_Guid"].is_number_unsigned())
 		{
 			NewThing->Guid = (u64)Json["1_Guid"].get<u64>();
@@ -514,7 +522,10 @@ namespace Columbus
 		std::vector<u64> ParentGuids;
 		for (auto& thing : json["things"])
 		{
-			Level->Things.push_back(DeserialiseThingJson(this, thing));
+			AThing* Thing = DeserialiseThingJson(this, thing);
+			if (Thing == nullptr)
+				continue; // its children are placed at the top level
+			Level->Things.push_back(Thing);
 			ParentGuids.push_back(thing.contains("1_Parent") && thing["1_Parent"].is_number_unsigned() ? thing["1_Parent"].get<u64>() : 0);
 		}
 
@@ -929,6 +940,8 @@ namespace Columbus
 		// Before the prefab instance is rebuilt: its children's GUIDs derive from its own.
 		Json["1_Guid"] = (u64)NewGuid;
 		AThing* Copy = DeserialiseThingJson(this, Json);
+		if (Copy == nullptr)
+			return nullptr;
 
 		for (const Reflection::Field& Field : Copy->GetTypeVirtual()->Fields)
 		{
@@ -1045,7 +1058,7 @@ namespace Columbus
 			DestroyMeshBuffer(Device, Primitive.GPU.MorphDeltas);
 			if (Primitive.GPU.BLAS)
 				RemoveProfilingMemory(MemoryCounter_SceneBLAS, Primitive.GPU.BLAS->GetSize());
-			Device->DestroyAccelerationStructure(Primitive.GPU.BLAS);
+			Device->DestroyAccelerationStructureDeferred(Primitive.GPU.BLAS); // frames in flight may still trace it
 			Primitive.GPU = {};
 		}
 	}

@@ -3,6 +3,11 @@
 #include "Core/Asset.h"
 #include "Core/Serialisation.h"
 #include "System/File.h"
+#include "Graphics/Core/Texture.h"
+
+#include <Lib/STB/stb_image.h>
+#include <Lib/STB/stb_image_resize.h>
+#include <Lib/STB/stb_image_write.h>
 
 #include <sqlite/sqlite3.h>
 #include "Lib/json/single_include/nlohmann/json.hpp"
@@ -29,9 +34,9 @@ namespace Columbus
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Schema
 
-	// Bump when the tables or the facts read from files change: databases written with another
-	// version are emptied on open and rebuilt by the next scan.
-	static constexpr int AssetIndexVersion = 1;
+	// Bump when the tables, the facts read from files or the way thumbnails are made change:
+	// databases written with another version are emptied on open and rebuilt by the next scan.
+	static constexpr int AssetIndexVersion = 4;
 
 	static const char* const AssetIndexSchema = R"SQL(
 		CREATE TABLE assets(
@@ -58,7 +63,7 @@ namespace Columbus
 			mtime INTEGER NOT NULL,
 			width INTEGER NOT NULL,
 			height INTEGER NOT NULL,
-			png BLOB NOT NULL);
+			image BLOB NOT NULL);
 		CREATE VIEW asset_facts AS
 			SELECT a.path, a.type, f.key, f.number, f.text FROM facts f JOIN assets a ON a.id = f.asset;
 		CREATE VIEW asset_dependencies AS
@@ -265,7 +270,8 @@ namespace Columbus
 		};
 
 		// Text assets: keys starting with a digit and an underscore (0_type_guid, 1_Parent) are
-		// bookkeeping, and asset references are stored as "<type guid>===<path>".
+		// bookkeeping, and asset references are stored as "<type guid>===<path>"; references to
+		// things in the same level as "<type guid>===<thing guid>", which are no dependency.
 		void DescribeJson(const nlohmann::json& Value, const std::string& Path, int ArrayDepth, HFileDescription& Out)
 		{
 			using EKind = ReflectionBinaryValue::EKind;
@@ -289,8 +295,10 @@ namespace Columbus
 			{
 				const std::string& Text = Value.get_ref<const std::string&>();
 				const size_t Separator = Text.find("===");
-				if (Separator != std::string::npos)
-					Out.Add(EKind::AssetRef, Path, ArrayDepth, 0.0, std::string_view(Text).substr(Separator + 3));
+				const std::string_view Target = Separator != std::string::npos ? std::string_view(Text).substr(Separator + 3) : std::string_view();
+				const bool bThingRef = !Target.empty() && std::all_of(Target.begin(), Target.end(), [](unsigned char C) { return std::isdigit(C); });
+				if (Separator != std::string::npos && !bThingRef)
+					Out.Add(EKind::AssetRef, Path, ArrayDepth, 0.0, Target);
 				else
 					Out.Add(EKind::Text, Path, ArrayDepth, 0.0, Text);
 			}
@@ -721,7 +729,7 @@ namespace Columbus
 			return Pattern.substr(1, Pattern.size() - 2);
 		}
 
-		// 1500, 2.5k, 1m, 4g
+		// 1500, 2.5k, 1m, 4g; sizes in 1024s: 512kb, 1.5mb, 2gb
 		bool ParseFilterNumber(const std::string& Text, double& Out)
 		{
 			if (Text.empty())
@@ -734,6 +742,9 @@ namespace Columbus
 			if (Suffix == "k") Out *= 1e3;
 			else if (Suffix == "m") Out *= 1e6;
 			else if (Suffix == "g") Out *= 1e9;
+			else if (Suffix == "kb") Out *= 1024.0;
+			else if (Suffix == "mb") Out *= 1024.0 * 1024.0;
+			else if (Suffix == "gb") Out *= 1024.0 * 1024.0 * 1024.0;
 			else if (!Suffix.empty()) return false;
 			return std::isfinite(Out);
 		}
@@ -741,6 +752,21 @@ namespace Columbus
 		bool IsFactKey(const std::string& Key)
 		{
 			return !Key.empty() && std::all_of(Key.begin(), Key.end(), [](unsigned char C) { return std::isalnum(C) || C == '.' || C == '_'; });
+		}
+
+		// type: names people use for the asset types, singular or plural; others match part of the name
+		std::vector<std::string> GetFilterTypeNames(const std::string& Name)
+		{
+			std::string Lower = ToLowerAscii(Name);
+			if (Lower.size() > 1 && Lower.back() == 's')
+				Lower.pop_back();
+			if (Lower == "level" || Lower == "prefab")      return { "HLevel" };
+			if (Lower == "mesh" || Lower == "meshe")         return { "Mesh2" };
+			if (Lower == "texture")                          return { "Texture2" };
+			if (Lower == "particle")                         return { "HParticleEmitterSettings" };
+			if (Lower == "anim" || Lower == "animation")     return { "AnimClip", "Skeleton" };
+			if (Lower == "lighting")                         return { "HLevelLightingData" };
+			return {};
 		}
 	}
 
@@ -761,24 +787,79 @@ namespace Columbus
 		auto BindText = [&Bindings](std::string Text) { Bindings.push_back(HBinding{ false, 0.0, std::move(Text) }); };
 		auto BindNumber = [&Bindings](double Number) { Bindings.push_back(HBinding{ true, Number, {} }); };
 
-		for (const std::string& Term : SplitFilter(Filter))
+		for (std::string Term : SplitFilter(Filter))
 		{
+			// -term: assets the term doesn't match
+			const bool bNot = Term.size() > 1 && Term[0] == '-';
+			if (bNot)
+				Term.erase(0, 1);
+			Sql += bNot ? " AND NOT (" : " AND (";
+
 			const std::string Lower = ToLowerAscii(Term);
 			if (Lower.starts_with("type:"))
 			{
-				Sql += " AND a.type LIKE ? ESCAPE '\\'";
-				BindText(LikeContains(Term.substr(5)));
+				// type:mesh,texture: any of them
+				std::string Names = Term.substr(5);
+				std::string Clause;
+				for (size_t Start = 0; Start <= Names.size();)
+				{
+					const size_t Comma = std::min(Names.find(',', Start), Names.size());
+					const std::string Name = Names.substr(Start, Comma - Start);
+					Start = Comma + 1;
+					if (Name.empty())
+						continue;
+					const std::vector<std::string> Exact = GetFilterTypeNames(Name);
+					for (const std::string& Type : Exact)
+					{
+						Clause += Clause.empty() ? "a.type = ?" : " OR a.type = ?";
+						BindText(Type);
+					}
+					if (Exact.empty())
+					{
+						Clause += Clause.empty() ? "a.type LIKE ? ESCAPE '\\'" : " OR a.type LIKE ? ESCAPE '\\'";
+						BindText(LikeContains(Name));
+					}
+				}
+				if (Clause.empty())
+					return Fail("\"" + Term + "\" names no type.");
+				Sql += Clause + ")";
+				continue;
+			}
+			if (Lower.starts_with("in:"))
+			{
+				// The folder and the folders in it
+				std::string Folder = Term.substr(3);
+				std::replace(Folder.begin(), Folder.end(), '\\', '/');
+				while (!Folder.empty() && Folder.back() == '/')
+					Folder.pop_back();
+				while (!Folder.empty() && Folder.front() == '/')
+					Folder.erase(0, 1);
+				Sql += "a.path LIKE ? ESCAPE '\\')";
+				BindText(LikeExact(Folder) + "/%");
+				continue;
+			}
+			if (Lower.starts_with("is:"))
+			{
+				const std::string What = Lower.substr(3);
+				if (What == "unused") // assets nothing references
+					Sql += "a.type <> '' AND NOT EXISTS (SELECT 1 FROM dependencies d WHERE d.path = a.path))";
+				else if (What == "broken") // assets referencing files that aren't there
+					Sql += "EXISTS (SELECT 1 FROM dependencies d WHERE d.asset = a.id AND NOT EXISTS (SELECT 1 FROM assets b WHERE b.path = d.path)))";
+				else if (What == "error") // files that could not be read
+					Sql += "a.error IS NOT NULL AND a.error <> '')";
+				else
+					return Fail("Unknown \"" + Term + "\": use is:unused, is:broken or is:error.");
 				continue;
 			}
 			if (Lower.starts_with("uses:"))
 			{
-				Sql += " AND a.id IN (SELECT asset FROM dependencies WHERE path LIKE ? ESCAPE '\\')";
+				Sql += "a.id IN (SELECT asset FROM dependencies WHERE path LIKE ? ESCAPE '\\'))";
 				BindText(LikeContains(Term.substr(5)));
 				continue;
 			}
 			if (Lower.starts_with("usedby:"))
 			{
-				Sql += " AND a.path IN (SELECT d.path FROM dependencies d JOIN assets b ON b.id = d.asset WHERE b.path LIKE ? ESCAPE '\\')";
+				Sql += "a.path IN (SELECT d.path FROM dependencies d JOIN assets b ON b.id = d.asset WHERE b.path LIKE ? ESCAPE '\\'))";
 				BindText(LikeContains(Term.substr(7)));
 				continue;
 			}
@@ -788,7 +869,7 @@ namespace Columbus
 			std::string Key = OperatorAt == std::string::npos ? std::string() : Term.substr(0, OperatorAt);
 			if (!IsFactKey(Key))
 			{
-				Sql += " AND a.path LIKE ? ESCAPE '\\'";
+				Sql += "a.path LIKE ? ESCAPE '\\')";
 				BindText(LikeContains(Term));
 				continue;
 			}
@@ -807,21 +888,21 @@ namespace Columbus
 			{
 				if (!bNumber)
 					return Fail("size needs a number, in \"" + Term + "\".");
-				Sql += " AND a.size " + NumberOperator + " ?";
+				Sql += "a.size " + NumberOperator + " ?)";
 				BindNumber(Number);
 				continue;
 			}
 
-			Sql += " AND EXISTS (SELECT 1 FROM facts f WHERE f.asset = a.id AND f.key = ? AND ";
+			Sql += "EXISTS (SELECT 1 FROM facts f WHERE f.asset = a.id AND f.key = ? AND ";
 			BindText(Key);
 			if (bNumber)
 			{
-				Sql += "f.number " + NumberOperator + " ?)";
+				Sql += "f.number " + NumberOperator + " ?))";
 				BindNumber(Number);
 			}
 			else if (Operator == "=" || Operator == ":" || Operator == "!=")
 			{
-				Sql += Operator == "!=" ? "f.text NOT LIKE ? ESCAPE '\\')" : "f.text LIKE ? ESCAPE '\\')";
+				Sql += Operator == "!=" ? "f.text NOT LIKE ? ESCAPE '\\'))" : "f.text LIKE ? ESCAPE '\\'))";
 				BindText(Operator == ":" ? LikeContains(Value) : LikeExact(Value));
 			}
 			else
@@ -957,6 +1038,212 @@ namespace Columbus
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Thumbnails
+
+	bool HAssetIndex::FindThumbnailWork(const std::vector<std::string>& Types, size_t Limit, std::vector<HAssetThumbnailWork>& Out)
+	{
+		Out.clear();
+		if (!Database)
+			return Fail("The asset index is not open.");
+		if (Types.empty() || Limit == 0)
+			return true;
+
+		// Every asset of the types with everything it uses (four references deep): the newest file
+		// time among them is the key a current thumbnail was stored with.
+		std::string TypeList;
+		for (size_t i = 0; i < Types.size(); i++)
+			TypeList += i == 0 ? "?" : ", ?";
+		const std::string Sql =
+			"WITH RECURSIVE uses(root, id, depth) AS ("
+			"  SELECT id, id, 0 FROM assets WHERE type IN (" + TypeList + ") AND error IS NULL"
+			"  UNION"
+			"  SELECT uses.root, b.id, uses.depth + 1 FROM uses"
+			"  JOIN dependencies d ON d.asset = uses.id JOIN assets b ON b.path = d.path WHERE uses.depth < 4)"
+			"SELECT a.path, a.type, MAX(m.mtime) AS key, t.mtime FROM uses"
+			"  JOIN assets m ON m.id = uses.id JOIN assets a ON a.id = uses.root"
+			"  LEFT JOIN thumbnails t ON t.asset = uses.root"
+			"  GROUP BY uses.root HAVING t.mtime IS NULL OR t.mtime != key"
+			"  ORDER BY a.path LIMIT ?;";
+
+		HStatement Statement;
+		if (!Statement.Prepare(Database, Sql.c_str()))
+			return Fail(sqlite3_errmsg(Database));
+		for (size_t i = 0; i < Types.size(); i++)
+			Statement.Bind((int)i + 1, Types[i]);
+		Statement.Bind((int)Types.size() + 1, (i64)Limit);
+
+		int Result = SQLITE_ROW;
+		while ((Result = Statement.Step()) == SQLITE_ROW)
+			Out.push_back(HAssetThumbnailWork{ Statement.Text(0), Statement.Text(1), Statement.Int(2) });
+		return Result == SQLITE_DONE || Fail(sqlite3_errmsg(Database));
+	}
+
+	bool HAssetIndex::GetThumbnail(const std::string& Path, HAssetThumbnail& Out)
+	{
+		Out = HAssetThumbnail();
+		if (!Database)
+			return Fail("The asset index is not open.");
+
+		HStatement Statement;
+		if (!Statement.Prepare(Database, "SELECT t.mtime, t.width, t.height, t.image FROM thumbnails t JOIN assets a ON a.id = t.asset WHERE a.path = ?;"))
+			return Fail(sqlite3_errmsg(Database));
+		Statement.Bind(1, Path);
+		if (Statement.Step() != SQLITE_ROW)
+			return false;
+
+		Out.Key = Statement.Int(0);
+		Out.Width = (int)Statement.Int(1);
+		Out.Height = (int)Statement.Int(2);
+		const u8* Image = (const u8*)sqlite3_column_blob(Statement.Handle, 3);
+		Out.Image.assign(Image, Image + sqlite3_column_bytes(Statement.Handle, 3));
+		return true;
+	}
+
+	bool HAssetIndex::PutThumbnail(const std::string& Path, i64 Key, int Width, int Height, const std::vector<u8>& Image)
+	{
+		if (!Database)
+			return Fail("The asset index is not open.");
+
+		HStatement Statement;
+		if (!Statement.Prepare(Database,
+			"INSERT OR REPLACE INTO thumbnails(asset, mtime, width, height, image) "
+			"SELECT id, ?, ?, ?, ? FROM assets WHERE path = ?;"))
+			return Fail(sqlite3_errmsg(Database));
+		const bool bHasImage = !Image.empty();
+		Statement.Bind(1, Key);
+		Statement.Bind(2, (i64)(bHasImage ? Width : 0));
+		Statement.Bind(3, (i64)(bHasImage ? Height : 0));
+		if (bHasImage)
+			sqlite3_bind_blob(Statement.Handle, 4, Image.data(), (int)Image.size(), SQLITE_TRANSIENT);
+		else
+			sqlite3_bind_zeroblob(Statement.Handle, 4, 0); // an empty blob: a null pointer would bind NULL
+		Statement.Bind(5, Path);
+		return Statement.Step() == SQLITE_DONE || Fail(sqlite3_errmsg(Database));
+	}
+
+	bool HAssetIndex::EncodeThumbnail(const u8* Rgba, int Width, int Height, int MaxSize, std::vector<u8>& OutImage, int& OutWidth, int& OutHeight)
+	{
+		OutImage.clear();
+		if (Rgba == nullptr || Width <= 0 || Height <= 0 || MaxSize <= 0)
+			return false;
+
+		const float Scale = std::min(1.0f, (float)MaxSize / (float)std::max(Width, Height));
+		OutWidth = std::max(1, (int)std::lround(Width * Scale));
+		OutHeight = std::max(1, (int)std::lround(Height * Scale));
+
+		std::vector<u8> Resized((size_t)OutWidth * OutHeight * 4);
+		if (!stbir_resize_uint8(Rgba, Width, Height, 0, Resized.data(), OutWidth, OutHeight, 0, 4))
+			return false;
+
+		// Alpha over the checkerboard the editor shows behind transparent images
+		std::vector<u8> Opaque((size_t)OutWidth * OutHeight * 3);
+		for (int Y = 0; Y < OutHeight; Y++)
+		{
+			for (int X = 0; X < OutWidth; X++)
+			{
+				const size_t Pixel = (size_t)Y * OutWidth + X;
+				const int Background = ((X / 16 + Y / 16) & 1) ? 74 : 110;
+				const int Alpha = Resized[Pixel * 4 + 3];
+				for (int Channel = 0; Channel < 3; Channel++)
+					Opaque[Pixel * 3 + Channel] = (u8)((Resized[Pixel * 4 + Channel] * Alpha + Background * (255 - Alpha) + 127) / 255);
+			}
+		}
+
+		auto Write = [](void* Context, void* Data, int Size)
+		{
+			std::vector<u8>& Bytes = *static_cast<std::vector<u8>*>(Context);
+			Bytes.insert(Bytes.end(), (const u8*)Data, (const u8*)Data + Size);
+		};
+		return stbi_write_jpg_to_func(Write, &OutImage, OutWidth, OutHeight, 3, Opaque.data(), 88) != 0 && !OutImage.empty();
+	}
+
+	namespace
+	{
+		// The first image of a texture's stored source pixels as RGBA8; false for formats without one
+		bool GetTextureSourceRgba(const std::filesystem::path& FullPath, std::vector<u8>& Out, int& Width, int& Height)
+		{
+			std::string NarrowPath;
+			if (!ToNarrowPath(FullPath, NarrowPath))
+				return false;
+
+			const Reflection::Struct* Type = Reflection::FindStruct<Texture2>();
+			const Reflection::Field* SourceField = nullptr;
+			for (const Reflection::Field& Field : Type->Fields)
+				if (std::strcmp(Field.Name, "Source") == 0 && Field.Struct == Reflection::FindStruct<TextureStoredPixels>())
+					SourceField = &Field;
+			if (SourceField == nullptr || !Type->Constructor || !Type->Destructor)
+				return false;
+
+			// Raw images in Data (png, jpg, ...) are textures too: decode them directly. The binary
+			// loader asserts on anything but a reflected Texture2, so check the header first.
+			DataStream Stream = DataStream::CreateFromFile(NarrowPath.c_str(), "rb");
+			const Reflection::Struct* StoredType = nullptr;
+			if (!Stream.IsValid() || !Reflection_VisitStructBinary(Stream, StoredType, [](const ReflectionBinaryValue&) {}) || StoredType != Type)
+			{
+				int Channels = 0;
+				stbi_uc* Pixels = stbi_load(NarrowPath.c_str(), &Width, &Height, &Channels, 4);
+				if (Pixels == nullptr)
+					return false;
+				Out.assign(Pixels, Pixels + (size_t)Width * Height * 4);
+				stbi_image_free(Pixels);
+				return true;
+			}
+
+			std::unique_ptr<void, std::function<void(void*)>> Texture(Type->Constructor(), Type->Destructor);
+			Stream.SeekSet(0);
+			if (!Texture || !Reflection_DeserialiseStructBinary(Stream, (char*)Texture.get(), Type))
+				return false;
+
+			const TextureStoredPixels& Source = *(const TextureStoredPixels*)((const char*)Texture.get() + SourceField->Offset);
+			const int Channels = Source.Format == "RGBA8" ? 4 : Source.Format == "RGB8" ? 3 : Source.Format == "RG8" ? 2 : Source.Format == "R8" ? 1 : 0;
+			Width = Source.Width;
+			Height = Source.Height;
+			const size_t PixelCount = (size_t)std::max(Width, 0) * (size_t)std::max(Height, 0);
+			if (Channels == 0 || PixelCount == 0 || Source.Pixels.Size() < PixelCount * Channels)
+				return false;
+
+			const u8* Pixels = (const u8*)Source.Pixels.Data();
+			Out.resize(PixelCount * 4);
+			for (size_t i = 0; i < PixelCount; i++)
+			{
+				const u8* In = Pixels + i * Channels;
+				u8* Rgba = Out.data() + i * 4;
+				Rgba[0] = In[0];
+				Rgba[1] = Channels > 1 ? In[1] : In[0];
+				Rgba[2] = Channels > 2 ? In[2] : (Channels == 1 ? In[0] : 0);
+				Rgba[3] = Channels == 4 ? In[3] : 255;
+			}
+			return true;
+		}
+	}
+
+	bool HAssetIndex::UpdateTextureThumbnails(u32 MaxCount, const std::atomic<bool>* bCancel, u32& OutMade)
+	{
+		OutMade = 0;
+		std::vector<HAssetThumbnailWork> Work;
+		if (!FindThumbnailWork({ "Texture2" }, MaxCount, Work))
+			return false;
+
+		const std::filesystem::path DataRoot = std::filesystem::path(std::u8string(DataPath.begin(), DataPath.end()));
+		for (const HAssetThumbnailWork& Item : Work)
+		{
+			if (bCancel && bCancel->load())
+				break;
+
+			// A texture without usable source pixels gets an empty thumbnail, so it is not tried again
+			std::vector<u8> Rgba, Image;
+			int Width = 0, Height = 0, ImageWidth = 0, ImageHeight = 0;
+			const std::filesystem::path FullPath = DataRoot / std::filesystem::path(std::u8string(Item.Path.begin(), Item.Path.end()));
+			if (GetTextureSourceRgba(FullPath, Rgba, Width, Height))
+				EncodeThumbnail(Rgba.data(), Width, Height, ThumbnailSize, Image, ImageWidth, ImageHeight);
+			if (!PutThumbnail(Item.Path, Item.Key, ImageWidth, ImageHeight, Image))
+				return false;
+			OutMade++;
+		}
+		return true;
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Background indexing
 
 	static constexpr auto AssetIndexerInterval = std::chrono::seconds(5);
@@ -1033,11 +1320,35 @@ namespace Columbus
 				Status.Total = Total;
 			});
 
-			std::lock_guard<std::mutex> Lock(Mutex);
-			Status.bScanning = false;
-			Status.Error = bOk ? std::string() : Index.GetError();
-			if (Stats.Indexed > 0 || Stats.Removed > 0)
-				Status.Generation++;
+			{
+				std::lock_guard<std::mutex> Lock(Mutex);
+				Status.bScanning = false;
+				Status.Error = bOk ? std::string() : Index.GetError();
+				Status.ScansDone++;
+				if (Stats.Indexed > 0 || Stats.Removed > 0)
+					Status.Generation++;
+			}
+
+			// Texture thumbnails, a few at a time so they show up as they are made. After a while it
+			// scans again and carries on, so files changed meanwhile are not missed.
+			const auto ThumbnailsStart = std::chrono::steady_clock::now();
+			while (bOk && !bStop)
+			{
+				u32 Made = 0;
+				const bool bThumbnailsOk = Index.UpdateTextureThumbnails(4, &bStop, Made);
+				std::lock_guard<std::mutex> Lock(Mutex);
+				if (!bThumbnailsOk)
+					Status.Error = Index.GetError();
+				if (Made > 0)
+					Status.ThumbnailGeneration++;
+				if (!bThumbnailsOk || Made == 0 || bScanRequested)
+					break;
+				if (std::chrono::steady_clock::now() - ThumbnailsStart > AssetIndexerInterval)
+				{
+					bScanRequested = true;
+					break;
+				}
+			}
 		}
 	}
 

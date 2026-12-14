@@ -14,6 +14,7 @@
 #include "Graphics/UIIcons.h"
 #include "Graphics/World.h"
 #include "Scene/AssetIndex.h"
+#include "Editor/AssetThumbnails.h"
 
 #include "Lib/imgui/imgui.h"
 
@@ -81,6 +82,7 @@ namespace Columbus
 
 		// Keeps the current project's asset index (Intermediate/AssetIndex.db) up to date
 		HAssetIndexer AssetIndexer;
+		HAssetThumbnails Thumbnails;
 	};
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////

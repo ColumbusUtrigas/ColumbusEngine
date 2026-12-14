@@ -73,6 +73,7 @@ namespace Columbus
 		HStableMeshInstanceId Handle;
 
 		std::vector<HGPUMaterial> PrimitiveMaterials; // one per primitive, as used by the instance
+		Matrix                    Transform = Matrix(1);
 	};
 
 	// Private GPU scene, render graph and renderer context for an asset preview. It is created
@@ -100,6 +101,9 @@ namespace Columbus
 		GraphBuilderFn BuildGraph;
 
 		bool bShowSky = true;
+
+		// When set, Render also copies its image into this buffer (see ReadbackTexturePass).
+		Buffer* ReadbackBuffer = nullptr;
 
 		// Optional directional key light, added by AddKeyLight and aimed by LightYaw/LightPitch.
 		float          LightYaw   = -50.0f;
@@ -137,7 +141,7 @@ namespace Columbus
 
 		VkSemaphore Render(VkSemaphore WaitSemaphore);
 
-		HPreviewMeshInstance AddMesh(Mesh2& Mesh, std::span<const Matrix> SkinMatrices = {}, std::span<const float> MorphWeights = {});
+		HPreviewMeshInstance AddMesh(Mesh2& Mesh, std::span<const Matrix> SkinMatrices = {}, std::span<const float> MorphWeights = {}, const Matrix& Transform = Matrix(1));
 		void                 UpdateMesh(const HPreviewMeshInstance& Instance, std::span<const Matrix> SkinMatrices = {}, std::span<const float> MorphWeights = {});
 		void                 RemoveMesh(HPreviewMeshInstance& Instance);
 	};

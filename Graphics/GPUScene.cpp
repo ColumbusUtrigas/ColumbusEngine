@@ -102,7 +102,7 @@ namespace Columbus
 			RemoveProfilingMemory(MemoryCounter_SceneBLAS, Deform->BLAS->GetSize());
 			RemoveProfilingMemory(MemoryCounter_SceneAnimationDeform, Deform->BLAS->GetSize());
 		}
-		Device->DestroyAccelerationStructure(Deform->BLAS);
+		Device->DestroyAccelerationStructureDeferred(Deform->BLAS); // frames in flight may still trace it
 
 		*Deform = {};
 	}

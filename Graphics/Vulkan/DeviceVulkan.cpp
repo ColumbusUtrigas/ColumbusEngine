@@ -332,6 +332,12 @@ namespace Columbus
 		}
 		TextureDeferredDestroys.clear();
 
+		for (auto& Deferred : AccelerationStructureDeferredDestroys)
+		{
+			DestroyAccelerationStructure(Deferred.Resource);
+		}
+		AccelerationStructureDeferredDestroys.clear();
+
 		for (auto& Deferred : RenderPassDeferredDestroys)
 		{
 			vkDestroyRenderPass(_Device, Deferred.Resource, nullptr);
@@ -1497,6 +1503,9 @@ namespace Columbus
 		});
 		RunDeferredDestroyLogic<Texture2*>(TextureDeferredDestroys, this, [](DeviceVulkan* Dev, Texture2* Tex) {
 			Dev->DestroyTexture(Tex);
+		});
+		RunDeferredDestroyLogic<AccelerationStructure*>(AccelerationStructureDeferredDestroys, this, [](DeviceVulkan* Dev, AccelerationStructure* AS) {
+			Dev->DestroyAccelerationStructure(AS);
 		});
 		RunDeferredDestroyLogic<VkRenderPass>(RenderPassDeferredDestroys, this, [](DeviceVulkan* Dev, VkRenderPass Pass) {
 			vkDestroyRenderPass(Dev->_Device, Pass, nullptr);

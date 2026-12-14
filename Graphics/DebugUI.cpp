@@ -833,14 +833,8 @@ namespace Columbus::DebugUI
 		GImguiTexturesMap.erase(It);
 	}
 
-	void TextureWidget(Texture2* Texture, Vector2 Size, const TextureWidgetSettings& Settings, bool ForceInvalidate)
+	static ImTextureID GetTextureWidgetBinding(Texture2* Texture, const TextureWidgetSettings& Settings, bool ForceInvalidate)
 	{
-		if (Texture == nullptr)
-		{
-			ImGui::Dummy(ImVec2(Size.X, Size.Y));
-			return;
-		}
-
 		TextureVulkan* vktex = static_cast<TextureVulkan*>(Texture);
 		ImguiTextureBinding& Binding = GImguiTexturesMap[Texture];
 
@@ -869,6 +863,23 @@ namespace Columbus::DebugUI
 			Binding.Layout = vktex->GetLayout();
 			Binding.Settings = Settings;
 		}
+		return (ImTextureID)Binding.Set;
+	}
+
+	ImTextureID GetTextureImageId(Texture2* Texture, const TextureWidgetSettings& Settings)
+	{
+		return Texture != nullptr ? GetTextureWidgetBinding(Texture, Settings, false) : ImTextureID{};
+	}
+
+	void TextureWidget(Texture2* Texture, Vector2 Size, const TextureWidgetSettings& Settings, bool ForceInvalidate)
+	{
+		if (Texture == nullptr)
+		{
+			ImGui::Dummy(ImVec2(Size.X, Size.Y));
+			return;
+		}
+
+		const ImTextureID TextureId = GetTextureWidgetBinding(Texture, Settings, ForceInvalidate);
 
 		const int MipLevel = std::clamp(Settings.MipLevel, 0, (int)Texture->GetDesc().Mips - 1);
 		const float Zoom = std::max(0.0625f, Settings.Zoom);
@@ -918,7 +929,7 @@ namespace Columbus::DebugUI
 			}
 		}
 
-		ImGui::Image((ImTextureID)Binding.Set, ImageSize);
+		ImGui::Image(TextureId, ImageSize);
 	}
 
 	void TextureWidget(Texture2* Texture, Vector2 Size, bool ForceInvalidate)

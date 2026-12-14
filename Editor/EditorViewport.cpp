@@ -429,6 +429,8 @@ namespace Columbus
 		Graph->Clear();
 
 		const RenderGraphTextureRef Output = BuildGraph ? BuildGraph(*Graph, View, *DeferredContext) : BuildDeferredPreviewGraph(*Graph, View, *DeferredContext);
+		if (ReadbackBuffer != nullptr)
+			ReadbackTexturePass(*Graph, Output, ReadbackBuffer);
 		AddPreviewImageTransition(*Graph, Output);
 
 		RenderGraphExecuteParameters Parameters;
@@ -442,10 +444,11 @@ namespace Columbus
 		return Results.FinishSemaphore;
 	}
 
-	HPreviewMeshInstance HPreviewViewport::AddMesh(Mesh2& Mesh, std::span<const Matrix> SkinMatrices, std::span<const float> MorphWeights)
+	HPreviewMeshInstance HPreviewViewport::AddMesh(Mesh2& Mesh, std::span<const Matrix> SkinMatrices, std::span<const float> MorphWeights, const Matrix& Transform)
 	{
 		HPreviewMeshInstance Instance;
 		Instance.Mesh = &Mesh;
+		Instance.Transform = Transform;
 
 		Instance.PrimitiveMaterials.reserve(Mesh.Primitives.size());
 		for (MeshPrimitive& Primitive : Mesh.Primitives)
@@ -459,7 +462,7 @@ namespace Columbus
 		if (!Mesh.Primitives.empty())
 		{
 			Instance.Handle = Scene->AddMeshInstance(Mesh, GPUSceneMeshInstanceState{
-				.Transform    = Matrix(1),
+				.Transform    = Transform,
 				.Materials    = Instance.PrimitiveMaterials,
 				.SkinMatrices = SkinMatrices,
 				.MorphWeights = MorphWeights,
@@ -477,7 +480,7 @@ namespace Columbus
 		}
 
 		Scene->UpdateMeshInstance(Instance.Handle, GPUSceneMeshInstanceState{
-			.Transform    = Matrix(1),
+			.Transform    = Instance.Transform,
 			.Materials    = Instance.PrimitiveMaterials,
 			.SkinMatrices = SkinMatrices,
 			.MorphWeights = MorphWeights,
