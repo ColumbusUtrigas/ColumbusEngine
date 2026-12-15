@@ -34,6 +34,9 @@ namespace Columbus
 
 	bool HUndoHistory::Push(HUndoTransaction Step)
 	{
+		if (bSuspended)
+			return false;
+
 		Step.Changes = MergeChanges(std::move(Step.Changes));
 		if (Step.Changes.empty())
 			return false;

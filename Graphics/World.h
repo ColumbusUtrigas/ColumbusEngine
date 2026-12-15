@@ -430,6 +430,9 @@ namespace Columbus
 	public:
 		// functions
 		HLevel* LoadLevelCLVL(const char* Path);
+		// A level from the text SaveWorldLevelToString or a .clvl file holds, not yet added to the
+		// world. Path (optional) finds its default lighting data and names it in messages.
+		HLevel* LoadLevelFromString(const std::string& Text, const char* Path = nullptr);
 		ALevelThing* AddLevelInstance(AssetRef<HLevel> LevelAsset);
 
 		// Sends the material's current data to GPUResources (UpdateMaterial); call after editing it.
@@ -441,6 +444,17 @@ namespace Columbus
 
 		void ClearWorld();
 		void SaveWorldLevel(const char* Path, AssetRef<HLevelLightingData> LightingData = {}, const HLevel* SourceMetadata = nullptr);
+		// What SaveWorldLevel writes, as text.
+		std::string SaveWorldLevelToString(AssetRef<HLevelLightingData> LightingData = {}, const HLevel* SourceMetadata = nullptr);
+		// The things a level saves: all but transient ones (prefab children).
+		std::vector<AThing*> GetSavedThings();
+
+		// Replaces every thing with the level in LevelText (SaveWorldLevelToString), with the world
+		// becoming Type first: things are created anew as game or editor things (physics, constraints).
+		// Assets loaded before stay loaded (HAssetKeepAlive). Thing GUIDs are the saved ones; stable
+		// ids are new. The caller owns the returned level, whose things belong to the world. Play In
+		// Editor swaps the editor's level for the game's and back this way.
+		HLevel* ReloadLevel(const std::string& LevelText, EWorldType Type, const char* Path = nullptr);
 
 		// Attaches Thing to NewParent, or detaches it to the top level for null, keeping both sides'
 		// Parent and Children in step. bKeepWorldTransform: it stays where it is (Trans is recomputed);
@@ -511,7 +525,10 @@ namespace Columbus
 		// Refresh camera-dependent effects without ticking things or stepping physics.
 		void UpdateViewEffects();
 		void UpdateTransforms();
+		// Things' post-physics ticks, then UpdateRenderStates.
 		void PostUpdate();
+		// Brings the render state of things marked dirty up to date, without ticking anything.
+		void UpdateRenderStates();
 		void EndFrame();
 
 		float GetGlobalTime() const { return GlobalTime; }

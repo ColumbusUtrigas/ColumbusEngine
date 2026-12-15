@@ -282,9 +282,38 @@ namespace Columbus::DebugUI
 		ImGui::GetIO().FontDefault = GFonts[(int)EFont::Regular];
 	}
 
+	struct OverlayContext
+	{
+		WindowVulkan* Window = nullptr;
+		ImGuiContext* Imgui = nullptr;
+		ImGuiContext* Previous = nullptr; // current before BeginOverlayFrame
+		RenderGraph* Graph = nullptr;
+		VkRenderPass RenderPass = VK_NULL_HANDLE;
+		ImFont* Fonts[(int)EFont::Count]{};
+	};
+
+	static std::vector<OverlayContext*> GOverlays;
+
 	ImFont* GetFont(EFont Font)
 	{
+		for (OverlayContext* Overlay : GOverlays)
+		{
+			if (Overlay->Imgui == ImGui::GetCurrentContext())
+				return Overlay->Fonts[(int)Font];
+		}
 		return GFonts[(int)Font];
+	}
+
+	// A font without the icons, for overlay contexts: they outlive nothing of the window's UI.
+	static ImFont* AddEmbeddedTextFont(const char* Path, float Size)
+	{
+		const Embedded::HFile* File = Embedded::FindEngineFile(Path);
+		COLUMBUS_ASSERT_MESSAGE(File, "Embedded UI font is missing");
+
+		ImFontConfig Config;
+		Config.FontDataOwnedByAtlas = false; // embedded data lives as long as the program
+		ImFormatString(Config.Name, IM_ARRAYSIZE(Config.Name), "%s", Path);
+		return ImGui::GetIO().Fonts->AddFontFromMemoryTTF((void*)File->Data, (int)File->Size, Size, &Config);
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -721,6 +750,124 @@ namespace Columbus::DebugUI
 
 	void EndFrame(Context* Ctx)
 	{
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Overlay contexts
+
+	OverlayContext* CreateOverlay(WindowVulkan* Window)
+	{
+		OverlayContext* Ctx = new OverlayContext();
+		Ctx->Window = Window;
+		Ctx->Graph = new RenderGraph(Window->Device, nullptr);
+
+		ImGuiContext* Previous = ImGui::GetCurrentContext();
+		Ctx->Imgui = ImGui::CreateContext();
+		ImGui::SetCurrentContext(Ctx->Imgui);
+
+		ImGuiIO& io = ImGui::GetIO();
+		io.IniFilename = nullptr;
+		io.LogFilename = nullptr;
+		io.BackendPlatformName = "Columbus overlay";
+
+		ApplyTheme();
+		Ctx->Fonts[(int)EFont::Regular] = AddEmbeddedTextFont("Fonts/Inter-Regular.ttf", DefaultFontSize);
+		Ctx->Fonts[(int)EFont::Bold] = AddEmbeddedTextFont("Fonts/Inter-SemiBold.ttf", DefaultFontSize);
+		Ctx->Fonts[(int)EFont::Mono] = AddEmbeddedTextFont("Fonts/JetBrainsMono-Regular.ttf", DefaultFontSize);
+		io.FontDefault = Ctx->Fonts[(int)EFont::Regular];
+
+		Context Renderer{};
+		Renderer.Window = Window;
+		SetupImguiForContext(&Renderer);
+		Ctx->RenderPass = Renderer.InternalRenderPass;
+
+		ImGui::SetCurrentContext(Previous);
+		GOverlays.push_back(Ctx);
+		return Ctx;
+	}
+
+	void BeginOverlayFrame(OverlayContext* Ctx, const iVector2& Size, const OverlayInput& Input)
+	{
+		Ctx->Previous = ImGui::GetCurrentContext();
+		ImGui::SetCurrentContext(Ctx->Imgui);
+
+		ImGuiIO& io = ImGui::GetIO();
+		io.DisplaySize = ImVec2((float)Math::Max(Size.X, 1), (float)Math::Max(Size.Y, 1));
+		io.DeltaTime = Input.DeltaTime > 0.0f ? Input.DeltaTime : 1.0f / 60.0f;
+		if (Input.bMouseValid)
+			io.AddMousePosEvent(Input.MousePos.X, Input.MousePos.Y);
+		else
+			io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+		for (int Button = 0; Button < 3; Button++)
+			io.AddMouseButtonEvent(Button, Input.bMouseValid && Input.MouseDown[Button]);
+		if (Input.WheelY != 0.0f)
+			io.AddMouseWheelEvent(0.0f, Input.WheelY);
+
+		ImGui_ImplVulkan_NewFrame();
+		ImGui::NewFrame();
+	}
+
+	RenderResult RenderOverlayFrame(OverlayContext* Ctx, VkSemaphore WaitSemaphore, SPtr<Texture2> Target)
+	{
+		RenderResult Result{ nullptr, WaitSemaphore };
+
+		// The render pass is made for the swapchain's format, as the deferred renderer's final image
+		// is; another image (a debug view of another format) is left without the UI.
+		if (Target == nullptr || Target->GetDesc().Format != SwapchainFormat)
+		{
+			ImGui::EndFrame();
+		}
+		else
+		{
+			const TextureDesc2& Desc = Target->GetDesc();
+			RenderGraph& Graph = *Ctx->Graph;
+			Graph.Clear();
+
+			RenderGraphTextureRef UITexture = Graph.RegisterExternalTexture(Target, "OverlayUI");
+
+			RenderPassParameters Parameters;
+			Parameters.ColorAttachments[0] = RenderPassAttachment{ AttachmentLoadOp::Load, UITexture, {} };
+			Parameters.ExternalRenderPass = Ctx->RenderPass;
+			RenderPassDependencies Dependencies(Graph.Allocator);
+
+			Graph.AddPass("OverlayUI", RenderGraphPassType::Raster, Parameters, Dependencies, [](RenderGraphContext& Context)
+			{
+				ImGui::Render();
+				ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), Context.CommandBuffer->_CmdBuf);
+			});
+
+			RenderGraphExecuteParameters RGParameters;
+			RGParameters.DefaultViewportSize = iVector2((int)Desc.Width, (int)Desc.Height);
+			RGParameters.WaitSemaphore = WaitSemaphore;
+			RenderGraphExecuteResults RGResults = Graph.Execute(RGParameters);
+
+			Result.FinishSemaphore = RGResults.FinishSemaphore;
+			Result.ResultTexture = Graph.GetTextureAfterExecution(UITexture);
+		}
+
+		ImGui::SetCurrentContext(Ctx->Previous);
+		Ctx->Previous = nullptr;
+		return Result;
+	}
+
+	void DestroyOverlay(OverlayContext* Ctx)
+	{
+		if (Ctx == nullptr)
+			return;
+
+		std::erase(GOverlays, Ctx);
+
+		ImGuiContext* Previous = ImGui::GetCurrentContext();
+		ImGui::SetCurrentContext(Ctx->Imgui);
+		ImGui_ImplVulkan_Shutdown();
+		ImGui::DestroyContext(Ctx->Imgui);
+		ImGui::SetCurrentContext(Previous != Ctx->Imgui ? Previous : nullptr);
+
+		if (Ctx->RenderPass != VK_NULL_HANDLE)
+			vkDestroyRenderPass(Ctx->Window->Device->_Device, Ctx->RenderPass, nullptr);
+
+		delete Ctx->Graph;
+		delete Ctx;
 	}
 
 	void Destroy(Context* Ctx)

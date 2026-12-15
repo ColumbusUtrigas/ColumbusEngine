@@ -275,6 +275,27 @@ namespace Columbus
 		TryDestroyRecord(*this, Record);
 	}
 
+	HAssetKeepAlive::HAssetKeepAlive()
+	{
+		for (auto& [Path, Record] : AssetSystem::Get().LoadedAssets)
+		{
+			if (Record->Asset != nullptr)
+			{
+				Record->RefCount++;
+				Records.push_back(Record.get());
+			}
+		}
+	}
+
+	HAssetKeepAlive::~HAssetKeepAlive()
+	{
+		for (AssetRecord* Record : Records)
+		{
+			Record->RefCount--;
+			TryDestroyRecord(AssetSystem::Get(), Record);
+		}
+	}
+
 	bool AssetSystem::ReloadAsset(const std::string& Path)
 	{
 		auto It = LoadedAssets.find(Path);

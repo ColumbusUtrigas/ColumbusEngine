@@ -1,9 +1,33 @@
 #pragma once
 
+#include <string>
+#include <vector>
+
 namespace Columbus
 {
 
 	bool IsRunningWithDebugger();
+
+	// Another program started from this one (such as the editor's standalone play). It runs on its own:
+	// destroying this lets it run; Stop ends it.
+	class HChildProcess
+	{
+	public:
+		HChildProcess() = default;
+		HChildProcess(const HChildProcess&) = delete;
+		HChildProcess& operator=(const HChildProcess&) = delete;
+		~HChildProcess();
+
+		// Each argument reaches the program as one argument, whatever it contains. False when it did not start.
+		bool Start(const std::string& Executable, const std::vector<std::string>& Arguments, const std::string& WorkingDirectory);
+		bool IsRunning();
+		// Asks it to close (its windows), and ends it if it has not after TimeoutMs.
+		void Stop(int TimeoutMs = 3000);
+
+	private:
+		void* Handle = nullptr; // Windows: the process handle
+		int Pid = 0;
+	};
 
 	#define USE_SIMD_EXTENSIONS 1
 

@@ -45,6 +45,10 @@ namespace Columbus
 		// end where they started are dropped; a step left without changes is not added.
 		bool Push(HUndoTransaction Step);
 
+		// While suspended, Push adds nothing: the document's world is not the document (Play In Editor).
+		void SetSuspended(bool bSuspend) { bSuspended = bSuspend; }
+		bool IsSuspended() const { return bSuspended; }
+
 		// Moves the newest step to the redo list and returns it: apply each change's Before, last first.
 		const HUndoTransaction* Undo();
 		// Moves the newest undone step back and returns it: apply each change's After, in order.
@@ -75,6 +79,7 @@ namespace Columbus
 		std::vector<HStep> Undone;
 		u64 NextId = 1;
 		u64 SavedId = 0; // newest done step when the document was saved
+		bool bSuspended = false;
 	};
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////

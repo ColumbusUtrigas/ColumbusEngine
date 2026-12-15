@@ -61,9 +61,37 @@ namespace Columbus::DebugUI
 
 	// Fonts: embedded Inter and JetBrains Mono, each with the UI icons (UIIcons.h) merged in.
 	// Regular is the default; any font can be drawn at any size with ImGui::PushFont(Font, Size).
+	// In an overlay context: that context's fonts, without icons.
 	enum class EFont { Regular, Bold, Mono, Count };
 	inline constexpr float DefaultFontSize = 13.0f;
 	ImFont* GetFont(EFont Font);
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Overlay contexts
+	//
+	// A UI of its own drawn over an image, apart from the window's UI: a game's UI in the editor's
+	// viewport (Play In Editor). It has its own ImGui context, fonts and renderer, and no platform
+	// backend: the host gives it its input. ImGui calls between BeginOverlayFrame and
+	// RenderOverlayFrame go to it; RenderOverlayFrame makes the context current before it current again.
+
+	struct OverlayContext;
+
+	struct OverlayInput
+	{
+		Vector2 MousePos;          // in the image's pixels
+		bool bMouseValid = false;  // false: the mouse is not over the image, or the game holds it
+		bool MouseDown[3] = {};    // left, right, middle
+		float WheelY = 0.0f;
+		float DeltaTime = 1.0f / 60.0f;
+	};
+
+	OverlayContext* CreateOverlay(WindowVulkan* Window);
+	void BeginOverlayFrame(OverlayContext* Ctx, const iVector2& Size, const OverlayInput& Input);
+	// Draws the frame's UI over Target (which keeps its contents) and makes the previous context current
+	// again. A null Target, or one not in the swapchain's format, ends the frame without drawing.
+	RenderResult RenderOverlayFrame(OverlayContext* Ctx, VkSemaphore WaitSemaphore, SPtr<Texture2> Target);
+	// With the device idle.
+	void DestroyOverlay(OverlayContext* Ctx);
 
 	// Widgets and UI helpers
 

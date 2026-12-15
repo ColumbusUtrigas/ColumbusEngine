@@ -27,6 +27,7 @@
 #include <cfloat>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -38,6 +39,51 @@ namespace Columbus
 {
 
 	static int GLevelWorkspace = -1;
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Play In Editor state (see the Play In Editor section)
+
+	// What the game sees of the editor: the viewport is its window.
+	class HEditorGameHost : public IGameHost
+	{
+	public:
+		void RequestQuit() override { bQuitRequested = true; }
+		void SetMouseCaptured(bool bCaptured) override { bWantsMouse = bCaptured; }
+		bool IsMouseCaptured() const override { return bWantsMouse && bHasInput; }
+		iVector2 GetViewSize() const override { return ViewSize; }
+		bool HasInputFocus() const override { return bHasInput; }
+
+	public:
+		bool bQuitRequested = false; // by the game or Stop: play stops at the next world update
+		bool bWantsMouse = false;    // what the game asked for
+		bool bHasInput = false;      // the view plays with input: clicked into, and not left since
+		iVector2 ViewSize = iVector2(1, 1);
+	};
+
+	struct HPlaySession
+	{
+		std::string Snapshot;        // the level being edited as play started: restored when it stops
+		HLevel* PlayLevel = nullptr; // what the snapshot loaded as for the game; its things are the world's
+		std::unique_ptr<HEditorGameHost> Host;
+		std::unique_ptr<Game> TheGame;
+
+		// Engine state the game may change, put back when it stops
+		std::vector<std::pair<std::string, CVarData>> ConsoleVariables;
+		HDeferredRenderSettings DeferredSettings;
+
+		// The game's UI, drawn over the view: its context, this frame's view, the input it gets
+		DebugUI::OverlayContext* UI = nullptr;
+		SPtr<Texture2> GameImage;
+		ImVec2 ImagePos;     // where the view is in the window, as last drawn
+		ImVec2 ImageSize;
+		float WheelY = 0.0f; // since the last UI frame
+
+		bool bFocusView = true; // the view takes the keyboard focus when it is next drawn
+
+		bool bDetached = false; // the view shows the running game through the editor's camera and tools
+		bool bPaused = false;   // the game's frames wait; StepFrames of them still play
+		int StepFrames = 0;
+	};
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Level editor state
@@ -91,6 +137,12 @@ namespace Columbus
 		float SnapTranslate = 0.5f; // metres, also for resizing
 		float SnapRotate = 15.0f;   // degrees
 		float SnapScale = 0.1f;
+
+		// Play In Editor: the session while the game plays, and a Play waiting for the next world update
+		// (from the camera when true)
+		std::unique_ptr<HPlaySession> Play;
+		std::optional<bool> PendingPlay;
+		std::unique_ptr<HChildProcess> Standalone; // the game playing in its own process (Play Standalone)
 
 		// Undo history of the open level document, cleared when another one is opened
 		HUndoHistory History;
@@ -279,13 +331,15 @@ namespace Columbus
 	}
 
 	// Before the level windows: the states their edits will undo to.
+	// Not while playing: edits then change the game's world, which is not the document.
 	static void BeginLevelEdits(HLevelEditorState& Level, EngineWorld& World)
 	{
 		Level.ValidateSelectedThing(World);
-		const bool bEditableThing = Level.SelectedThing != nullptr && !Level.SelectedThing->bTransientThing;
+		const bool bRecording = !Level.History.IsSuspended();
+		const bool bEditableThing = bRecording && Level.SelectedThing != nullptr && !Level.SelectedThing->bTransientThing;
 		const HUndoGesture::CaptureFn Capture = MakeLevelCapture(World);
 		Level.ThingEdit.Begin(bEditableThing ? std::optional<u64>(Level.SelectedThing->Guid) : std::nullopt, Capture);
-		Level.SettingsEdit.Begin(GCurrentLevelPath.empty() ? std::nullopt : std::optional<u64>(LevelSettingsUndoKey), Capture);
+		Level.SettingsEdit.Begin(!bRecording || GCurrentLevelPath.empty() ? std::nullopt : std::optional<u64>(LevelSettingsUndoKey), Capture);
 	}
 
 	static void EndLevelEdits(HLevelEditorState& Level, EngineWorld& World)
@@ -575,6 +629,504 @@ namespace Columbus
 		}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Play In Editor
+	//
+	// The game plays in the editor's own world. Play saves the level being edited as text (the
+	// snapshot: unsaved edits included) and reloads the world from it as a game world, so that things
+	// create their game state anew (physics, constraints); then the game (HEditorConfig::CreateGame)
+	// starts in it. Stop destroys the game and reloads the snapshot as an editor world. Nothing done
+	// to the world while playing is kept: the undo history is suspended meanwhile. Selection is kept
+	// by GUID across both reloads. Play and Stop happen at the next world update (UpdatePlayWorld).
+	//
+	// The view: the game's camera; its UI drawn over the view in an overlay context. Input: the view
+	// plays with input once clicked into (and from the start), until another window takes the focus
+	// or Shift+F1; meanwhile editor shortcuts are off and every event goes to the game. Shift+Esc stops.
+	//
+	// While playing, F8 detaches: the game keeps running and the view is the editor's again (camera,
+	// picking, gizmos, debug drawing), starting where the game's camera was; F8 again returns to the
+	// player. F9 pauses (the game's frames wait, and the mouse is the editor's), F10 plays one frame.
+	// Changes made while detached are to the game's world, and go with it at Stop.
+	//
+	// Play Standalone runs the game's own program (HEditorConfig::StandaloneGame) on the snapshot
+	// instead, in its own window; Stop closes it.
+
+	static bool IsPlaying(const HLevelEditorState& Level)
+	{
+		return Level.Play != nullptr;
+	}
+
+	// The view shows the game: its camera and UI, input to it
+	static bool IsViewingGame(const HLevelEditorState& Level)
+	{
+		return Level.Play != nullptr && !Level.Play->bDetached;
+	}
+
+	static std::vector<u64> GetSelectedGuids(const HLevelEditorState& Level)
+	{
+		std::vector<u64> Guids;
+		for (AThing* Thing : Level.Selection)
+			Guids.push_back((u64)Thing->Guid);
+		return Guids;
+	}
+
+	static void SelectGuids(HLevelEditorState& Level, EngineWorld& World, const std::vector<u64>& Guids)
+	{
+		std::vector<AThing*> Things;
+		for (u64 Guid : Guids)
+		{
+			if (AThing* Thing = World.FindThingByGuid(Guid))
+				Things.push_back(Thing);
+		}
+		Level.SetSelection(Things);
+	}
+
+	static void ResetLevelGestures(HLevelEditorState& Level)
+	{
+		Level.ThingEdit.Reset();
+		Level.GizmoEdit.Reset();
+		Level.SettingsEdit.Reset();
+		Level.GizmoDrag = {};
+	}
+
+	// In Intermediate/Play: a copy of what is being played, should the game take the editor down, and
+	// what Play Standalone loads. Returns its path, empty when it could not be written.
+	static std::filesystem::path WritePlaySnapshot(const std::string& Snapshot)
+	{
+		if (!GCurrentProject)
+			return {};
+
+		const std::string Name = GCurrentLevelPath.empty() ? std::string("Untitled") : std::filesystem::path(GCurrentLevelPath).stem().string();
+		const std::filesystem::path Folder = std::filesystem::path(GCurrentProject->BasePath) / "Intermediate" / "Play";
+		std::error_code Error;
+		std::filesystem::create_directories(Folder, Error);
+		const std::filesystem::path Path = Folder / (Name + ".clvl");
+		std::ofstream Stream(Path, std::ios::binary);
+		Stream << Snapshot;
+		return Stream.good() ? Path : std::filesystem::path();
+	}
+
+	static void StartPlay(HLevelEditorState& Level, EngineWorld& World, bool bFromViewportCamera)
+	{
+		const GameFactory& CreateGame = GetEditorConfig().CreateGame;
+		if (IsPlaying(Level) || Level.Standalone)
+			return;
+		if (!CreateGame)
+		{
+			Log::Error("Play: the editor has no game (HEditorConfig::CreateGame)");
+			return;
+		}
+		if (World.LightingBake.IsActive())
+		{
+			Log::Error("Play: not while lighting is baking");
+			return;
+		}
+
+		FlushLevelEdits(Level, World);
+		const std::vector<u64> Selected = GetSelectedGuids(Level);
+		HLevel* Document = EnsureCurrentLevelDocument();
+		const char* Path = GCurrentLevelPath.empty() ? nullptr : GCurrentLevelPath.c_str();
+
+		auto Play = std::make_unique<HPlaySession>();
+		Play->Snapshot = World.SaveWorldLevelToString(Document->LightingData, Document);
+		WritePlaySnapshot(Play->Snapshot);
+		for (const char* Name : ConsoleVariableSystem::GetConsoleVariableList())
+		{
+			if (const CVarData* Data = ConsoleVariableSystem::GetConsoleVariable(Name))
+				Play->ConsoleVariables.push_back({ Name, *Data });
+		}
+		Play->DeferredSettings = World.MainView.DeferredSettings;
+
+		ResetLevelGestures(Level);
+		Level.History.SetSuspended(true);
+		Level.bPathTracing = false; // the game's UI is drawn over the rasterised view
+
+		World.Device->QueueWaitIdle();
+		Play->PlayLevel = World.ReloadLevel(Play->Snapshot, EWorldType::Game, Path);
+		SelectGuids(Level, World, Selected);
+
+		Play->Host = std::make_unique<HEditorGameHost>();
+		Play->Host->ViewSize = World.MainView.OutputSize;
+		Play->Host->bHasInput = true;
+		Play->TheGame = CreateGame(World, *Play->Host);
+
+		HGameStart Start;
+		Start.bLevelLoaded = true;
+		Start.bInEditor = true;
+		if (bFromViewportCamera)
+			Start.Spawn = HGameSpawn{ Level.ViewportCamera.Pos, Level.ViewportCamera.Rot };
+
+		Level.Play = std::move(Play);
+		Level.Play->TheGame->Start(Start);
+		Log::Message("Play started%s", bFromViewportCamera ? " from the camera" : "");
+	}
+
+	// bRestoreWorld false: at shutdown, the world is left as the game left it.
+	static void StopPlay(HLevelEditorState& Level, EngineWorld& World, bool bRestoreWorld = true)
+	{
+		if (!IsPlaying(Level))
+			return;
+
+		std::unique_ptr<HPlaySession> Play = std::move(Level.Play);
+		const std::vector<u64> Selected = GetSelectedGuids(Level);
+
+		World.Device->QueueWaitIdle();
+		Play->TheGame.reset();
+		Play->Host.reset();
+		Play->GameImage.reset();
+		DebugUI::DestroyOverlay(Play->UI);
+		Play->UI = nullptr;
+		SDL_SetRelativeMouseMode(SDL_FALSE);
+
+		for (const auto& [Name, Saved] : Play->ConsoleVariables)
+		{
+			if (CVarData* Data = ConsoleVariableSystem::GetConsoleVariable(Name.c_str()))
+			{
+				Data->Bool = Saved.Bool;
+				Data->Int = Saved.Int;
+				Data->Float = Saved.Float;
+			}
+		}
+		World.MainView.DeferredSettings = Play->DeferredSettings;
+
+		if (bRestoreWorld)
+		{
+			const char* Path = GCurrentLevelPath.empty() ? nullptr : GCurrentLevelPath.c_str();
+			if (HLevel* Restored = World.ReloadLevel(Play->Snapshot, EWorldType::Editor, Path))
+			{
+				EnsureCurrentLevelDocument()->Things = std::move(Restored->Things);
+				delete Restored;
+			}
+		}
+		else
+		{
+			World.WorldType = EWorldType::Editor;
+		}
+		delete Play->PlayLevel; // its things were the world's, deleted with it
+
+		Level.History.SetSuspended(false);
+		ResetLevelGestures(Level);
+		SelectGuids(Level, World, Selected);
+		Log::Message("Play stopped");
+	}
+
+	// Detached: the editor's camera starts where the game's is. Back: the game has the input, unless paused.
+	static void SetPlayDetached(HLevelEditorState& Level, bool bDetached)
+	{
+		HPlaySession& Play = *Level.Play;
+		if (Play.bDetached == bDetached)
+			return;
+
+		Play.bDetached = bDetached;
+		ResetLevelGestures(Level);
+		if (bDetached)
+		{
+			const HGameView View = Play.TheGame->GetView();
+			Level.ViewportCamera.Pos = View.Position;
+			Level.ViewportCamera.Rot = View.Rotation;
+			Level.CameraTargetRot = View.Rotation;
+			Play.Host->bHasInput = false;
+		}
+		else
+		{
+			Play.Host->bHasInput = !Play.bPaused;
+			Play.bFocusView = true;
+		}
+	}
+
+	// Paused, the mouse is the editor's; resumed in the game's view, the game has the input again.
+	static void SetPlayPaused(HLevelEditorState& Level, bool bPaused)
+	{
+		HPlaySession& Play = *Level.Play;
+		Play.bPaused = bPaused;
+		Play.StepFrames = 0;
+		if (bPaused)
+		{
+			Play.Host->bHasInput = false;
+		}
+		else if (!Play.bDetached)
+		{
+			Play.Host->bHasInput = true;
+			Play.bFocusView = true;
+		}
+	}
+
+	// Pauses if running, then plays one frame.
+	static void StepPlayFrame(HLevelEditorState& Level)
+	{
+		if (!Level.Play->bPaused)
+			SetPlayPaused(Level, true);
+		Level.Play->StepFrames++;
+	}
+
+	// HEditorConfig::StandaloneGame beside the editor's own program; empty when there is none.
+	static std::filesystem::path GetStandaloneGamePath()
+	{
+		const std::string& Name = GetEditorConfig().StandaloneGame;
+		if (Name.empty())
+			return {};
+
+		char* Base = SDL_GetBasePath();
+		std::filesystem::path Path = Base != nullptr ? std::filesystem::u8path(Base) : std::filesystem::path();
+		SDL_free(Base);
+		Path /= Name;
+	#if defined(_WIN32)
+		Path += ".exe";
+	#endif
+		return Path;
+	}
+
+	// The game's own program on the snapshot (unsaved edits included), from the player spawn or the camera.
+	static void StartStandalone(HLevelEditorState& Level, EngineWorld& World, bool bFromViewportCamera)
+	{
+		if (IsPlaying(Level) || Level.Standalone || !GCurrentProject)
+			return;
+
+		const std::filesystem::path Program = GetStandaloneGamePath();
+		std::error_code Error;
+		if (Program.empty() || !std::filesystem::exists(Program, Error))
+		{
+			Log::Error("Play Standalone: no game program at '%s' (HEditorConfig::StandaloneGame)", Program.string().c_str());
+			return;
+		}
+
+		FlushLevelEdits(Level, World);
+		HLevel* Document = EnsureCurrentLevelDocument();
+		const std::filesystem::path Snapshot = WritePlaySnapshot(World.SaveWorldLevelToString(Document->LightingData, Document));
+		if (Snapshot.empty())
+		{
+			Log::Error("Play Standalone: could not write the level to Intermediate/Play");
+			return;
+		}
+
+		std::vector<std::string> Arguments = {
+			"-project=" + std::filesystem::path(GCurrentProject->BasePath).string(),
+			"-level=" + Snapshot.string(),
+		};
+		if (bFromViewportCamera)
+		{
+			const Vector3 Pos = Level.ViewportCamera.Pos;
+			const Vector3 Rot = Level.ViewportCamera.Rot;
+			char Spawn[192];
+			snprintf(Spawn, sizeof(Spawn), "-spawn=%g,%g,%g,%g,%g", Pos.X, Pos.Y, Pos.Z, Rot.X, Rot.Y);
+			Arguments.push_back(Spawn);
+		}
+
+		auto Process = std::make_unique<HChildProcess>();
+		if (!Process->Start(Program.string(), Arguments, Program.parent_path().string()))
+		{
+			Log::Error("Play Standalone: '%s' did not start", Program.string().c_str());
+			return;
+		}
+		Level.Standalone = std::move(Process);
+		Log::Message("Play Standalone started%s", bFromViewportCamera ? " from the camera" : "");
+	}
+
+	static void StopStandalone(HLevelEditorState& Level)
+	{
+		if (!Level.Standalone)
+			return;
+		Level.Standalone->Stop();
+		Level.Standalone.reset();
+		Log::Message("Play Standalone stopped");
+	}
+
+	// Every frame: notices the standalone game closing by itself.
+	static void UpdateStandalone(HLevelEditorState& Level)
+	{
+		if (Level.Standalone && !Level.Standalone->IsRunning())
+		{
+			Level.Standalone.reset();
+			Log::Message("Play Standalone: the game closed");
+		}
+	}
+
+	// Every frame, instead of the shell's world update while playing: Play and Stop, then the game's frame.
+	// Another workspace in front: the game waits.
+	static bool UpdatePlayWorld(HEditorState& Editor, HLevelEditorState& Level, EngineWorld& World)
+	{
+		if (Level.PendingPlay)
+		{
+			const bool bFromCamera = *Level.PendingPlay;
+			Level.PendingPlay.reset();
+			StartPlay(Level, World, bFromCamera);
+		}
+
+		if (!IsPlaying(Level))
+			return false;
+
+		HPlaySession& Play = *Level.Play;
+		if (Play.Host->bQuitRequested)
+		{
+			StopPlay(Level, World);
+			return false;
+		}
+
+		if (Editor.ActiveWorkspace != GLevelWorkspace)
+			return true;
+
+		Play.Host->ViewSize = World.MainView.OutputSize;
+		if (Play.bPaused)
+		{
+			if (Play.StepFrames == 0)
+			{
+				World.UpdateRenderStates(); // what is moved while paused and detached
+				return true;
+			}
+			Play.StepFrames--;
+			UpdateGameFrame(*Play.TheGame, 1.0f / 60.0f);
+			return true;
+		}
+
+		UpdateGameFrame(*Play.TheGame, Math::Min(Editor.DeltaTime, 0.1f));
+		return true;
+	}
+
+	// The game has the input only while the level workspace is in front and its view is shown, running;
+	// the mouse is captured while it has the input and asks for it.
+	static void ApplyPlayInput(HEditorState& Editor, HLevelEditorState& Level)
+	{
+		if (!IsPlaying(Level))
+		{
+			Editor.bGameHasInput = false;
+			return;
+		}
+
+		HEditorGameHost& Host = *Level.Play->Host;
+		if (Editor.ActiveWorkspace != GLevelWorkspace || Level.Play->bDetached || Level.Play->bPaused)
+			Host.bHasInput = false;
+		Editor.bGameHasInput = Host.bHasInput;
+		SDL_SetRelativeMouseMode(Host.IsMouseCaptured() ? SDL_TRUE : SDL_FALSE);
+	}
+
+	// Events while the view plays with input: Shift+Esc stops, Shift+F1 frees the input, F8 F9 F10 as
+	// their actions (whose shortcuts are off meanwhile), the rest is the game's.
+	static void ProcessPlayEvent(HLevelEditorState& Level, const SDL_Event& Event)
+	{
+		HPlaySession& Play = *Level.Play;
+		if (!Play.Host->bHasInput)
+			return;
+
+		if (Event.type == SDL_KEYDOWN && Event.key.repeat == 0 && (Event.key.keysym.mod & (KMOD_CTRL | KMOD_SHIFT | KMOD_ALT)) == 0)
+		{
+			switch (Event.key.keysym.sym)
+			{
+			case SDLK_F8:  SetPlayDetached(Level, true); return;
+			case SDLK_F9:  SetPlayPaused(Level, true); return;
+			case SDLK_F10: StepPlayFrame(Level); return;
+			default: break;
+			}
+		}
+
+		if (Event.type == SDL_KEYDOWN && Event.key.repeat == 0 && (Event.key.keysym.mod & KMOD_SHIFT) != 0)
+		{
+			if (Event.key.keysym.sym == SDLK_ESCAPE)
+			{
+				Play.Host->bQuitRequested = true;
+				return;
+			}
+			if (Event.key.keysym.sym == SDLK_F1)
+			{
+				Play.Host->bHasInput = false;
+				return;
+			}
+		}
+
+		if (Event.type == SDL_MOUSEWHEEL)
+			Play.WheelY += (float)Event.wheel.y;
+
+		Play.TheGame->ProcessEvent(Event);
+	}
+
+	// After the main graph: the game's UI over this frame's view.
+	static VkSemaphore RenderPlayUI(HEditorState& Editor, HLevelEditorState& Level, VkSemaphore WaitSemaphore)
+	{
+		if (!IsPlaying(Level) || Level.Play->GameImage == nullptr)
+			return WaitSemaphore;
+
+		HPlaySession& Play = *Level.Play;
+		if (Play.UI == nullptr)
+			Play.UI = DebugUI::CreateOverlay(Editor.Window);
+
+		DebugUI::OverlayInput Input;
+		Input.DeltaTime = Editor.DeltaTime;
+		Input.WheelY = Play.WheelY;
+		Play.WheelY = 0.0f;
+		if (Play.Host->bHasInput && !Play.Host->IsMouseCaptured())
+		{
+			int X = 0, Y = 0;
+			const Uint32 Buttons = SDL_GetMouseState(&X, &Y);
+			Input.MousePos = Vector2((float)X - Play.ImagePos.x, (float)Y - Play.ImagePos.y);
+			Input.bMouseValid = Input.MousePos.X >= 0.0f && Input.MousePos.Y >= 0.0f
+				&& Input.MousePos.X < Play.ImageSize.x && Input.MousePos.Y < Play.ImageSize.y;
+			Input.MouseDown[0] = (Buttons & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0;
+			Input.MouseDown[1] = (Buttons & SDL_BUTTON(SDL_BUTTON_RIGHT)) != 0;
+			Input.MouseDown[2] = (Buttons & SDL_BUTTON(SDL_BUTTON_MIDDLE)) != 0;
+		}
+
+		const TextureDesc2& Desc = Play.GameImage->GetDesc();
+		DebugUI::BeginOverlayFrame(Play.UI, iVector2((int)Desc.Width, (int)Desc.Height), Input);
+		Play.TheGame->DrawUI();
+		const DebugUI::RenderResult Result = DebugUI::RenderOverlayFrame(Play.UI, WaitSemaphore, Play.GameImage);
+		Play.GameImage.reset();
+		return Result.FinishSemaphore;
+	}
+
+	// Over the top of the view: Play, Play from the camera and Play Standalone; while playing Stop,
+	// Pause, Step, Detach and how input works.
+	static void DrawPlayControls(HLevelEditorState& Level, EngineWorld& World, const ImVec2& Anchor)
+	{
+		if (Editor::BeginOverlayPanel("##ViewportPlay", Anchor, ImVec2(0.5f, 0.0f)))
+		{
+			if (Level.Standalone)
+			{
+				if (Editor::IconButton("##StopStandalone", ICON_SQUARE, "Close the standalone game (Shift+Esc)", true))
+					StopStandalone(Level);
+				ImGui::SameLine();
+				ImGui::AlignTextToFramePadding();
+				Editor::TextFaint("Playing in its own window");
+			}
+			else if (!IsPlaying(Level))
+			{
+				const HEditorConfig& Config = GetEditorConfig();
+				const bool bBusy = World.LightingBake.IsActive() || Level.PendingPlay.has_value();
+				ImGui::BeginDisabled(!Config.CreateGame || bBusy);
+				if (Editor::IconButton("##Play", ICON_PLAY, "Play from the player spawn (Alt+P)"))
+					Level.PendingPlay = false;
+				ImGui::SameLine();
+				if (Editor::IconButton("##PlayHere", ICON_CROSSHAIR, "Play from the camera (Alt+Shift+P)"))
+					Level.PendingPlay = true;
+				ImGui::EndDisabled();
+				ImGui::SameLine();
+				ImGui::BeginDisabled(Config.StandaloneGame.empty() || bBusy);
+				if (Editor::IconButton("##PlayStandalone", ICON_EXTERNAL, "Play in the game's own window, from the player spawn (Ctrl+Alt+P)"))
+					StartStandalone(Level, World, false);
+				ImGui::EndDisabled();
+			}
+			else
+			{
+				HPlaySession& Play = *Level.Play;
+				if (Editor::IconButton("##Stop", ICON_SQUARE, "Stop (Shift+Esc)", true))
+					Play.Host->bQuitRequested = true;
+				ImGui::SameLine();
+				if (Editor::IconButton("##Pause", Play.bPaused ? ICON_PLAY : ICON_PAUSE, Play.bPaused ? "Resume (F9)" : "Pause (F9)", Play.bPaused))
+					SetPlayPaused(Level, !Play.bPaused);
+				ImGui::SameLine();
+				if (Editor::IconButton("##Step", ICON_STEP_FORWARD, "Play one frame (F10)"))
+					StepPlayFrame(Level);
+				ImGui::SameLine();
+				if (Editor::IconButton("##Detach", ICON_VIDEO, Play.bDetached ? "Return to the player (F8)" : "Detach: the editor's camera and tools in the running game (F8)", Play.bDetached))
+					SetPlayDetached(Level, !Play.bDetached);
+				ImGui::SameLine();
+				ImGui::AlignTextToFramePadding();
+				Editor::TextFaint(Play.bDetached ? "Detached  \xC2\xB7  F8 returns to the player"
+					: Play.bPaused ? "Paused  \xC2\xB7  F9 resumes, F10 plays a frame"
+					: Play.Host->bHasInput ? "Playing  \xC2\xB7  Shift+F1 frees the mouse" : "Playing  \xC2\xB7  click the view to play");
+			}
+		}
+		Editor::EndOverlayPanel();
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Level documents
 
 	// Replaces the world with the level and makes it the document; its history starts empty.
@@ -586,6 +1138,7 @@ namespace Columbus
 			return false;
 		}
 
+		StopPlay(State, World);
 		State.ClearSelectedThing();
 		ResetLevelHistory(State);
 		World.ClearWorld();
@@ -617,6 +1170,7 @@ namespace Columbus
 
 	static void NewLevel(HLevelEditorState& State, EngineWorld& World)
 	{
+		StopPlay(State, World);
 		State.ClearSelectedThing();
 		ResetLevelHistory(State);
 		World.ClearWorld();
@@ -624,9 +1178,11 @@ namespace Columbus
 	}
 
 	// Asks for a path the first time. The saved point of the history is what counts as unmodified.
-	// False when it did not save (the file dialog was cancelled).
+	// False when it did not save (the file dialog was cancelled). While playing, play stops first: the
+	// level is saved as it is edited, not as the game left it.
 	static bool SaveLevel(HLevelEditorState& State, EngineWorld& World)
 	{
+		StopPlay(State, World);
 		FlushLevelEdits(State, World);
 
 		if (GCurrentLevelPath.empty())
@@ -1074,6 +1630,12 @@ namespace Columbus
 	// shows it progressing; see LightingBakeSystem.
 	static void RequestLightingBake(EngineWorld& World, ELightingBakeContent Content)
 	{
+		if (GLevelState != nullptr && IsPlaying(*GLevelState))
+		{
+			Log::Error("Bake: not while playing");
+			return;
+		}
+
 		HLightingBakeRequest Request;
 		Request.Content = Content;
 
@@ -1241,7 +1803,7 @@ namespace Columbus
 				Editor::MenuSection("Renderer");
 				if (Editor::MenuItem(nullptr, "Rasterised", nullptr, !Level.bPathTracing, true, true))
 					Level.bPathTracing = false;
-				if (Editor::MenuItem(nullptr, "Path Traced", nullptr, Level.bPathTracing, true, true))
+				if (Editor::MenuItem(nullptr, "Path Traced", nullptr, Level.bPathTracing, !IsPlaying(Level), true))
 					Level.bPathTracing = true;
 
 				Editor::MenuSection("View mode");
@@ -1276,7 +1838,7 @@ namespace Columbus
 			}
 
 			Editor::ToolbarDivider();
-			ImGui::BeginDisabled(World.LightingBake.IsActive());
+			ImGui::BeginDisabled(World.LightingBake.IsActive() || IsPlaying(Level));
 			if (Editor::BeginDropdown("##Bake", ICON_LIGHTBULB, "Bake", "Bake lighting into the level"))
 			{
 				Editor::MenuSection("Bake lighting");
@@ -1296,6 +1858,7 @@ namespace Columbus
 	{
 		const float Margin = 10.0f;
 		DrawViewportToolsPanel(Level, ImVec2(Pos.x + Margin, Pos.y + Margin));
+		DrawPlayControls(Level, World, ImVec2(Pos.x + Size.x * 0.5f, Pos.y + Margin));
 		DrawViewportViewPanel(Level, World, ImVec2(Pos.x + Size.x - Margin, Pos.y + Margin));
 
 		if (World.LightingBake.IsActive())
@@ -1334,6 +1897,7 @@ namespace Columbus
 		OutViewportFocus = false;
 		OutRelativeMousePosition = {};
 		bool bBlockViewportSelectionByGizmo = false;
+		const bool bViewingGame = IsViewingGame(Level);
 
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
 		const bool bViewportOpen = ImGui::Begin(EditorUI::ViewportWindow, nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -1345,6 +1909,12 @@ namespace Columbus
 
 			if (ImGui::BeginChild("ViewportSurface", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
 			{
+				if (bViewingGame && Level.Play->bFocusView)
+				{
+					ImGui::SetWindowFocus();
+					Level.Play->bFocusView = false;
+				}
+
 				// Hovered: the image itself, not an overlay panel. Focused: also while an overlay panel has focus.
 				OutWindowHover = ImGui::IsWindowHovered();
 				OutViewportFocus = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows);
@@ -1370,84 +1940,115 @@ namespace Columbus
 				ViewSettings.ForceOpaqueAlpha = true;
 				DebugUI::TextureWidget(FinalTexture, InOutViewSize, ViewSettings, InvalidateViewport);
 
-				// Assets dropped on the view land where the cursor points, or in front of the camera
-				if (const Editor::HAssetDragPayload* Dragged = Editor::GetDraggedAsset(); Dragged != nullptr && CanPlaceAsset(Dragged->Type) && ImGui::BeginDragDropTarget())
+				if (bViewingGame)
 				{
-					if (const Editor::HAssetDragPayload* Dropped = Editor::AcceptAssetDrop())
-					{
-						const Vector2 NDC = OutRelativeMousePosition / Vector2(InOutViewSize);
-						const HWorldIntersectionResult Hit = World.CastCameraRayClosestHit(NDC, 1000.0f, ~0);
-						const Vector3 Position = Hit.bHasIntersection ? Hit.IntersectionPoint : camera.Pos + camera.Direction() * 5.0f;
-						const bool bOnFloor = Hit.bHasIntersection && Hit.IntersectionNormal.Y > 0.5f;
-						PlaceAsset(Level, World, Dropped->Type, Dropped->Path, Position, nullptr, std::string(), bOnFloor);
-					}
-					ImGui::EndDragDropTarget();
+					// The game's view: no editing tools over it, a frame around it
+					HPlaySession& Play = *Level.Play;
+					Play.ImagePos = ViewportPos;
+					Play.ImageSize = ViewportSize;
+					ImGui::GetWindowDrawList()->AddRect(ViewportPos, ImVec2(ViewportPos.x + ViewportSize.x, ViewportPos.y + ViewportSize.y),
+						ImGui::GetColorU32(DebugUI::GetTheme().Success), 0.0f, 0, 2.0f);
+					DrawPlayControls(Level, World, ImVec2(ViewportPos.x + ViewportSize.x * 0.5f, ViewportPos.y + 10.0f));
 				}
-
-				// to column-major for ImGuizmo
-				Matrix ViewMatrix = camera.GetViewMatrix();
-				Matrix ProjectionMatrix = camera.GetProjectionMatrix();
-
-				ViewMatrix.Transpose();
-				ProjectionMatrix.Transpose();
-
-				ImGuizmo::SetRect(ViewportPos.x, ViewportPos.y, ViewportSize.x, ViewportSize.y);
-				ImGuizmo::SetDrawlist();
-
-				if (Level.SelectedThing)
+				else
 				{
-					AThing* Primary = Level.SelectedThing;
-					const Transform CurrentWorldTransform = Primary->GetWorldTransform();
-
-					Vector3 Bounds[2]{
-						-Vector3(0.5f),
-						+Vector3(0.5f),
-					};
-					float* BoundsPtr = nullptr;
-
-					if (Reflection::HasParentType<AVolume>(Primary->GetTypeVirtual()) || Level.GizmoOperation == ImGuizmo::OPERATION::BOUNDS)
+					// Assets dropped on the view land where the cursor points, or in front of the camera
+					if (const Editor::HAssetDragPayload* Dragged = Editor::GetDraggedAsset(); Dragged != nullptr && CanPlaceAsset(Dragged->Type) && ImGui::BeginDragDropTarget())
 					{
-						// If it's a volume, we enable the volume bounds editor
-						BoundsPtr = (float*)&Bounds;
+						if (const Editor::HAssetDragPayload* Dropped = Editor::AcceptAssetDrop())
+						{
+							const Vector2 NDC = OutRelativeMousePosition / Vector2(InOutViewSize);
+							const HWorldIntersectionResult Hit = World.CastCameraRayClosestHit(NDC, 1000.0f, ~0);
+							const Vector3 Position = Hit.bHasIntersection ? Hit.IntersectionPoint : camera.Pos + camera.Direction() * 5.0f;
+							const bool bOnFloor = Hit.bHasIntersection && Hit.IntersectionNormal.Y > 0.5f;
+							PlaceAsset(Level, World, Dropped->Type, Dropped->Path, Position, nullptr, std::string(), bOnFloor);
+						}
+						ImGui::EndDragDropTarget();
 					}
 
-					const bool bSnap = Level.bSnap != ImGui::GetIO().KeyCtrl;
-					const float SnapStep = Level.GizmoOperation == ImGuizmo::OPERATION::ROTATE ? Level.SnapRotate
-						: Level.GizmoOperation == ImGuizmo::OPERATION::SCALE ? Level.SnapScale : Level.SnapTranslate;
-					const float Snap[3] = { SnapStep, SnapStep, SnapStep };
-					const float BoundsSnap[3] = { Level.SnapTranslate, Level.SnapTranslate, Level.SnapTranslate };
+					// to column-major for ImGuizmo
+					Matrix ViewMatrix = camera.GetViewMatrix();
+					Matrix ProjectionMatrix = camera.GetProjectionMatrix();
 
-					Matrix Mat = CurrentWorldTransform.GetMatrix().GetTransposed();
-					bool Changed = ImGuizmo::Manipulate(&ViewMatrix.M[0][0], &ProjectionMatrix.M[0][0], Level.GizmoOperation, Level.GizmoMode, &Mat.M[0][0],
-						nullptr, bSnap ? Snap : nullptr, BoundsPtr, bSnap && BoundsPtr ? BoundsSnap : nullptr);
+					ViewMatrix.Transpose();
+					ProjectionMatrix.Transpose();
 
-					const bool bUsingGizmo = ImGuizmo::IsUsing();
-					bBlockViewportSelectionByGizmo |= ImGuizmo::IsOver() || bUsingGizmo;
+					ImGuizmo::SetRect(ViewportPos.x, ViewportPos.y, ViewportSize.x, ViewportSize.y);
+					ImGuizmo::SetDrawlist();
 
-					Changed |= bUsingGizmo;
-
-					if (Changed)
+					if (Level.SelectedThing)
 					{
-						if (!Level.GizmoDrag.bActive)
-							BeginGizmoDrag(Level, World, CurrentWorldTransform.GetMatrix());
+						AThing* Primary = Level.SelectedThing;
+						const Transform CurrentWorldTransform = Primary->GetWorldTransform();
 
-						Mat.Transpose();
-						ApplyGizmoDrag(Level, World, Mat);
-						const std::vector<AThing*> Movers = GetGizmoMovers(Level);
-						Level.GizmoEdit.MarkChanged(MakeThingsStepName(GetGizmoStepVerb(Level.GizmoOperation), Movers.empty() ? std::vector<AThing*>{ Primary } : Movers));
+						Vector3 Bounds[2]{
+							-Vector3(0.5f),
+							+Vector3(0.5f),
+						};
+						float* BoundsPtr = nullptr;
+
+						if (Reflection::HasParentType<AVolume>(Primary->GetTypeVirtual()) || Level.GizmoOperation == ImGuizmo::OPERATION::BOUNDS)
+						{
+							// If it's a volume, we enable the volume bounds editor
+							BoundsPtr = (float*)&Bounds;
+						}
+
+						const bool bSnap = Level.bSnap != ImGui::GetIO().KeyCtrl;
+						const float SnapStep = Level.GizmoOperation == ImGuizmo::OPERATION::ROTATE ? Level.SnapRotate
+							: Level.GizmoOperation == ImGuizmo::OPERATION::SCALE ? Level.SnapScale : Level.SnapTranslate;
+						const float Snap[3] = { SnapStep, SnapStep, SnapStep };
+						const float BoundsSnap[3] = { Level.SnapTranslate, Level.SnapTranslate, Level.SnapTranslate };
+
+						Matrix Mat = CurrentWorldTransform.GetMatrix().GetTransposed();
+						bool Changed = ImGuizmo::Manipulate(&ViewMatrix.M[0][0], &ProjectionMatrix.M[0][0], Level.GizmoOperation, Level.GizmoMode, &Mat.M[0][0],
+							nullptr, bSnap ? Snap : nullptr, BoundsPtr, bSnap && BoundsPtr ? BoundsSnap : nullptr);
+
+						const bool bUsingGizmo = ImGuizmo::IsUsing();
+						bBlockViewportSelectionByGizmo |= ImGuizmo::IsOver() || bUsingGizmo;
+
+						Changed |= bUsingGizmo;
+
+						if (Changed)
+						{
+							if (!Level.GizmoDrag.bActive)
+								BeginGizmoDrag(Level, World, CurrentWorldTransform.GetMatrix());
+
+							Mat.Transpose();
+							ApplyGizmoDrag(Level, World, Mat);
+							const std::vector<AThing*> Movers = GetGizmoMovers(Level);
+							Level.GizmoEdit.MarkChanged(MakeThingsStepName(GetGizmoStepVerb(Level.GizmoOperation), Movers.empty() ? std::vector<AThing*>{ Primary } : Movers));
+						}
+
+						if (!bUsingGizmo)
+							Level.GizmoDrag.bActive = false;
 					}
 
-					if (!bUsingGizmo)
-						Level.GizmoDrag.bActive = false;
+					DrawViewportOverlay(Level, World, ViewportPos, ViewportSize);
+
+					// Detached: the running game's world, whose changes go at Stop
+					if (IsPlaying(Level))
+					{
+						ImGui::GetWindowDrawList()->AddRect(ViewportPos, ImVec2(ViewportPos.x + ViewportSize.x, ViewportPos.y + ViewportSize.y),
+							ImGui::GetColorU32(DebugUI::GetTheme().Warning), 0.0f, 0, 2.0f);
+					}
 				}
-
-				DrawViewportOverlay(Level, World, ViewportPos, ViewportSize);
 			}
 			ImGui::EndChild();
 		}
 		ImGui::End();
 
 		ShowDebugConsole(false);
+
+		// While the game is shown: the view gives the game the input when clicked into, and takes it back when left
+		if (bViewingGame)
+		{
+			HEditorGameHost& Host = *Level.Play->Host;
+			if (!OutViewportFocus)
+				Host.bHasInput = false;
+			else if (OutWindowHover && Editor.LeftClicked)
+				Host.bHasInput = true;
+			return;
+		}
 
 		// Handle input
 		if (OutViewportFocus)
@@ -2711,8 +3312,15 @@ namespace Columbus
 	// Workspace callbacks
 
 	// Camera speed from the mouse wheel, while the viewport has focus. Keys are actions (MakeLevelActions).
+	// While playing, the game's (ProcessPlayEvent).
 	static void ProcessLevelEvent(HLevelEditorState& Level, const SDL_Event& Event)
 	{
+		if (IsViewingGame(Level))
+		{
+			ProcessPlayEvent(Level, Event);
+			return;
+		}
+
 		if (!Level.bIsViewportFocused)
 			return;
 
@@ -2724,9 +3332,16 @@ namespace Columbus
 	}
 
 	// Projection from the viewport size of the last frame; the audio listener follows the camera.
+	// While playing, the game's view.
 	static void UpdateLevelCamera(HLevelEditorState& Level, EngineWorld& World)
 	{
 		Level.ValidateSelectedThing(World);
+
+		if (IsViewingGame(Level))
+		{
+			ApplyGameView(World, Level.Play->TheGame->GetView(), World.MainView.OutputSize);
+			return;
+		}
 
 		Camera& camera = Level.ViewportCamera;
 		const iVector2 ViewportSize = World.MainView.OutputSize;
@@ -2745,13 +3360,17 @@ namespace Columbus
 	static void AddLevelRenderPasses(HLevelEditorState& Level, EngineWorld& World, RenderGraph& Graph)
 	{
 		Level.ValidateSelectedThing(World);
-		DrawDebugObjects(World, Level);
-		if (!Level.CaptureThumbnailPath.empty())
-			World.MainView.DebugRender.Clear(); // the thumbnail shows the level, not the editor's drawings
+		if (!IsViewingGame(Level))
+		{
+			DrawDebugObjects(World, Level);
+			if (!Level.CaptureThumbnailPath.empty())
+				World.MainView.DebugRender.Clear(); // the thumbnail shows the level, not the editor's drawings
 
-		// World.MainView.RenderSize = World.MainView.OutputSize; // TODO: think of this logic
-		World.MainView.CameraPrev = World.MainView.CameraCur;
-		World.MainView.CameraCur = Level.ViewportCamera;
+			// While playing, the game's view is set (UpdateLevelCamera)
+			// World.MainView.RenderSize = World.MainView.OutputSize; // TODO: think of this logic
+			World.MainView.CameraPrev = World.MainView.CameraCur;
+			World.MainView.CameraCur = Level.ViewportCamera;
+		}
 
 		if (Level.bPathTracing)
 		{
@@ -2787,6 +3406,8 @@ namespace Columbus
 
 	static void FetchLevelRenderTexture(HLevelEditorState& Level, RenderGraph& Graph)
 	{
+		if (IsViewingGame(Level) && Level.FinalTexture != -1)
+			Level.Play->GameImage = Graph.GetTextureAfterExecutionShared(Level.FinalTexture);
 		Level.RenderTexture = Level.FinalTexture != -1 ? Graph.GetTextureAfterExecution(Level.FinalTexture) : nullptr;
 		Level.FinalTexture = -1;
 		Level.bRenderTextureFresh = true;
@@ -2823,6 +3444,7 @@ namespace Columbus
 
 		EndLevelEdits(Level, World);
 		Editor.bViewportFocused = Level.bIsViewportFocused || Level.bIsOutlinerFocused;
+		ApplyPlayInput(Editor, Level);
 	}
 
 	// -level=<path in Data> opens a level on the first frame; -select=<name> then selects a thing by name.
@@ -2902,14 +3524,14 @@ namespace Columbus
 		HEditorAction Undo = MakeLevelAction(State, "Edit", "Undo", { { SDLK_z, ShortcutCtrl } }, [](HLevelEditorState& Level, EngineWorld& World) { UndoLevelStep(Level, World, true); });
 		Undo.Icon = ICON_UNDO;
 		Undo.bRepeat = true;
-		Undo.CanExecute = [State](HEditorState&, EngineWorld&) { return State->History.CanUndo() && !IsLevelInteractionActive(); };
+		Undo.CanExecute = [State](HEditorState&, EngineWorld&) { return State->History.CanUndo() && !IsLevelInteractionActive() && !IsPlaying(*State); };
 		Undo.Label = [State](HEditorState&, EngineWorld&) { return State->History.CanUndo() ? "Undo " + State->History.GetUndoName() : std::string("Undo"); };
 		Actions.push_back(std::move(Undo));
 
 		HEditorAction Redo = MakeLevelAction(State, "Edit", "Redo", { { SDLK_y, ShortcutCtrl }, { SDLK_z, ShortcutCtrl | ShortcutShift } }, [](HLevelEditorState& Level, EngineWorld& World) { UndoLevelStep(Level, World, false); });
 		Redo.Icon = ICON_REDO;
 		Redo.bRepeat = true;
-		Redo.CanExecute = [State](HEditorState&, EngineWorld&) { return State->History.CanRedo() && !IsLevelInteractionActive(); };
+		Redo.CanExecute = [State](HEditorState&, EngineWorld&) { return State->History.CanRedo() && !IsLevelInteractionActive() && !IsPlaying(*State); };
 		Redo.Label = [State](HEditorState&, EngineWorld&) { return State->History.CanRedo() ? "Redo " + State->History.GetRedoName() : std::string("Redo"); };
 		Actions.push_back(std::move(Redo));
 
@@ -2984,6 +3606,67 @@ namespace Columbus
 			Actions.push_back(std::move(Gizmo));
 		}
 
+		// Play In Editor. While the game has the input these shortcuts are off: ProcessPlayEvent takes
+		// Shift+Esc and F8 to F10 itself.
+		const HEditorAction::Predicate CanPlay = [State](HEditorState&, EngineWorld& World)
+		{
+			return !IsPlaying(*State) && !State->Standalone && !State->PendingPlay && GetEditorConfig().CreateGame && !World.LightingBake.IsActive();
+		};
+		const HEditorAction::Predicate CanPlayStandalone = [State](HEditorState&, EngineWorld& World)
+		{
+			return !IsPlaying(*State) && !State->Standalone && !State->PendingPlay && !GetEditorConfig().StandaloneGame.empty() && !World.LightingBake.IsActive();
+		};
+		const HEditorAction::Predicate IsPlayingPredicate = [State](HEditorState&, EngineWorld&) { return IsPlaying(*State); };
+
+		HEditorAction Play = MakeLevelAction(State, "Play", "Play", { { SDLK_p, ShortcutAlt } }, [](HLevelEditorState& Level, EngineWorld&) { Level.PendingPlay = false; });
+		Play.Icon = ICON_PLAY;
+		Play.CanExecute = CanPlay;
+		Actions.push_back(std::move(Play));
+
+		HEditorAction PlayHere = MakeLevelAction(State, "Play", "Play from Camera", { { SDLK_p, ShortcutAlt | ShortcutShift } }, [](HLevelEditorState& Level, EngineWorld&) { Level.PendingPlay = true; });
+		PlayHere.Icon = ICON_CROSSHAIR;
+		PlayHere.CanExecute = CanPlay;
+		Actions.push_back(std::move(PlayHere));
+
+		HEditorAction Standalone = MakeLevelAction(State, "Play", "Play Standalone", { { SDLK_p, ShortcutCtrl | ShortcutAlt } }, [](HLevelEditorState& Level, EngineWorld& World) { StartStandalone(Level, World, false); });
+		Standalone.Icon = ICON_EXTERNAL;
+		Standalone.CanExecute = CanPlayStandalone;
+		Actions.push_back(std::move(Standalone));
+
+		HEditorAction StandaloneHere = MakeLevelAction(State, "Play", "Play Standalone from Camera", {}, [](HLevelEditorState& Level, EngineWorld& World) { StartStandalone(Level, World, true); });
+		StandaloneHere.CanExecute = CanPlayStandalone;
+		Actions.push_back(std::move(StandaloneHere));
+
+		HEditorAction Stop = MakeLevelAction(State, "Play", "Stop", { { SDLK_ESCAPE, ShortcutShift } }, [](HLevelEditorState& Level, EngineWorld&)
+		{
+			if (Level.Standalone)
+				StopStandalone(Level);
+			else
+				Level.Play->Host->bQuitRequested = true;
+		});
+		Stop.Icon = ICON_SQUARE;
+		Stop.bSeparatorBefore = true;
+		Stop.CanExecute = [State](HEditorState&, EngineWorld&) { return IsPlaying(*State) || State->Standalone != nullptr; };
+		Actions.push_back(std::move(Stop));
+
+		HEditorAction Pause = MakeLevelAction(State, "Play", "Pause", { { SDLK_F9, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { SetPlayPaused(Level, !Level.Play->bPaused); });
+		Pause.Icon = ICON_PAUSE;
+		Pause.CanExecute = IsPlayingPredicate;
+		Pause.IsChecked = [State](HEditorState&, EngineWorld&) { return IsPlaying(*State) && State->Play->bPaused; };
+		Actions.push_back(std::move(Pause));
+
+		HEditorAction Step = MakeLevelAction(State, "Play", "Play One Frame", { { SDLK_F10, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { StepPlayFrame(Level); });
+		Step.Icon = ICON_STEP_FORWARD;
+		Step.bRepeat = true;
+		Step.CanExecute = IsPlayingPredicate;
+		Actions.push_back(std::move(Step));
+
+		HEditorAction Detach = MakeLevelAction(State, "Play", "Detach from Player", { { SDLK_F8, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { SetPlayDetached(Level, !Level.Play->bDetached); });
+		Detach.Icon = ICON_VIDEO;
+		Detach.CanExecute = IsPlayingPredicate;
+		Detach.IsChecked = [State](HEditorState&, EngineWorld&) { return IsPlaying(*State) && State->Play->bDetached; };
+		Actions.push_back(std::move(Detach));
+
 		return Actions;
 	}
 
@@ -3007,12 +3690,16 @@ namespace Columbus
 		Level.AssetTypes  = { Reflection::FindStruct<HLevel>() };
 
 		Level.BuildDockLayout  = [State](HEditorState&, ImGuiID DockspaceId, const ImVec2& DockspaceSize) { BuildLevelDockLayout(*State, DockspaceId, DockspaceSize); };
-		Level.UpdateAlways     = [State](HEditorState&, EngineWorld& World)
+		Level.UpdateAlways     = [State](HEditorState& Editor, EngineWorld& World)
 		{
 			DropStaleRenderTexture(*State);
 			OpenStartupLevel(*State, World);
 			State->ValidateSelectedThing(World);
+			ApplyPlayInput(Editor, *State);
+			UpdateStandalone(*State);
 		};
+		Level.UpdateWorld      = [State](HEditorState& Editor, EngineWorld& World) { return UpdatePlayWorld(Editor, *State, World); };
+		Level.Render           = [State](HEditorState& Editor, EngineWorld&, VkSemaphore Wait) { return RenderPlayUI(Editor, *State, Wait); };
 		Level.Update           = [State](HEditorState&, EngineWorld& World) { UpdateLevelCamera(*State, World); };
 		Level.ProcessEvent     = [State](HEditorState&, EngineWorld&, const SDL_Event& Event) { ProcessLevelEvent(*State, Event); };
 		Level.AddRenderPasses  = [State](HEditorState&, EngineWorld& World, RenderGraph& Graph) { AddLevelRenderPasses(*State, World, Graph); };
@@ -3028,8 +3715,10 @@ namespace Columbus
 		Level.HasUnsavedChanges = [State](HEditorState&, EngineWorld&) { return HasUnsavedLevelChanges(*State); };
 		Level.SaveDocument      = [State](HEditorState&, EngineWorld& World) { return SaveLevel(*State, World); };
 		Level.Actions = MakeLevelActions(State);
-		Level.Destroy = [State](HEditorState&, EngineWorld&)
+		Level.Destroy = [State](HEditorState&, EngineWorld& World)
 		{
+			StopPlay(*State, World, false);
+			StopStandalone(*State);
 			State->RenderTexture = nullptr;
 			State->DeferredContext.reset();
 			State->PathTracingContext.reset();

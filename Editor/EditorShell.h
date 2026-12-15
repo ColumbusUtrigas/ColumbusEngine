@@ -15,6 +15,7 @@
 #include "Graphics/World.h"
 #include "Scene/AssetIndex.h"
 #include "Editor/AssetThumbnails.h"
+#include "Game/Game.h"
 
 #include "Lib/imgui/imgui.h"
 
@@ -28,6 +29,7 @@ union SDL_Event;
 namespace Columbus
 {
 	class RenderGraph;
+	struct WindowVulkan;
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Window names
@@ -53,6 +55,8 @@ namespace Columbus
 	// Workspaces keep their own state (the level editor's camera and selection included).
 	struct HEditorState
 	{
+		WindowVulkan* Window = nullptr; // the editor's window
+
 		float DeltaTime = 0.0f;
 		float EditorTime = 0.0f;
 		u64 VramUsageBytes = 0;
@@ -76,6 +80,10 @@ namespace Columbus
 		// Set by the active workspace while its viewport window has keyboard focus (as of the last
 		// frame); viewport-scoped shortcuts need it.
 		bool bViewportFocused = false;
+
+		// Set by the level workspace while a game playing in the editor has the input: editor shortcuts
+		// are off, and every event goes to the workspace's ProcessEvent (which gives it to the game).
+		bool bGameHasInput = false;
 
 		int ActiveWorkspace = 0;
 		std::string PendingFocusWindow;
@@ -151,6 +159,10 @@ namespace Columbus
 
 		Callback Update;       // every frame while active, before rendering
 		Callback UpdateAlways; // every frame
+
+		// Every frame, active or not, instead of the shell's world update (World.Update, transforms)
+		// when it returns true: it has updated the world itself, or keeps it still. Play In Editor.
+		std::function<bool(HEditorState&, EngineWorld&)> UpdateWorld;
 		Callback Draw;         // body of the content window
 		Callback DrawWindows;  // windows docked into the workspace's dockspace, after the content window
 		Callback Destroy;      // at shutdown, while the device is alive
@@ -203,7 +215,14 @@ namespace Columbus
 	struct HEditorConfig
 	{
 		std::function<void(EngineWorld&)> OnStartup; // after the project is loaded, before the first frame
+		GameFactory CreateGame; // the game Play In Editor runs; none: Play is unavailable
+		// The game's own program, for Play Standalone: relative to the editor's folder, without the
+		// extension (.exe on Windows). Empty: Play Standalone is unavailable.
+		std::string StandaloneGame;
 	};
+
+	// The HEditorConfig of the running editor.
+	const HEditorConfig& GetEditorConfig();
 
 	// The level editor, asset editors, Types workspace and built-in debug drawers.
 	void RegisterDefaultEditorExtensions();

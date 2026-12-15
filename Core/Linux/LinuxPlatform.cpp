@@ -1,6 +1,10 @@
 #include "Core/Platform.h"
 #include <sys/types.h>
 #include <sys/ptrace.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <unistd.h>
+#include <time.h>
 
 namespace Columbus
 {
@@ -20,6 +24,64 @@ namespace Columbus
 		}
 
 		return underDebugger == 1;
+	}
+
+	HChildProcess::~HChildProcess()
+	{
+		IsRunning(); // reaps it if it has exited
+	}
+
+	bool HChildProcess::Start(const std::string& Executable, const std::vector<std::string>& Arguments, const std::string& WorkingDirectory)
+	{
+		std::vector<char*> Argv;
+		Argv.push_back(const_cast<char*>(Executable.c_str()));
+		for (const std::string& Argument : Arguments)
+			Argv.push_back(const_cast<char*>(Argument.c_str()));
+		Argv.push_back(nullptr);
+
+		const pid_t Child = fork();
+		if (Child < 0)
+			return false;
+		if (Child == 0)
+		{
+			if (!WorkingDirectory.empty() && chdir(WorkingDirectory.c_str()) != 0)
+				_exit(127);
+			execv(Executable.c_str(), Argv.data());
+			_exit(127);
+		}
+
+		Pid = (int)Child;
+		return true;
+	}
+
+	bool HChildProcess::IsRunning()
+	{
+		if (Pid <= 0)
+			return false;
+		int Status = 0;
+		if (waitpid((pid_t)Pid, &Status, WNOHANG) == 0)
+			return true;
+		Pid = 0;
+		return false;
+	}
+
+	void HChildProcess::Stop(int TimeoutMs)
+	{
+		if (!IsRunning())
+			return;
+
+		kill((pid_t)Pid, SIGTERM);
+		for (int Waited = 0; Waited < TimeoutMs && IsRunning(); Waited += 10)
+		{
+			const timespec Sleep{ 0, 10 * 1000 * 1000 };
+			nanosleep(&Sleep, nullptr);
+		}
+		if (IsRunning())
+		{
+			kill((pid_t)Pid, SIGKILL);
+			waitpid((pid_t)Pid, nullptr, 0);
+			Pid = 0;
+		}
 	}
 
 }

@@ -482,33 +482,19 @@ namespace Columbus
 		return DeserialiseThingJson(this, Json);
 	}
 
-	HLevel* EngineWorld::LoadLevelCLVL(const char* Path)
+	// A level's saved JSON as a level of World: its settings, instance template and things, not yet added.
+	// LevelPath (may be empty) finds the default lighting data and names the level in messages.
+	static HLevel* LoadLevelJson(EngineWorld* World, nlohmann::json& json, const std::filesystem::path& LevelPath)
 	{
-		std::filesystem::path LevelPath = Path;
-		if (!LevelPath.is_absolute() && !Assets.IsPathInBakedFolder(Path))
-		{
-			// relative path, prepend project data path
-			LevelPath = GCurrentProject->DataPath / LevelPath;
-		}
-
-		std::ifstream fs(LevelPath);
-		if (!fs.is_open())
-		{
-			Log::Fatal("Couldn't load scene, %s", LevelPath.c_str());
-			return nullptr;
-		}
-
-		nlohmann::json json;
-		fs >> json;
-		fs.close();
+		AssetSystem& Assets = World->Assets;
 
 		HLevel* Level = new HLevel{};
-		Level->World = this;
+		Level->World = World;
 		Reflection_DeserialiseStructJson(*Level, json);
 
-		Level->InstanceTemplate = DeserialiseLevelInstanceTemplate(this, json);
+		Level->InstanceTemplate = DeserialiseLevelInstanceTemplate(World, json);
 
-		if (Level->LightingData.Path.empty())
+		if (Level->LightingData.Path.empty() && !LevelPath.empty())
 		{
 			const std::string DefaultLightingPath = MakeDefaultLevelLightingDataPath(Assets, LevelPath);
 			if (std::filesystem::exists(std::filesystem::path(Assets.DataPath) / DefaultLightingPath))
@@ -522,7 +508,7 @@ namespace Columbus
 		std::vector<u64> ParentGuids;
 		for (auto& thing : json["things"])
 		{
-			AThing* Thing = DeserialiseThingJson(this, thing);
+			AThing* Thing = DeserialiseThingJson(World, thing);
 			if (Thing == nullptr)
 				continue; // its children are placed at the top level
 			Level->Things.push_back(Thing);
@@ -552,6 +538,61 @@ namespace Columbus
 		return Level;
 	}
 
+	HLevel* EngineWorld::LoadLevelCLVL(const char* Path)
+	{
+		std::filesystem::path LevelPath = Path;
+		if (!LevelPath.is_absolute() && !Assets.IsPathInBakedFolder(Path))
+		{
+			// relative path, prepend project data path
+			LevelPath = GCurrentProject->DataPath / LevelPath;
+		}
+
+		std::ifstream fs(LevelPath);
+		if (!fs.is_open())
+		{
+			Log::Fatal("Couldn't load scene, %s", LevelPath.c_str());
+			return nullptr;
+		}
+
+		nlohmann::json json;
+		fs >> json;
+		fs.close();
+
+		return LoadLevelJson(this, json, LevelPath);
+	}
+
+	HLevel* EngineWorld::LoadLevelFromString(const std::string& Text, const char* Path)
+	{
+		nlohmann::json json = nlohmann::json::parse(Text, nullptr, false);
+		if (json.is_discarded() || !json.is_object())
+		{
+			Log::Error("Level text is not valid JSON (%s)", Path != nullptr ? Path : "no path");
+			return nullptr;
+		}
+
+		return LoadLevelJson(this, json, Path != nullptr ? std::filesystem::path(Path) : std::filesystem::path());
+	}
+
+	HLevel* EngineWorld::ReloadLevel(const std::string& LevelText, EWorldType Type, const char* Path)
+	{
+		HAssetKeepAlive KeepAssets;
+
+		ClearWorld();
+		WorldType = Type;
+
+		HLevel* Level = LoadLevelFromString(LevelText, Path);
+		if (Level == nullptr)
+			return nullptr;
+
+		AddLevel(Level);
+		if (Level->InstanceTemplate != nullptr)
+		{
+			Level->InstanceTemplate->World = this;
+			ResolveThingThingReferences(Level->InstanceTemplate);
+		}
+		return Level;
+	}
+
 	void EngineWorld::ClearWorld()
 	{
 		if (SceneGPU != nullptr)
@@ -570,7 +611,7 @@ namespace Columbus
 
 	}
 
-	bool SaveLevelFile(const char* Path, const HLevel& Metadata, const std::vector<AThing*>& Things)
+	static nlohmann::json MakeLevelJson(const HLevel& Metadata, const std::vector<AThing*>& Things)
 	{
 		nlohmann::json Json;
 		Reflection_SerialiseStructJson(const_cast<HLevel&>(Metadata), Json);
@@ -582,6 +623,12 @@ namespace Columbus
 			SerialiseThingJson(Thing, ThingJson);
 			Json["things"].push_back(std::move(ThingJson));
 		}
+		return Json;
+	}
+
+	bool SaveLevelFile(const char* Path, const HLevel& Metadata, const std::vector<AThing*>& Things)
+	{
+		const nlohmann::json Json = MakeLevelJson(Metadata, Things);
 
 		std::error_code Error;
 		if (!std::filesystem::path(Path).parent_path().empty())
@@ -592,9 +639,9 @@ namespace Columbus
 		return !Stream.fail();
 	}
 
-	void EngineWorld::SaveWorldLevel(const char* Path, AssetRef<HLevelLightingData> LightingData, const HLevel* SourceMetadata)
+	// The settings a saved world level has: SourceMetadata's, with LightingData. Its instance template is borrowed.
+	static void MakeWorldLevelMetadata(HLevel& LevelMetadata, const AssetRef<HLevelLightingData>& LightingData, const HLevel* SourceMetadata)
 	{
-		HLevel LevelMetadata;
 		LevelMetadata.LightingData = LightingData;
 		if (SourceMetadata != nullptr)
 		{
@@ -603,15 +650,33 @@ namespace Columbus
 			LevelMetadata.Folders = SourceMetadata->Folders;
 			LevelMetadata.OpenFolders = SourceMetadata->OpenFolders;
 		}
+	}
 
+	std::vector<AThing*> EngineWorld::GetSavedThings()
+	{
 		std::vector<AThing*> Things;
 		for (AThing* Thing : AllThings)
 		{
 			if (!Thing->bTransientThing)
 				Things.push_back(Thing);
 		}
+		return Things;
+	}
 
-		SaveLevelFile(Path, LevelMetadata, Things);
+	std::string EngineWorld::SaveWorldLevelToString(AssetRef<HLevelLightingData> LightingData, const HLevel* SourceMetadata)
+	{
+		HLevel LevelMetadata;
+		MakeWorldLevelMetadata(LevelMetadata, LightingData, SourceMetadata);
+		const nlohmann::json Json = MakeLevelJson(LevelMetadata, GetSavedThings());
+		LevelMetadata.InstanceTemplate = nullptr; // borrowed
+		return Json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+	}
+
+	void EngineWorld::SaveWorldLevel(const char* Path, AssetRef<HLevelLightingData> LightingData, const HLevel* SourceMetadata)
+	{
+		HLevel LevelMetadata;
+		MakeWorldLevelMetadata(LevelMetadata, LightingData, SourceMetadata);
+		SaveLevelFile(Path, LevelMetadata, GetSavedThings());
 		LevelMetadata.InstanceTemplate = nullptr; // borrowed
 
 		if (LightingData.IsValid())
@@ -1389,6 +1454,11 @@ namespace Columbus
 			}
 		}
 
+		UpdateRenderStates();
+	}
+
+	void EngineWorld::UpdateRenderStates()
+	{
 		for (AThing* Thing : AllThings)
 		{
 			if (Thing->bRenderStateDirty)

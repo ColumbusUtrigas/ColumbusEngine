@@ -79,6 +79,12 @@ namespace Columbus
 	// Workspace registry
 
 	static std::vector<HEditorWorkspace> GWorkspaces;
+	static HEditorConfig GEditorConfig;
+
+	const HEditorConfig& GetEditorConfig()
+	{
+		return GEditorConfig;
+	}
 	static std::vector<HEditorAction> GGlobalActions;
 
 	int RegisterEditorWorkspace(HEditorWorkspace Workspace)
@@ -239,7 +245,7 @@ namespace Columbus
 	// for actions that allow them; a modal window (such as the unsaved changes prompt) takes every key.
 	static bool RunEditorShortcut(HEditorState& Editor, EngineWorld& World, const SDL_Event& Event)
 	{
-		if (Event.type != SDL_KEYDOWN || ImGui::GetTopMostPopupModal() != nullptr)
+		if (Event.type != SDL_KEYDOWN || ImGui::GetTopMostPopupModal() != nullptr || Editor.bGameHasInput)
 			return false;
 
 		const bool bTextInput = ImGui::GetIO().WantTextInput;
@@ -1259,6 +1265,7 @@ namespace Columbus
 		AssetSystem::Get().DataPath = GCurrentProject->DataPath;
 		AssetSystem::Get().SourceDataPath = (std::filesystem::path(GCurrentProject->BasePath) / "DataSrc").string();
 
+		GEditorConfig = Config;
 		if (Config.OnStartup)
 			Config.OnStartup(World);
 
@@ -1274,6 +1281,7 @@ namespace Columbus
 		World.MainView.RenderSize = Window.GetSize();
 
 		DebugUI::Context* UiContext = DebugUI::Create(&Window);
+		Editor.Window = &Window;
 
 		bool bRunning = true;
 
@@ -1386,9 +1394,22 @@ namespace Columbus
 				Editor.DeltaTime = DeltaTime;
 				Editor.EditorTime += DeltaTime;
 
-				World.Update(DeltaTime);
-				World.UpdateTransforms();
-				World.PostUpdate();
+				bool bWorldUpdated = false;
+				for (HEditorWorkspace& Workspace : GWorkspaces)
+				{
+					if (Workspace.UpdateWorld && Workspace.UpdateWorld(Editor, World))
+					{
+						bWorldUpdated = true;
+						break;
+					}
+				}
+
+				if (!bWorldUpdated)
+				{
+					World.Update(DeltaTime);
+					World.UpdateTransforms();
+					World.PostUpdate();
+				}
 
 				if (ActiveWorkspace.Update)
 					ActiveWorkspace.Update(Editor, World);

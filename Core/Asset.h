@@ -331,5 +331,21 @@ namespace Columbus
 		std::unordered_map<void*, AssetRecord*> RecordByAsset; // reverse lookup for asset record by pointer
 	};
 
+	// Keeps every asset loaded at its creation loaded until it is destroyed, so that what is unloaded
+	// and loaded again meanwhile is found loaded instead of being read again: a world that replaces
+	// all its things (EngineWorld::ReloadLevel) keeps its meshes, textures and prefabs.
+	class HAssetKeepAlive
+	{
+	public:
+		HAssetKeepAlive();
+		~HAssetKeepAlive();
+
+		HAssetKeepAlive(const HAssetKeepAlive&) = delete;
+		HAssetKeepAlive& operator=(const HAssetKeepAlive&) = delete;
+
+	private:
+		std::vector<AssetRecord*> Records;
+	};
+
 
 }

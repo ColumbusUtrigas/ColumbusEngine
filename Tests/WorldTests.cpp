@@ -1043,6 +1043,87 @@ TEST_CASE(World, ThingParentsSaveAndLoad)
 	DeleteLoadedLevelShellAfterWorldClear(Level);
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Play In Editor world swap
+
+// The editor's level reloaded as a game world and back: the same things, GUIDs and hierarchy each
+// way, the world's type switched first, and what the game added gone afterwards.
+TEST_CASE(World, ReloadLevelSwapsWorldType)
+{
+	EngineWorld& World = GetTestWorld();
+	const EWorldType OriginalType = World.WorldType;
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+	World.WorldType = EWorldType::Editor;
+
+	ALight* Top = AddHierarchyTestLight(World, "Top", Vector3(1.0f, 0.0f, 0.0f));
+	ALight* Child = AddHierarchyTestLight(World, "Child", Vector3(1.0f, 2.0f, 0.0f));
+	REQUIRE(World.SetThingParent(Child, Top));
+	const u64 TopGuid = Top->Guid, ChildGuid = Child->Guid;
+	const std::string Snapshot = World.SaveWorldLevelToString();
+
+	HLevel* GameLevel = World.ReloadLevel(Snapshot, EWorldType::Game);
+	REQUIRE(GameLevel != nullptr);
+	CHECK(World.WorldType == EWorldType::Game);
+	CHECK(World.AllThings.Size() == 2);
+	AThing* GameTop = World.FindThingByGuid(TopGuid);
+	AThing* GameChild = World.FindThingByGuid(ChildGuid);
+	REQUIRE(GameTop != nullptr && GameChild != nullptr);
+	CHECK(GameChild->Parent == GameTop);
+	CHECK(IsNear(GameChild->GetWorldTransform().Position, Vector3(1.0f, 2.0f, 0.0f)));
+
+	AddHierarchyTestLight(World, "Spawned while playing", Vector3(0.0f));
+	GameChild->Name = "Renamed while playing";
+
+	HLevel* EditorLevel = World.ReloadLevel(Snapshot, EWorldType::Editor);
+	REQUIRE(EditorLevel != nullptr);
+	CHECK(World.WorldType == EWorldType::Editor);
+	CHECK_MSG(World.AllThings.Size() == 2, "what the game added is gone");
+	CHECK_MSG(World.SaveWorldLevelToString() == Snapshot, "the level is back as it was saved");
+
+	World.ClearWorld();
+	delete GameLevel; // their things were the world's
+	delete EditorLevel;
+	World.WorldType = OriginalType;
+}
+
+// What is loaded while an HAssetKeepAlive exists stays loaded without references, and is found
+// loaded (the same object) when referenced again.
+TEST_CASE(World, AssetKeepAliveKeepsAssetsLoaded)
+{
+	GetTestWorld();
+	const std::filesystem::path Directory = std::filesystem::path(GCurrentProject->DataPath) / "KeepAliveTests";
+	std::filesystem::create_directories(Directory);
+	{
+		Image Pixels;
+		Pixels.AllocImage(4, 4, 1, 1, TextureFormat::RGBA8, ImageType::Image2D);
+		memset(Pixels.Data, 100, Pixels.GetFullSize());
+		Texture2* Source = ImportTextureAssetFromImage(Pixels, "kept");
+		REQUIRE(Source != nullptr);
+		const bool bSaved = SaveTextureAssetToFile(*Source, (Directory / "kept.cas").string().c_str());
+		delete Source;
+		REQUIRE(bSaved);
+	}
+
+	const char* Path = "KeepAliveTests/kept.cas";
+	AssetSystem& Assets = AssetSystem::Get();
+	AssetRef<Texture2> Ref(Path);
+	Ref.Resolve();
+	REQUIRE(Ref.IsValid());
+	const Texture2* Loaded = Ref.Get();
+
+	{
+		HAssetKeepAlive KeepAssets;
+		Ref.Unload();
+		CHECK_MSG(Assets.HasPath(Path), "kept loaded with no reference left");
+
+		AssetRef<Texture2> Again(Path);
+		Again.Resolve();
+		CHECK_MSG(Again.Get() == Loaded, "referenced again, it is the loaded one");
+	}
+	CHECK_MSG(!Assets.HasPath(Path), "unloaded once neither a reference nor the keep-alive holds it");
+}
+
 // Things attached to a prefab instance are not the prefab's: rebuilding it for another prefab keeps
 // them, and the old prefab's things go.
 TEST_CASE(World, PrefabInstanceKeepsAttachedThings)
