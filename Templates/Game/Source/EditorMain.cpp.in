@@ -1,0 +1,27 @@
+// The editor, with this game for Play. Game-specific editor extensions (workspaces, debug drawers)
+// are registered here, after the default ones.
+
+// The editor defines its own main: keep SDL from renaming it.
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
+
+#include <Editor/EditorShell.h>
+
+#include "@NAME@.h"
+
+using namespace Columbus;
+
+int main(int argc, char** argv)
+{
+	// Before the CLI too: render captures use the registered debug drawers.
+	RegisterDefaultEditorExtensions();
+
+	if (const auto CliResult = RunEditorCLI(argc, argv, GAME_PROJECT_DIR))
+		return *CliResult;
+
+	HEditorConfig Config;
+	Config.CreateGame     = Create@NAME@;
+	Config.StandaloneGame = "@NAME@";
+	Config.DefaultProject = GAME_PROJECT_DIR;
+	return RunEditor(argc, argv, Config);
+}

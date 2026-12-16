@@ -1260,7 +1260,7 @@ namespace Columbus
 		EngineWorld World(device);
 		World.WorldType = EWorldType::Editor;
 
-		GCurrentProject = EngineProject::LoadProjectAuto();
+		GCurrentProject = EngineProject::LoadProjectAuto(Config.DefaultProject);
 		GCurrentProject->World = &World;
 		AssetSystem::Get().DataPath = GCurrentProject->DataPath;
 		AssetSystem::Get().SourceDataPath = (std::filesystem::path(GCurrentProject->BasePath) / "DataSrc").string();

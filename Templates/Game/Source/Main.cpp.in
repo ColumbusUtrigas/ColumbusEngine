@@ -1,0 +1,14 @@
+// The standalone game. GAME_PROJECT_DIR (set by CMakeLists.txt) is the project folder when there is no -project.
+#include <Game/Game.h>
+
+#include "@NAME@.h"
+
+using namespace Columbus;
+
+int main(int argc, char** argv)
+{
+	HGameConfig Config;
+	Config.CreateGame     = Create@NAME@;
+	Config.DefaultProject = GAME_PROJECT_DIR;
+	return RunGame(argc, argv, Config);
+}

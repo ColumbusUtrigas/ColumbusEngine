@@ -79,6 +79,8 @@ namespace
 			"       TestGameEditor.exe [--project=<directory>] --cli render <level.clvl>\n"
 			"                         --output <image.png|image.exr> [--renderer deferred|path-traced]\n"
 			"                         Use --cli render --help for capture, graph and debug options.\n\n"
+			"An editor built with a default project (such as one made by Tools/NewGame.cmake) uses\n"
+			"it when there is no --project: below, \"the working directory\" then means that project.\n\n"
 			"Inspect a binary reflected asset without starting the editor or loading dependencies.\n"
 			"With --project, relative asset paths are relative to its Data directory;\n"
 			"a leading Data/ is also accepted. Without --project, paths are relative to\n"
@@ -1312,7 +1314,7 @@ namespace
 }
 
 // A disengaged result leaves normal editor startup completely unchanged.
-std::optional<int> Columbus::RunEditorCLI(int argc, char** argv)
+std::optional<int> Columbus::RunEditorCLI(int argc, char** argv, const std::string& DefaultProject)
 {
 	bool Requested = false;
 	bool Help = false;
@@ -1324,7 +1326,7 @@ std::optional<int> Columbus::RunEditorCLI(int argc, char** argv)
 	}
 	if (!Requested) return std::nullopt;
 	// Rendering owns its options and command-specific help in a separate translation unit.
-	if (const auto RenderingResult = RunRenderingCLI(argc, argv)) return *RenderingResult;
+	if (const auto RenderingResult = RunRenderingCLI(argc, argv, DefaultProject)) return *RenderingResult;
 	if (Help || argc == 2)
 	{
 		PrintHelp();
@@ -1337,6 +1339,8 @@ std::optional<int> Columbus::RunEditorCLI(int argc, char** argv)
 		std::fprintf(stderr, "CLI: %s\nUse --cli --help for usage.\n", Parsed.Failure.Message.c_str());
 		return 2;
 	}
+	if (Parsed.Value->Project.empty())
+		Parsed.Value->Project = DefaultProject;
 
 	auto Execute = [&]() -> CLI::Result<Json>
 	{

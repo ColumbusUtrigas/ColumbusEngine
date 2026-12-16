@@ -127,13 +127,15 @@ namespace Columbus
 	// and moves the audio listener to it.
 	void ApplyGameView(EngineWorld& World, const HGameView& View, const iVector2& ViewSize);
 
-	// Reads -level=<path> and -spawn=x,y,z[,pitch,yaw] from the command line.
+	// Reads -level=<path> and -spawn=x,y,z[,pitch,yaw] from the command line; without -level, the
+	// project's StartLevel.
 	HGameStart GetGameStartFromCommandLine();
 
 	struct HGameConfig
 	{
 		GameFactory CreateGame;
 		std::function<void(EngineWorld&)> OnStartup; // after the project is loaded, before the game is created
+		std::string DefaultProject; // the project folder when there is no -project
 	};
 
 	// The standalone game: opens a window and runs the game until it quits or the window closes.

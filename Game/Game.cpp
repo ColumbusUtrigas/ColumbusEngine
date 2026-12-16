@@ -51,6 +51,8 @@ namespace Columbus
 	{
 		HGameStart Start;
 		Start.Level = GCommandLine.GetArgValue("-level", "");
+		if (Start.Level.empty() && GCurrentProject != nullptr)
+			Start.Level = GCurrentProject->StartLevel;
 
 		const std::string SpawnText = GCommandLine.GetArgValue("-spawn", "");
 		if (!SpawnText.empty())
@@ -133,7 +135,7 @@ namespace Columbus
 			EngineWorld World(Device);
 			World.WorldType = EWorldType::Game;
 
-			GCurrentProject = EngineProject::LoadProjectAuto();
+			GCurrentProject = EngineProject::LoadProjectAuto(Config.DefaultProject);
 			GCurrentProject->World = &World;
 			AssetSystem::Get().DataPath = GCurrentProject->DataPath;
 

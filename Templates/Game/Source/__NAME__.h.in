@@ -1,0 +1,34 @@
+#pragma once
+
+#include <Game/Game.h>
+#include <Graphics/Camera.h>
+
+#include <memory>
+
+namespace Columbus { struct HLevel; }
+
+// The game: what is global to a play session (players, menus, HUD, level flow) lives here; everything
+// inside a level is Things. One object per play session, in the standalone game and in the editor's Play.
+// See Game/Game.h in the engine for the frame order and the hosts.
+//
+// This one is a fly camera to start from: WASD (Q/E down and up, Shift faster) and the mouse look
+// around. A click takes the mouse, Esc frees it, Esc again quits (or stops playing in the editor).
+class @NAME@ : public Columbus::Game
+{
+public:
+	using Game::Game;
+	~@NAME@() override;
+
+	void Start(const Columbus::HGameStart& Options) override;
+	void ProcessEvent(const SDL_Event& Event) override;
+	void Tick(float DeltaTime) override;
+	Columbus::HGameView GetView() override;
+	void DrawUI() override;
+
+private:
+	std::unique_ptr<Columbus::HLevel> Level; // the level this game loaded (not in the editor: its world already holds one)
+	Columbus::Camera View;
+	float MoveSpeed = 4.0f; // metres per second
+};
+
+std::unique_ptr<Columbus::Game> Create@NAME@(Columbus::EngineWorld& World, Columbus::IGameHost& Host);

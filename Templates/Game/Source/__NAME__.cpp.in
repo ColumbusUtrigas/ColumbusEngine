@@ -1,0 +1,105 @@
+#include "@NAME@.h"
+
+#include <Graphics/World.h>
+#include <Math/MathUtil.h>
+
+#include <SDL.h>
+#include <Lib/imgui/imgui.h>
+
+using namespace Columbus;
+
+@NAME@::~@NAME@() = default;
+
+void @NAME@::Start(const HGameStart& Options)
+{
+	// The editor's Play from Camera and -spawn give a view to start from; otherwise above the level
+	if (Options.Spawn)
+	{
+		View.Pos = Options.Spawn->Position;
+		View.Rot = Options.Spawn->Rotation;
+	}
+	else
+	{
+		View.Pos = Vector3(0.0f, 3.0f, 8.0f);
+		View.Rot = Vector3(15.0f, 0.0f, 0.0f); // degrees: pitch (positive looks down), yaw; 0 looks along -Z
+	}
+
+	// Loaded by the editor (Play) or still to load (the standalone game)
+	if (!Options.bLevelLoaded && !Options.Level.empty())
+	{
+		Level.reset(World.LoadLevelCLVL(Options.Level.c_str()));
+		if (Level)
+			World.AddLevel(Level.get());
+	}
+
+	Host.SetMouseCaptured(true);
+}
+
+void @NAME@::ProcessEvent(const SDL_Event& Event)
+{
+	if (Event.type == SDL_KEYDOWN && Event.key.keysym.sym == SDLK_ESCAPE && Event.key.repeat == 0)
+	{
+		if (Host.IsMouseCaptured())
+			Host.SetMouseCaptured(false);
+		else
+			Host.RequestQuit();
+	}
+
+	if (Event.type == SDL_MOUSEBUTTONDOWN && Event.button.button == SDL_BUTTON_LEFT && !Host.IsMouseCaptured())
+		Host.SetMouseCaptured(true);
+
+	if (Event.type == SDL_MOUSEMOTION && Host.IsMouseCaptured())
+	{
+		View.Rot.X = Math::Clamp(View.Rot.X + Event.motion.yrel * 0.1f, -89.0f, 89.0f);
+		View.Rot.Y -= Event.motion.xrel * 0.1f;
+	}
+}
+
+void @NAME@::Tick(float DeltaTime)
+{
+	View.Update();
+
+	// Polled input is the game's only while it has the input (the editor's viewport may not)
+	if (!Host.HasInputFocus())
+		return;
+
+	const Uint8* Keys = SDL_GetKeyboardState(nullptr);
+	Vector3 Move(0.0f);
+	if (Keys[SDL_SCANCODE_W]) Move += View.Direction();
+	if (Keys[SDL_SCANCODE_S]) Move -= View.Direction();
+	if (Keys[SDL_SCANCODE_D]) Move += View.Right();
+	if (Keys[SDL_SCANCODE_A]) Move -= View.Right();
+	if (Keys[SDL_SCANCODE_E]) Move += Vector3(0.0f, 1.0f, 0.0f);
+	if (Keys[SDL_SCANCODE_Q]) Move -= Vector3(0.0f, 1.0f, 0.0f);
+
+	const float Speed = Keys[SDL_SCANCODE_LSHIFT] ? MoveSpeed * 3.0f : MoveSpeed;
+	View.Pos += Move * Speed * DeltaTime;
+}
+
+HGameView @NAME@::GetView()
+{
+	HGameView Result;
+	Result.Position = View.Pos;
+	Result.Rotation = View.Rot;
+	return Result;
+}
+
+// The game's own UI: drawn over the view, in the standalone window and in the editor's viewport.
+void @NAME@::DrawUI()
+{
+	ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f));
+	ImGui::SetNextWindowBgAlpha(0.5f);
+	const ImGuiWindowFlags Flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize
+		| ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+	if (ImGui::Begin("##Hud", nullptr, Flags))
+	{
+		ImGui::TextUnformatted("@NAME@");
+		ImGui::TextDisabled(Host.IsMouseCaptured() ? "WASD, Q/E, Shift: fly  -  Esc frees the mouse" : "Click to look around  -  Esc quits");
+	}
+	ImGui::End();
+}
+
+std::unique_ptr<Game> Create@NAME@(EngineWorld& World, IGameHost& Host)
+{
+	return std::make_unique<@NAME@>(World, Host);
+}

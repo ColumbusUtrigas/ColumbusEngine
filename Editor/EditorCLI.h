@@ -23,7 +23,8 @@ namespace Columbus
 {
 
 	// Rendering commands (render, render-schema, cvars); nullopt for any other command.
-	std::optional<int> RunRenderingCLI(int argc, char** argv);
+	// DefaultProject as RunEditorCLI's.
+	std::optional<int> RunRenderingCLI(int argc, char** argv, const std::string& DefaultProject);
 
 	namespace CLI
 	{

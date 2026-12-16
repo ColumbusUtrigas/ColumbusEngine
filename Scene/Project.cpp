@@ -50,9 +50,11 @@ namespace Columbus
 		return Project;
 	}
 
-	EngineProject* EngineProject::LoadProjectAuto()
+	EngineProject* EngineProject::LoadProjectAuto(const std::string& DefaultPath)
 	{
 		std::string ProjectPath = GCommandLine.GetArgValue("-project", "");
+		if (ProjectPath.empty())
+			ProjectPath = DefaultPath;
 		if (ProjectPath.empty())
 		{
 			Log::Message("Project path is not specified. Falling back to default. Use -project <path> to specify the project path.");
@@ -91,9 +93,10 @@ namespace Columbus
 			Project->BasePath = Base.string();
 			Project->DataPath = (Base / "Data").string();
 
-			Project->Version = json["Version"];
-			Project->ProjectName = json["ProjectName"];
-			Project->StartLevelIndex = json["StartLevelIndex"];
+			Project->Version = json.value("Version", 0);
+			Project->ProjectName = json.value("ProjectName", std::string("Project"));
+			Project->StartLevelIndex = json.value("StartLevelIndex", -1);
+			Project->StartLevel = json.value("StartLevel", std::string());
 
 			for (auto& Element : json["Levels"].array())
 			{
@@ -118,6 +121,8 @@ namespace Columbus
 		json["Version"] = Project->Version;
 		json["ProjectName"] = Project->ProjectName;
 		json["StartLevelIndex"] = Project->StartLevelIndex;
+		if (!Project->StartLevel.empty())
+			json["StartLevel"] = Project->StartLevel;
 
 		for (int i = 0; i < (int)Project->Levels.size(); i++)
 		{

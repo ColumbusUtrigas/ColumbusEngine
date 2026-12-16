@@ -1,0 +1,237 @@
+{
+    "0_type_guid": "4112562B-4C50-47FD-B6F4-BAAC28FC4CE7",
+    "0_version": 3,
+    "Folders": [],
+    "LightingData": "37C44FA7-4362-46B6-861C-8D3E36377314===",
+    "Lightmaps": {
+        "AtlasSize": 1024,
+        "Bounces": 3,
+        "Denoise": true,
+        "IndirectClamp": 0.0,
+        "Padding": 2,
+        "SamplesPerTexel": 256,
+        "TexelsPerMetre": 8.0
+    },
+    "OpenFolders": [],
+    "things": [
+        {
+            "0_type_guid": "ACE7499F-2693-4178-96EB-5D050B7BBD24",
+            "0_version": 1,
+            "1_Guid": 4600804763723438350,
+            "LightmapScale": 1.0,
+            "Lightmapped": false,
+            "Mesh": "7E656E4D-782F-4723-809F-0A12DC33FE99===Prototype/Meshes/CubeLight.cas",
+            "Name": "Floor",
+            "Trans": {
+                "Position": {
+                    "X": 0.0,
+                    "Y": -0.10000000149011612,
+                    "Z": 0.0
+                },
+                "Rotation": {
+                    "W": 1.0,
+                    "X": 0.0,
+                    "Y": 0.0,
+                    "Z": 0.0
+                },
+                "Scale": {
+                    "X": 30.0,
+                    "Y": 0.20000000298023224,
+                    "Z": 30.0
+                }
+            }
+        },
+        {
+            "0_type_guid": "ACE7499F-2693-4178-96EB-5D050B7BBD24",
+            "0_version": 1,
+            "1_Guid": 10741687556765204854,
+            "LightmapScale": 1.0,
+            "Lightmapped": false,
+            "Mesh": "7E656E4D-782F-4723-809F-0A12DC33FE99===Prototype/Meshes/CubeDark.cas",
+            "Name": "Wall",
+            "Trans": {
+                "Position": {
+                    "X": 0.0,
+                    "Y": 1.5,
+                    "Z": -7.0
+                },
+                "Rotation": {
+                    "W": 1.0,
+                    "X": 0.0,
+                    "Y": 0.0,
+                    "Z": 0.0
+                },
+                "Scale": {
+                    "X": 10.0,
+                    "Y": 3.0,
+                    "Z": 0.4000000059604645
+                }
+            }
+        },
+        {
+            "0_type_guid": "ACE7499F-2693-4178-96EB-5D050B7BBD24",
+            "0_version": 1,
+            "1_Guid": 2395376233047670059,
+            "LightmapScale": 1.0,
+            "Lightmapped": false,
+            "Mesh": "7E656E4D-782F-4723-809F-0A12DC33FE99===Prototype/Meshes/CubeOrange.cas",
+            "Name": "Block",
+            "Trans": {
+                "Position": {
+                    "X": 0.0,
+                    "Y": 0.5,
+                    "Z": 0.0
+                },
+                "Rotation": {
+                    "W": 0.9848077297210693,
+                    "X": 0.0,
+                    "Y": 0.1736481785774231,
+                    "Z": 0.0
+                },
+                "Scale": {
+                    "X": 1.0,
+                    "Y": 1.0,
+                    "Z": 1.0
+                }
+            }
+        },
+        {
+            "0_type_guid": "ACE7499F-2693-4178-96EB-5D050B7BBD24",
+            "0_version": 1,
+            "1_Guid": 8426234215031426686,
+            "LightmapScale": 1.0,
+            "Lightmapped": false,
+            "Mesh": "7E656E4D-782F-4723-809F-0A12DC33FE99===Prototype/Meshes/CubeGreen.cas",
+            "Name": "Big Block",
+            "Trans": {
+                "Position": {
+                    "X": 3.0,
+                    "Y": 0.75,
+                    "Z": -2.0
+                },
+                "Rotation": {
+                    "W": 0.9914448857307434,
+                    "X": 0.0,
+                    "Y": -0.13052619993686676,
+                    "Z": 0.0
+                },
+                "Scale": {
+                    "X": 1.5,
+                    "Y": 1.5,
+                    "Z": 1.5
+                }
+            }
+        },
+        {
+            "0_type_guid": "ACE7499F-2693-4178-96EB-5D050B7BBD24",
+            "0_version": 1,
+            "1_Guid": 712756885413436783,
+            "LightmapScale": 1.0,
+            "Lightmapped": false,
+            "Mesh": "7E656E4D-782F-4723-809F-0A12DC33FE99===Prototype/Meshes/CubePurple.cas",
+            "Name": "Pillar",
+            "Trans": {
+                "Position": {
+                    "X": -3.0,
+                    "Y": 1.25,
+                    "Z": -2.5
+                },
+                "Rotation": {
+                    "W": 1.0,
+                    "X": 0.0,
+                    "Y": 0.0,
+                    "Z": 0.0
+                },
+                "Scale": {
+                    "X": 1.0,
+                    "Y": 2.5,
+                    "Z": 1.0
+                }
+            }
+        },
+        {
+            "0_type_guid": "ACE7499F-2693-4178-96EB-5D050B7BBD24",
+            "0_version": 1,
+            "1_Guid": 16206925757962932007,
+            "LightmapScale": 1.0,
+            "Lightmapped": false,
+            "Mesh": "7E656E4D-782F-4723-809F-0A12DC33FE99===Prototype/Meshes/CubeRed.cas",
+            "Name": "Small Block",
+            "Trans": {
+                "Position": {
+                    "X": 1.5,
+                    "Y": 0.30000001192092896,
+                    "Z": 2.0
+                },
+                "Rotation": {
+                    "W": 0.9396926164627075,
+                    "X": 0.0,
+                    "Y": 0.3420201241970062,
+                    "Z": 0.0
+                },
+                "Scale": {
+                    "X": 0.6000000238418579,
+                    "Y": 0.6000000238418579,
+                    "Z": 0.6000000238418579
+                }
+            }
+        },
+        {
+            "0_type_guid": "51A293E0-F98F-47E0-948F-A1D839611B6F",
+            "0_version": 1,
+            "1_Guid": 7870782431747873791,
+            "AffectVolumetricFog": true,
+            "BakeMode": 1,
+            "Colour": {
+                "X": 1.0,
+                "Y": 1.0,
+                "Z": 1.0
+            },
+            "Energy": 2.0,
+            "InnerAngle": 40.0,
+            "Length": 1.0,
+            "Name": "Sun",
+            "OuterAngle": 70.0,
+            "Range": 10.0,
+            "RayTracedShadows": true,
+            "ShadowCascadeBlend": 0.10000000149011612,
+            "ShadowCascadeCount": 4,
+            "ShadowConeAngle": 150.0,
+            "ShadowDepthBias": 9.999999747378752e-05,
+            "ShadowDistance": 100.0,
+            "ShadowFilterRadius": 1.0,
+            "ShadowNearPlane": 0.019999999552965164,
+            "ShadowNormalBias": 0.009999999776482582,
+            "ShadowResolution": 1024,
+            "ShadowSlopeBias": 2.0,
+            "ShadowSplitLambda": 0.6000000238418579,
+            "Shadows": true,
+            "Size": {
+                "X": 1.0,
+                "Y": 1.0
+            },
+            "SourceRadius": 0.0,
+            "Trans": {
+                "Position": {
+                    "X": 0.0,
+                    "Y": 8.0,
+                    "Z": 0.0
+                },
+                "Rotation": {
+                    "W": 0.7340306639671326,
+                    "X": 0.48857802152633667,
+                    "Y": 0.041641101241111755,
+                    "Z": 0.4698474407196045
+                },
+                "Scale": {
+                    "X": 1.0,
+                    "Y": 1.0,
+                    "Z": 1.0
+                }
+            },
+            "TwoSided": false,
+            "Type": 0,
+            "VolumetricIntensity": 1.0
+        }
+    ]
+}

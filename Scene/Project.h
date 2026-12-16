@@ -28,6 +28,8 @@ namespace Columbus
 		std::string DataPath;
 
 		int StartLevelIndex = -1;
+		// Relative to Data: what the game plays without -level, and what the editor opens without -level.
+		std::string StartLevel;
 		std::vector<EngineProjectLevelEntry> Levels;
 
 	public:
@@ -35,7 +37,8 @@ namespace Columbus
 
 	public:
 		static EngineProject* CreateProject(std::string Name, std::string Path);
-		static EngineProject* LoadProjectAuto();
+		// From -project, else DefaultPath (a game build passes its own folder), else the working directory.
+		static EngineProject* LoadProjectAuto(const std::string& DefaultPath = std::string());
 		static EngineProject* LoadProject(std::string Path);
 		static void           SaveProject(const EngineProject* Project);
 	};

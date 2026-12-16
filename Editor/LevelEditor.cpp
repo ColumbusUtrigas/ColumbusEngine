@@ -3455,7 +3455,9 @@ namespace Columbus
 			return;
 		bDone = true;
 
-		const std::string RelativePath = GCommandLine.GetArgValue("-level");
+		std::string RelativePath = GCommandLine.GetArgValue("-level");
+		if (RelativePath.empty())
+			RelativePath = GCurrentProject->StartLevel;
 		if (RelativePath.empty() || !OpenLevelForEdit(Level, World, std::filesystem::path(GCurrentProject->DataPath) / RelativePath))
 			return;
 
@@ -3680,8 +3682,10 @@ namespace Columbus
 
 		auto State = std::make_shared<HLevelEditorState>();
 		GLevelState = State.get();
-		State->ViewportCamera.Pos = Vector3(5, 1, 0);
-		State->ViewportCamera.Rot = Vector3(0, 0, 0);
+		// Above the origin looking down at it, as a new game's level is laid out
+		State->ViewportCamera.Pos = Vector3(0, 3, 8);
+		State->ViewportCamera.Rot = Vector3(15, 0, 0);
+		State->CameraTargetRot = State->ViewportCamera.Rot;
 		State->ViewportCamera.Update();
 
 		HEditorWorkspace Level;

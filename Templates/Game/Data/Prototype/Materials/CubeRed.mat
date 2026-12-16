@@ -1,0 +1,24 @@
+{
+    "0_type_guid": "F83F16E6-9E7E-4A8A-B2DC-C11216858BE7",
+    "0_version": 3,
+    "Albedo": "1B4AF05B-674A-4B68-8C72-1B46644DA0EC===",
+    "AlbedoFactor": {
+        "W": 1.0,
+        "X": 0.7,
+        "Y": 0.08,
+        "Z": 0.06
+    },
+    "AlphaCutoff": 0.5,
+    "Emissive": "1B4AF05B-674A-4B68-8C72-1B46644DA0EC===",
+    "EmissiveFactor": {
+        "W": 1.0,
+        "X": 0.0,
+        "Y": 0.0,
+        "Z": 0.0
+    },
+    "Metallic": 0.0,
+    "Normal": "1B4AF05B-674A-4B68-8C72-1B46644DA0EC===",
+    "Orm": "1B4AF05B-674A-4B68-8C72-1B46644DA0EC===",
+    "Roughness": 0.8,
+    "ShadingMode": 0
+}

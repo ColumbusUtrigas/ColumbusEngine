@@ -1899,7 +1899,7 @@ namespace
 }
 
 // A disengaged result lets the asset-only CLI keep its existing parser and startup.
-std::optional<int> Columbus::RunRenderingCLI(int argc, char** argv)
+std::optional<int> Columbus::RunRenderingCLI(int argc, char** argv, const std::string& DefaultProject)
 {
 	std::string Command;
 	for (int i = 1; i < argc; ++i)
@@ -1911,6 +1911,7 @@ std::optional<int> Columbus::RunRenderingCLI(int argc, char** argv)
 	{
 		CLI_TRY(O, Parse(argc, argv, Command));
 		if (O.Help) { Help(); return Json(); }
+		if (O.Project.empty()) O.Project = DefaultProject;
 		if (Command != "render" && !O.Level.empty())
 		{
 			return CLI::Invalid("A level path requires the render command.");

@@ -219,6 +219,7 @@ namespace Columbus
 		// The game's own program, for Play Standalone: relative to the editor's folder, without the
 		// extension (.exe on Windows). Empty: Play Standalone is unavailable.
 		std::string StandaloneGame;
+		std::string DefaultProject; // the project folder when there is no -project
 	};
 
 	// The HEditorConfig of the running editor.
@@ -232,6 +233,8 @@ namespace Columbus
 
 	// Runs the --cli command in argv and returns its exit code; nullopt when there is no --cli.
 	// Register extensions first: render --overlay accepts the registered debug drawer categories.
-	std::optional<int> RunEditorCLI(int argc, char** argv);
+	// DefaultProject: the project when there is no --project (HEditorConfig::DefaultProject); otherwise
+	// the working directory.
+	std::optional<int> RunEditorCLI(int argc, char** argv, const std::string& DefaultProject = std::string());
 
 }
