@@ -16,7 +16,8 @@ namespace Columbus
 			Type_Message,
 			Type_Warning,
 			Type_Error,
-			Type_Fatal
+			Type_Fatal,
+			Type_Command // a console line as typed
 		};
 
 		struct Msg
@@ -31,6 +32,7 @@ namespace Columbus
 		static void Warning(const char* Fmt, ...);
 		static void Error(const char* Fmt, ...);
 		static void Fatal(const char* Fmt, ...);
+		static void Command(const char* Fmt, ...);
 		static void _InternalStack(const char* Fmt, ...);
 
 		// Main thread only: also takes in messages logged on other threads since the last call.

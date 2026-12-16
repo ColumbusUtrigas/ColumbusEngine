@@ -2,7 +2,9 @@
 #include "Profiling/Profiling.h"
 
 #include <algorithm>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <stdio.h>
@@ -52,7 +54,10 @@ CVarData& GetOrCreateCvarData(const char* Name, const char* Description, bool Bo
 			.Float = Float,
 			.Type = Type,
 			.Name = Name,
-			.Description = Description
+			.Description = Description,
+			.DefaultBool = Bool,
+			.DefaultInt = Int,
+			.DefaultFloat = Float,
 		};
 
 		AddCvarToList(Name);
@@ -77,6 +82,51 @@ template <>
 ConsoleVariable<float>::ConsoleVariable(const char* Name, const char* Description, float DefaultValue) :
 	Data(GetOrCreateCvarData(Name, Description, false, 0, DefaultValue, CVarDataType::Float)) {}
 
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Commands
+
+struct HConsoleCommandData
+{
+	std::string Name;
+	std::string Description;
+	std::string Usage;
+	ConsoleCommandFn Fn;
+};
+
+// By lowercase name. Main thread only, as the console is.
+static std::map<std::string, HConsoleCommandData>& GetCommandMap()
+{
+	static std::map<std::string, HConsoleCommandData> Commands;
+	return Commands;
+}
+
+static std::string ToLowerString(std::string_view Text)
+{
+	std::string Result(Text);
+	for (char& Char : Result)
+		Char = (char)tolower((unsigned char)Char);
+	return Result;
+}
+
+ConsoleCommand::ConsoleCommand(const char* Name, const char* Description, ConsoleCommandFn Fn, const char* Usage)
+{
+	const std::string Lower = ToLowerString(Name);
+	if (GetCommandMap().contains(Lower) || GetCvarMap().contains(Lower))
+	{
+		Columbus::Log::Error("Console command %s: the name is taken", Name);
+		return;
+	}
+
+	GetCommandMap()[Lower] = HConsoleCommandData{ Name, Description, Usage ? Usage : "", std::move(Fn) };
+	Key = Lower;
+}
+
+ConsoleCommand::~ConsoleCommand()
+{
+	if (!Key.empty())
+		GetCommandMap().erase(Key);
+}
+
 namespace ConsoleVariableSystem
 {
 	CVarData* GetConsoleVariable(const char* Name)
@@ -96,122 +146,247 @@ namespace ConsoleVariableSystem
 		return GetCvarList();
 	}
 
-#define ConsoleCommandOutput(Fmt, ...) int size = snprintf(NULL, 0, Fmt, __VA_ARGS__); Result = new char[size+1]; snprintf(Result, size+1, Fmt, __VA_ARGS__); Result[size] = 0;
-#define ConsoleCommandMessage(Fmt, ...) Columbus::Log::Message(Fmt, __VA_ARGS__); ConsoleCommandOutput(Fmt, __VA_ARGS__);
-#define ConsoleCommandError(Fmt, ...) Columbus::Log::Error(Fmt, __VA_ARGS__); ConsoleCommandOutput(Fmt, __VA_ARGS__);
-
-	static char* StatHelp()
+	std::string FormatValue(const CVarData& Data)
 	{
-		std::string Result = "Available stats:";
-		for (const char* Category : Columbus::GetProfilerCategoryListCPU())
+		char Text[64];
+		switch (Data.Type)
 		{
-			Result += std::string("\n") + Category;
+		case CVarDataType::Bool:  return Data.Bool ? "true" : "false";
+		case CVarDataType::Int:   snprintf(Text, sizeof(Text), "%d", Data.Int); return Text;
+		case CVarDataType::Float: snprintf(Text, sizeof(Text), "%g", Data.Float); return Text;
 		}
-
-		Columbus::Log::Message("%s", Result.c_str());
-
-		return strdup(Result.c_str());
+		return std::string();
 	}
 
-	char* RunConsoleCommand(const char* Command)
+	static std::string FormatDefault(const CVarData& Data)
 	{
-		Columbus::Log::Message(Command);
+		CVarData Default = Data;
+		Default.Bool  = Data.DefaultBool;
+		Default.Int   = Data.DefaultInt;
+		Default.Float = Data.DefaultFloat;
+		return FormatValue(Default);
+	}
 
-		char Cmd[256]{ 0 };
-		char Value[256]{ 0 };
-		int ScanResult = sscanf(Command, "%s %s", Cmd, Value);
+	static HConsoleEntry MakeEntry(const CVarData& Data)
+	{
+		HConsoleEntry Entry;
+		Entry.Name        = Data.Name;
+		Entry.Type        = Data.Type == CVarDataType::Bool ? "bool" : Data.Type == CVarDataType::Int ? "int" : "float";
+		Entry.Value       = FormatValue(Data);
+		Entry.Default     = FormatDefault(Data);
+		Entry.bChanged    = Entry.Value != Entry.Default;
+		Entry.Description = Data.Description;
+		return Entry;
+	}
 
-		char* Result = nullptr;
+	static HConsoleEntry MakeEntry(const HConsoleCommandData& Command)
+	{
+		HConsoleEntry Entry;
+		Entry.Name        = Command.Name;
+		Entry.bCommand    = true;
+		Entry.Usage       = Command.Usage;
+		Entry.Description = Command.Description;
+		return Entry;
+	}
 
-		if (ScanResult == 1) // get command
+	std::optional<HConsoleEntry> FindEntry(const char* Name)
+	{
+		const std::string Lower = ToLowerString(Name);
+		if (auto It = GetCommandMap().find(Lower); It != GetCommandMap().end())
+			return MakeEntry(It->second);
+		if (const CVarData* Data = GetConsoleVariable(Name))
+			return MakeEntry(*Data);
+		return std::nullopt;
+	}
+
+	std::vector<HConsoleEntry> GetCompletions(const char* Text, size_t MaxCount)
+	{
+		const std::string Lower = ToLowerString(Text);
+
+		std::vector<HConsoleEntry> Starting, Containing;
+		const auto Consider = [&](const std::string& Key, auto&& Make)
 		{
-			if (strcmp(Cmd, "stat") == 0)
-			{
-				Result = StatHelp();
-			}
-			else if (strcmp(Cmd, "list") == 0)
-			{
-				std::string Str = "Listing available CVars:";
-				for (const char* A : GetCvarList())
-				{
-					Str += std::string("\n") + A;
-				}
+			const size_t Found = Key.find(Lower);
+			if (Found == 0)
+				Starting.push_back(Make());
+			else if (Found != std::string::npos)
+				Containing.push_back(Make());
+		};
 
-				Columbus::Log::Message("%s", Str.c_str());
+		for (const auto& [Key, Command] : GetCommandMap())
+			Consider(Key, [&Command]() { return MakeEntry(Command); });
+		for (const auto& [Key, Data] : GetCvarMap())
+			Consider(Key, [&Data]() { return MakeEntry(Data); });
 
-				Result = strdup(Str.c_str());
-			}
-			else if (strcmp(Cmd, "help") == 0 || strcmp(Cmd, "?") == 0)
+		const auto ByName = [](const HConsoleEntry& A, const HConsoleEntry& B) { return ToLowerString(A.Name) < ToLowerString(B.Name); };
+		std::sort(Starting.begin(), Starting.end(), ByName);
+		std::sort(Containing.begin(), Containing.end(), ByName);
+
+		Starting.insert(Starting.end(), std::make_move_iterator(Containing.begin()), std::make_move_iterator(Containing.end()));
+		if (Starting.size() > MaxCount)
+			Starting.resize(MaxCount);
+		return Starting;
+	}
+
+	// Words separated by spaces; "quoted words" are one.
+	static std::vector<std::string> SplitConsoleLine(const char* Line)
+	{
+		std::vector<std::string> Words;
+		const char* Char = Line;
+		while (*Char != '\0')
+		{
+			while (*Char == ' ' || *Char == '\t')
+				Char++;
+			if (*Char == '\0')
+				break;
+
+			std::string Word;
+			if (*Char == '"')
 			{
-				ConsoleCommandMessage("%s", "Available commands: list - prints all CVars, help or ? - this message, [cvar] - get value of a CVar"
-				                       "[cvar] ? - get description of a cvar, [cvar] [value] - set new value to CVar, "
-				                       "stat or stat ? - print available stats, stat [category] - toggle stat");
+				Char++;
+				while (*Char != '\0' && *Char != '"')
+					Word += *Char++;
+				if (*Char == '"')
+					Char++;
 			}
 			else
 			{
-				CVarData* Cvar = GetConsoleVariable(Cmd);
-				if (Cvar == nullptr)
-				{
-					ConsoleCommandError("Unknown command: %s", Cmd);
-				}
-				else
-				{
-					if (Cvar->Type == CVarDataType::Float)
-					{
-						ConsoleCommandMessage("%s=%f", Cmd, Cvar->Float);
-					}
-					else
-					{
-						ConsoleCommandMessage("%s=%i", Cmd, Cvar->GetValue<int>());
-					}
-				}
+				while (*Char != '\0' && *Char != ' ' && *Char != '\t')
+					Word += *Char++;
 			}
+			Words.push_back(std::move(Word));
 		}
-		else if (ScanResult == 2) // set/describe command
+		return Words;
+	}
+
+	static bool ParseBool(const std::string& Text, bool& Out)
+	{
+		const std::string Lower = ToLowerString(Text);
+		if (Lower == "1" || Lower == "true" || Lower == "on" || Lower == "yes")  { Out = true;  return true; }
+		if (Lower == "0" || Lower == "false" || Lower == "off" || Lower == "no") { Out = false; return true; }
+		return false;
+	}
+
+	// "name", "name ?" or "name value"
+	static bool ExecuteVariable(CVarData& Data, std::span<const std::string> Args)
+	{
+		if (Args.empty())
 		{
-			if (strcmp(Cmd, "stat") == 0)
-			{
-				if (strcmp(Value, "?") == 0)
-				{
-					Result = StatHelp();
-				} else
-				{
-					// TODO:
-				}
-			}
+			const std::string Value = FormatValue(Data), Default = FormatDefault(Data);
+			if (Value == Default)
+				Columbus::Log::Message("%s = %s", Data.Name.c_str(), Value.c_str());
 			else
-			{
-				CVarData* Cvar = GetConsoleVariable(Cmd);
-				if (Cvar == nullptr)
-				{
-					ConsoleCommandError("Unknown command: %s", Cmd);
-				}
-				else
-				{
-					char* EndInt;
-					char* EndFloat;
-					int   Int   = strtol(Value, &EndInt, 10);
-					float Float = strtof(Value, &EndFloat);
-
-					if (EndInt != Value && EndFloat <= EndInt)
-					{
-						Cvar->SetValue(Int);
-						ConsoleCommandMessage("%s=%i", Cmd, Int);
-					} else if (EndFloat != Value)
-					{
-						Cvar->SetValue(Float);
-						ConsoleCommandMessage("%s=%f", Cmd, Float);
-					} else if (strcmp(Value, "?") == 0)
-					{
-						ConsoleCommandMessage("%s", Cvar->Description.c_str());
-					} else
-					{
-						ConsoleCommandError("Unable to parse value %s", Value);
-					}
-				}
-			}
+				Columbus::Log::Message("%s = %s (default %s)", Data.Name.c_str(), Value.c_str(), Default.c_str());
+			return true;
 		}
 
-		return Result;
+		const std::string& Text = Args[0];
+		if (Text == "?")
+		{
+			Columbus::Log::Message("%s: %s", Data.Name.c_str(), Data.Description.empty() ? "no description" : Data.Description.c_str());
+			return true;
+		}
+
+		bool bParsed = false;
+		char* End = nullptr;
+		switch (Data.Type)
+		{
+		case CVarDataType::Bool:
+		{
+			bool Value = false;
+			bParsed = ParseBool(Text, Value);
+			if (bParsed) Data.Bool = Value;
+			break;
+		}
+		case CVarDataType::Int:
+		{
+			const long Value = strtol(Text.c_str(), &End, 10);
+			bParsed = End != Text.c_str() && *End == '\0';
+			if (bParsed) Data.Int = (int)Value;
+			break;
+		}
+		case CVarDataType::Float:
+		{
+			const float Value = strtof(Text.c_str(), &End);
+			bParsed = End != Text.c_str() && *End == '\0';
+			if (bParsed) Data.Float = Value;
+			break;
+		}
+		}
+
+		if (!bParsed)
+		{
+			const char* TypeName = Data.Type == CVarDataType::Bool ? "true or false" : Data.Type == CVarDataType::Int ? "a whole number" : "a number";
+			Columbus::Log::Error("%s: '%s' is not %s", Data.Name.c_str(), Text.c_str(), TypeName);
+			return false;
+		}
+
+		Columbus::Log::Message("%s = %s", Data.Name.c_str(), FormatValue(Data).c_str());
+		return true;
+	}
+
+	bool Execute(const char* Line)
+	{
+		const std::vector<std::string> Words = SplitConsoleLine(Line);
+		if (Words.empty())
+			return false;
+
+		Columbus::Log::Command("%s", Line);
+
+		const std::span<const std::string> Args = std::span<const std::string>(Words).subspan(1);
+		auto& Commands = GetCommandMap();
+		if (auto It = Commands.find(ToLowerString(Words[0])); It != Commands.end())
+		{
+			// A copy: the command may unregister itself (or others) while it runs
+			const ConsoleCommandFn Fn = It->second.Fn;
+			Fn(Args);
+			return true;
+		}
+
+		if (CVarData* Data = GetConsoleVariable(Words[0].c_str()))
+			return ExecuteVariable(*Data, Args);
+
+		Columbus::Log::Error("Unknown command or variable: %s (help lists them)", Words[0].c_str());
+		return false;
 	}
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Built-in commands
+
+// Built-in commands log a line per entry: the editor's log shows an entry per row
+static ConsoleCommand HelpCommand("help", "How the console works and the commands there are", [](std::span<const std::string>)
+{
+	Columbus::Log::Message("<variable> shows it, <variable> <value> sets it, <variable> ? describes it. Tab completes; Up and Down go through matches or history.");
+	Columbus::Log::Message("Commands:");
+	for (const auto& [Key, Command] : GetCommandMap())
+	{
+		const std::string Usage = Command.Usage.empty() ? std::string() : " " + Command.Usage;
+		Columbus::Log::Message("  %s%s - %s", Command.Name.c_str(), Usage.c_str(), Command.Description.c_str());
+	}
+});
+
+static ConsoleCommand ListCommand("list", "Lists variables and their values, those containing the filter if given", [](std::span<const std::string> Args)
+{
+	const std::string Filter = Args.empty() ? std::string() : ToLowerString(Args[0]);
+	int Count = 0;
+	for (const char* Name : GetCvarList())
+	{
+		const CVarData* Data = ConsoleVariableSystem::GetConsoleVariable(Name);
+		if (Data == nullptr || (!Filter.empty() && ToLowerString(Name).find(Filter) == std::string::npos))
+			continue;
+		Columbus::Log::Message("  %s = %s", Data->Name.c_str(), ConsoleVariableSystem::FormatValue(*Data).c_str());
+		Count++;
+	}
+	if (Filter.empty())
+		Columbus::Log::Message("%d variables", Count);
+	else
+		Columbus::Log::Message("%d variables containing %s", Count, Filter.c_str());
+}, "[filter]");
+
+static ConsoleCommand StatCommand("stat", "Lists the profiler's stat categories", [](std::span<const std::string>)
+{
+	Columbus::Log::Message("Stat categories:");
+	for (const char* Category : Columbus::GetProfilerCategoryListCPU())
+		Columbus::Log::Message("  %s", Category);
+});

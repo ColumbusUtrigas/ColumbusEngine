@@ -27,8 +27,6 @@ namespace Columbus
 	// TODO: move to a more appropriate place
 	void ShowDebugStats(bool* Open = nullptr);
 	void ShowLoadedAssets(bool* Open = nullptr);
-	void ShowDebugConsole(bool bShowAuxiliaryWindows = true);
-	bool IsDebugConsoleFocused();
 	void ShowRenderGraphVisualiser(RenderGraph& Graph, bool* Open = nullptr);
 
 	void ScreenshotPass(RenderGraph& Graph, RenderView& View, RenderGraphTextureRef Texture);

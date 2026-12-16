@@ -3,6 +3,7 @@
 #include "Core/Core.h"
 #include "Core/Assert.h"
 #include "Core/CommandLine.h"
+#include "Core/CVar.h"
 #include "Core/Timer.h"
 #include "Graphics/Camera.h"
 #include "Graphics/DebugUI.h"
@@ -81,21 +82,44 @@ namespace Columbus
 
 			void RequestQuit() override { bRunning = false; }
 
+			// While the console is open, the game's capture waits for it to close
 			void SetMouseCaptured(bool bCaptured) override
 			{
 				bMouseCaptured = bCaptured;
-				SDL_SetRelativeMouseMode((SDL_bool)bCaptured);
+				if (!bConsoleOpen)
+					SDL_SetRelativeMouseMode((SDL_bool)bCaptured);
 			}
 
 			bool IsMouseCaptured() const override { return bMouseCaptured; }
 			iVector2 GetViewSize() const override { return Window.GetSize(); }
-			bool HasInputFocus() const override { return SDL_GetKeyboardFocus() == Window.Window; }
+			bool HasInputFocus() const override { return !bConsoleOpen && SDL_GetKeyboardFocus() == Window.Window; }
+
+			// The console takes the keyboard and frees the mouse; closing gives them back
+			void SetConsoleOpen(bool bOpen)
+			{
+				bConsoleOpen = bOpen;
+				SDL_SetRelativeMouseMode((SDL_bool)(bMouseCaptured && !bOpen));
+			}
 
 		public:
 			WindowVulkan& Window;
 			bool bRunning = true;
 			bool bMouseCaptured = false;
+			bool bConsoleOpen = false;
 		};
+
+		// Input the game does not get while the console is open
+		bool IsConsoleInputEvent(const SDL_Event& Event)
+		{
+			switch (Event.type)
+			{
+			case SDL_KEYDOWN: case SDL_KEYUP: case SDL_TEXTINPUT: case SDL_TEXTEDITING:
+			case SDL_MOUSEMOTION: case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: case SDL_MOUSEWHEEL:
+				return true;
+			default:
+				return false;
+			}
+		}
 
 		// Engine debug windows of the standalone game.
 		void DrawStandaloneDebugWindows(EngineWorld& World, float DeltaTime)
@@ -117,7 +141,6 @@ namespace Columbus
 			}
 			ImGui::End();
 
-			ShowDebugConsole(false);
 			ShowLoadedAssets();
 		}
 	}
@@ -148,6 +171,7 @@ namespace Columbus
 			DebugUI::Context* UiContext = DebugUI::Create(&Window);
 
 			HStandaloneGameHost Host(Window);
+			ConsoleCommand QuitCommand("quit", "Closes the game", [&Host](std::span<const std::string>) { Host.RequestQuit(); });
 
 			std::unique_ptr<Game> TheGame = Config.CreateGame(World, Host);
 			TheGame->Start(GetGameStartFromCommandLine());
@@ -186,6 +210,15 @@ namespace Columbus
 						Log::Message("Window resized: %i %i", Event.window.data1, Event.window.data2);
 					}
 
+					// The console, on the key under Escape whatever the layout
+					if (Event.type == SDL_KEYDOWN && Event.key.keysym.scancode == SDL_SCANCODE_GRAVE && Event.key.repeat == 0)
+					{
+						Host.SetConsoleOpen(!Host.bConsoleOpen);
+						continue;
+					}
+					if (Host.bConsoleOpen && IsConsoleInputEvent(Event))
+						continue;
+
 					TheGame->ProcessEvent(Event);
 				}
 
@@ -194,6 +227,8 @@ namespace Columbus
 
 				DrawStandaloneDebugWindows(World, DeltaTime);
 				TheGame->DrawUI();
+				if (DebugUI::DropDownConsole(Host.bConsoleOpen, DeltaTime) == DebugUI::EConsoleInput::Cancelled)
+					Host.SetConsoleOpen(false);
 
 				// Rendering
 				{

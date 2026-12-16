@@ -2,6 +2,9 @@
 
 #include <Graphics/World.h>
 #include <Math/MathUtil.h>
+#include <System/Log.h>
+
+#include <cstdlib>
 
 #include <SDL.h>
 #include <Lib/imgui/imgui.h>
@@ -74,6 +77,21 @@ void @NAME@::Tick(float DeltaTime)
 
 	const float Speed = Keys[SDL_SCANCODE_LSHIFT] ? MoveSpeed * 3.0f : MoveSpeed;
 	View.Pos += Move * Speed * DeltaTime;
+}
+
+void @NAME@::SpeedCommand(std::span<const std::string> Args)
+{
+	if (!Args.empty())
+	{
+		const float Speed = strtof(Args[0].c_str(), nullptr);
+		if (Speed <= 0.0f)
+		{
+			Log::Error("speed: give a number of metres per second above 0");
+			return;
+		}
+		MoveSpeed = Speed;
+	}
+	Log::Message("speed = %g", MoveSpeed);
 }
 
 HGameView @NAME@::GetView()

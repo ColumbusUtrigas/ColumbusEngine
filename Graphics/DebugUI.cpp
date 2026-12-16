@@ -1,6 +1,9 @@
 #include "DebugUI.h"
 #include "UIIcons.h"
 #include "Core/EmbeddedFiles.h"
+#include "Core/CVar.h"
+#include "Scene/Project.h"
+#include "System/Log.h"
 
 // Third party
 #include <Lib/imgui/imgui.h>
@@ -16,6 +19,7 @@
 #include <Lib/nanosvg/nanosvgrast.h>
 
 // std
+#include <algorithm>
 #include <unordered_map>
 #include <filesystem>
 #include <string>
@@ -1084,5 +1088,646 @@ namespace Columbus::DebugUI
 		TextureWidgetSettings Settings;
 		TextureWidget(Texture, Size, Settings, ForceInvalidate);
 	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Console
+
+	namespace
+	{
+		struct HConsoleState
+		{
+			char Buffer[1024] = {};
+
+			std::vector<std::string> History; // oldest first
+			std::string HistoryFile;          // empty without a project
+			bool bHistoryLoaded = false;
+			int HistoryPos = -1;              // -1: the line being typed
+			std::string Draft;                // the line being typed, while going through the history
+
+			std::vector<ConsoleVariableSystem::HConsoleEntry> Suggestions;
+			std::string SuggestionsFor;       // the text they are for
+			int Selected = -1;                // -1: none (Enter runs the line as typed)
+			bool bListOpen = false;           // the list or hint may show: typing opens them, Escape closes them
+			bool bShowAll = false;            // Tab on an empty line: every name
+			bool bListShown = false;          // this frame, as the callback sees it next frame
+			bool bListAbove = false;          // drawn above the line, best match nearest to it
+			bool bPopupShown = false;         // the list or the hint
+			bool bScrollToSelected = false;
+			bool bListChanged = false;
+
+			ImGuiID ActiveId = 0;             // the input that had the keyboard last frame
+			ImGuiID RefocusId = 0;            // takes the keyboard back (after Enter, or a click in the list)
+			int IgnoreCharsUntilFrame = -1;   // the key that focused the input is not typed
+			bool bScrollLogToEnd = false;
+		};
+
+		HConsoleState GConsole;
+		constexpr size_t ConsoleHistoryMax = 200;
+		constexpr int ConsoleListRows = 10;
+	}
+
+	static std::string ToLowerAscii(std::string_view Text)
+	{
+		std::string Result(Text);
+		for (char& Char : Result)
+			Char = (char)tolower((unsigned char)Char);
+		return Result;
+	}
+
+	static std::string_view TrimSpaces(std::string_view Text)
+	{
+		while (!Text.empty() && (Text.front() == ' ' || Text.front() == '\t'))
+			Text.remove_prefix(1);
+		while (!Text.empty() && (Text.back() == ' ' || Text.back() == '\t'))
+			Text.remove_suffix(1);
+		return Text;
+	}
+
+	// The project's history, loaded again when the project changes
+	static void LoadConsoleHistory()
+	{
+		std::string File;
+		if (GCurrentProject != nullptr && !GCurrentProject->BasePath.empty())
+			File = (std::filesystem::path(GCurrentProject->BasePath) / "Intermediate" / "ConsoleHistory.txt").string();
+
+		if (GConsole.bHistoryLoaded && File == GConsole.HistoryFile)
+			return;
+
+		GConsole.bHistoryLoaded = true;
+		GConsole.HistoryFile = File;
+		GConsole.History.clear();
+		GConsole.HistoryPos = -1;
+		if (File.empty())
+			return;
+
+		if (FILE* Stream = fopen(File.c_str(), "rb"))
+		{
+			char Line[1024];
+			while (fgets(Line, sizeof(Line), Stream))
+			{
+				std::string_view Text = Line;
+				while (!Text.empty() && (Text.back() == '\n' || Text.back() == '\r'))
+					Text.remove_suffix(1);
+				if (!Text.empty())
+					GConsole.History.emplace_back(Text);
+			}
+			fclose(Stream);
+		}
+	}
+
+	static void AddConsoleHistory(const std::string& Line)
+	{
+		std::vector<std::string>& History = GConsole.History;
+		History.erase(std::remove(History.begin(), History.end(), Line), History.end());
+		History.push_back(Line);
+		if (History.size() > ConsoleHistoryMax)
+			History.erase(History.begin(), History.begin() + (History.size() - ConsoleHistoryMax));
+
+		if (GConsole.HistoryFile.empty())
+			return;
+
+		std::error_code Error;
+		std::filesystem::create_directories(std::filesystem::path(GConsole.HistoryFile).parent_path(), Error);
+		if (FILE* Stream = fopen(GConsole.HistoryFile.c_str(), "wb"))
+		{
+			for (const std::string& Entry : History)
+				fprintf(Stream, "%s\n", Entry.c_str());
+			fclose(Stream);
+		}
+	}
+
+	static int ConsoleInputCallback(ImGuiInputTextCallbackData* Data)
+	{
+		HConsoleState& S = GConsole;
+		const auto Replace = [Data](const std::string& Text)
+		{
+			Data->DeleteChars(0, Data->BufTextLen);
+			Data->InsertChars(0, Text.c_str(), Text.c_str() + ImMin(Text.size(), (size_t)Data->BufSize - 1));
+			Data->CursorPos = Data->SelectionStart = Data->SelectionEnd = Data->BufTextLen;
+		};
+
+		switch (Data->EventFlag)
+		{
+		case ImGuiInputTextFlags_CallbackCharFilter:
+			return (Data->EventChar == '`' || ImGui::GetFrameCount() <= S.IgnoreCharsUntilFrame) ? 1 : 0;
+
+		case ImGuiInputTextFlags_CallbackAlways:
+			// Taking the keyboard selects everything: put the cursor at the end instead
+			if (Data->EventActivated)
+				Data->CursorPos = Data->SelectionStart = Data->SelectionEnd = Data->BufTextLen;
+			return 0;
+
+		case ImGuiInputTextFlags_CallbackEdit:
+			S.bListOpen = true;
+			S.bShowAll = false;
+			S.Selected = -1;
+			S.HistoryPos = -1;
+			return 0;
+
+		case ImGuiInputTextFlags_CallbackCompletion:
+			if (S.bListShown && !S.Suggestions.empty())
+			{
+				const int Index = S.Selected >= 0 && S.Selected < (int)S.Suggestions.size() ? S.Selected : 0;
+				Replace(S.Suggestions[Index].Name + " ");
+				S.bListOpen = true; // the hint
+				S.bShowAll = false;
+				S.Selected = -1;
+			}
+			else if (strchr(Data->Buf, ' ') == nullptr)
+			{
+				S.bListOpen = true;
+				S.bShowAll = Data->BufTextLen == 0;
+			}
+			return 0;
+
+		case ImGuiInputTextFlags_CallbackHistory:
+		{
+			const bool bUp = Data->EventKey == ImGuiKey_UpArrow;
+			if (S.bListShown && !S.Suggestions.empty())
+			{
+				// Away from the line goes down the matches
+				const bool bAway = bUp == S.bListAbove;
+				S.Selected = bAway ? ImMin(S.Selected + 1, (int)S.Suggestions.size() - 1) : ImMax(S.Selected - 1, -1);
+				S.bScrollToSelected = true;
+				return 0;
+			}
+
+			const int Count = (int)S.History.size();
+			if (Count == 0)
+				return 0;
+
+			if (bUp)
+			{
+				if (S.HistoryPos == -1)
+				{
+					S.Draft = Data->Buf;
+					S.HistoryPos = Count - 1;
+				}
+				else if (S.HistoryPos > 0)
+					S.HistoryPos--;
+				else
+					return 0;
+			}
+			else
+			{
+				if (S.HistoryPos == -1)
+					return 0;
+				if (++S.HistoryPos >= Count)
+					S.HistoryPos = -1;
+			}
+
+			Replace(S.HistoryPos == -1 ? S.Draft : S.History[S.HistoryPos]);
+			S.bListOpen = false;
+			return 0;
+		}
+
+		default:
+			return 0;
+		}
+	}
+
+	// The name, its part that matches drawn in Match
+	static void DrawMatchedText(ImDrawList* Draw, ImVec2 Pos, const std::string& Text, const std::string& LowerMatch, ImU32 Colour, ImU32 Match)
+	{
+		const size_t At = LowerMatch.empty() ? std::string::npos : ToLowerAscii(Text).find(LowerMatch);
+		if (At == std::string::npos)
+		{
+			Draw->AddText(Pos, Colour, Text.c_str());
+			return;
+		}
+
+		const char* Begin = Text.c_str();
+		const char* MatchBegin = Begin + At;
+		const char* MatchEnd = MatchBegin + LowerMatch.size();
+		Draw->AddText(Pos, Colour, Begin, MatchBegin);
+		Pos.x += ImGui::CalcTextSize(Begin, MatchBegin).x;
+		Draw->AddText(Pos, Match, MatchBegin, MatchEnd);
+		Pos.x += ImGui::CalcTextSize(MatchBegin, MatchEnd).x;
+		Draw->AddText(Pos, Colour, MatchEnd);
+	}
+
+	static constexpr ImGuiWindowFlags ConsolePopupFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove
+		| ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDocking;
+
+	// Below the line, or above it when there is more room there. Height: the popup's.
+	static bool PlaceConsolePopup(const ImVec2& Min, const ImVec2& Max, float Width, float Height)
+	{
+		const ImGuiViewport* Viewport = ImGui::GetMainViewport();
+		const float Below = Viewport->WorkPos.y + Viewport->WorkSize.y - Max.y;
+		const float Above = Min.y - Viewport->WorkPos.y;
+		const bool bAbove = Below < Height + 4.0f && Above > Below;
+
+		Width = ImMin(Width, Viewport->WorkPos.x + Viewport->WorkSize.x - Min.x);
+		ImGui::SetNextWindowPos(ImVec2(Min.x, bAbove ? Min.y - 2.0f : Max.y + 2.0f), ImGuiCond_Always, ImVec2(0.0f, bAbove ? 1.0f : 0.0f));
+		ImGui::SetNextWindowSize(ImVec2(Width, Height));
+		return bAbove;
+	}
+
+	static void PushConsolePopupStyle()
+	{
+		const HTheme& Theme = GetTheme();
+		ImGui::PushStyleColor(ImGuiCol_WindowBg, Theme.Popup);
+		ImGui::PushStyleColor(ImGuiCol_Border, Theme.PopupBorder);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 4.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+	}
+
+	static void PopConsolePopupStyle()
+	{
+		ImGui::PopStyleVar(3);
+		ImGui::PopStyleColor(2);
+	}
+
+	// The matches: name, value (or a command's arguments), description. Returns the one clicked, or -1.
+	static int DrawConsoleList(const ImVec2& Min, const ImVec2& Max)
+	{
+		HConsoleState& S = GConsole;
+		const HTheme& Theme = GetTheme();
+		const std::string LowerMatch = ToLowerAscii(TrimSpaces(S.Buffer));
+		const int Count = (int)S.Suggestions.size();
+
+		ImGui::PushFont(GetFont(EFont::Mono), 0.0f);
+		const float RowHeight = ImGui::GetTextLineHeight() + 6.0f;
+		const float Width = ImMax(Max.x - Min.x, 520.0f);
+
+		float NameWidth = 0.0f, ValueWidth = 0.0f;
+		for (const ConsoleVariableSystem::HConsoleEntry& Entry : S.Suggestions)
+		{
+			NameWidth = ImMax(NameWidth, ImGui::CalcTextSize(Entry.Name.c_str()).x);
+			ValueWidth = ImMax(ValueWidth, ImGui::CalcTextSize(Entry.bCommand ? Entry.Usage.c_str() : Entry.Value.c_str()).x);
+		}
+		NameWidth = ImMin(NameWidth, Width * 0.45f);
+		ValueWidth = ImMin(ValueWidth, Width * 0.25f);
+
+		const float Height = ImMin(Count, ConsoleListRows) * RowHeight + 8.0f;
+		S.bListAbove = PlaceConsolePopup(Min, Max, Width, Height);
+
+		int Clicked = -1;
+		PushConsolePopupStyle();
+		ImGui::PushStyleColor(ImGuiCol_Header, Theme.AccentSoft);
+		if (ImGui::Begin("##ConsoleList", nullptr, ConsolePopupFlags))
+		{
+			ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+			ImDrawList* Draw = ImGui::GetWindowDrawList();
+			const float RowWidth = ImGui::GetContentRegionAvail().x;
+
+			for (int Row = 0; Row < Count; Row++)
+			{
+				// Above the line, the best match is nearest to it
+				const int Index = S.bListAbove ? Count - 1 - Row : Row;
+				const ConsoleVariableSystem::HConsoleEntry& Entry = S.Suggestions[Index];
+
+				ImGui::PushID(Index);
+				ImGui::Selectable("##Match", Index == S.Selected, ImGuiSelectableFlags_None, ImVec2(RowWidth, RowHeight));
+				if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+					Clicked = Index;
+				if (Index == S.Selected && S.bScrollToSelected)
+					ImGui::SetScrollHereY(0.5f);
+				ImGui::PopID();
+
+				const ImVec2 RowMin = ImGui::GetItemRectMin();
+				const ImVec2 RowMax = ImGui::GetItemRectMax();
+				const float Y = RowMin.y + 3.0f;
+				const float NameX = RowMin.x + 10.0f;
+				const float ValueX = NameX + NameWidth + 16.0f;
+				const float DescriptionX = ValueX + ValueWidth + 16.0f;
+
+				Draw->PushClipRect(ImVec2(NameX, RowMin.y), ImVec2(ValueX - 8.0f, RowMax.y), true);
+				DrawMatchedText(Draw, ImVec2(NameX, Y), Entry.Name, LowerMatch, ImGui::GetColorU32(Theme.Text), ImGui::GetColorU32(Theme.Accent));
+				Draw->PopClipRect();
+
+				Draw->PushClipRect(ImVec2(ValueX, RowMin.y), ImVec2(DescriptionX - 8.0f, RowMax.y), true);
+				if (Entry.bCommand)
+					Draw->AddText(ImVec2(ValueX, Y), ImGui::GetColorU32(Theme.TextFaint), Entry.Usage.c_str());
+				else
+					Draw->AddText(ImVec2(ValueX, Y), ImGui::GetColorU32(Entry.bChanged ? Theme.Accent : Theme.TextDim), Entry.Value.c_str());
+				Draw->PopClipRect();
+
+				ImGui::PushFont(GetFont(EFont::Regular), 0.0f);
+				Draw->PushClipRect(ImVec2(DescriptionX, RowMin.y), ImVec2(RowMax.x - 8.0f, RowMax.y), true);
+				const float DescriptionY = IM_TRUNC((RowMin.y + RowMax.y - ImGui::GetTextLineHeight()) * 0.5f);
+				Draw->AddText(ImVec2(DescriptionX, DescriptionY), ImGui::GetColorU32(Theme.TextFaint), Entry.bCommand ? ("command: " + Entry.Description).c_str() : Entry.Description.c_str());
+				Draw->PopClipRect();
+				ImGui::PopFont();
+			}
+
+			if (S.bListAbove && S.bListChanged && S.Selected < 0)
+				ImGui::SetScrollHereY(1.0f);
+		}
+		ImGui::End();
+		ImGui::PopStyleColor();
+		PopConsolePopupStyle();
+		ImGui::PopFont();
+
+		S.bScrollToSelected = false;
+		S.bListChanged = false;
+		return Clicked;
+	}
+
+	// What the name before the arguments is: "r.Shadows bool = 1 (default 0)" and its description
+	static void DrawConsoleHint(const ConsoleVariableSystem::HConsoleEntry& Entry, const ImVec2& Min, const ImVec2& Max)
+	{
+		const HTheme& Theme = GetTheme();
+		ImGui::PushFont(GetFont(EFont::Mono), 0.0f);
+		const float LineHeight = ImGui::GetTextLineHeight();
+		const float Width = ImMax(Max.x - Min.x, 520.0f);
+		PlaceConsolePopup(Min, Max, Width, LineHeight * 2.0f + 16.0f);
+
+		PushConsolePopupStyle();
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 6.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 2.0f));
+		if (ImGui::Begin("##ConsoleHint", nullptr, ConsolePopupFlags | ImGuiWindowFlags_NoInputs))
+		{
+			ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+			ImGui::TextUnformatted(Entry.Name.c_str());
+			ImGui::SameLine(0.0f, 0.0f);
+			if (Entry.bCommand)
+			{
+				ImGui::TextColored(Theme.TextDim, " %s", Entry.Usage.c_str());
+			}
+			else
+			{
+				ImGui::TextColored(Theme.TextFaint, " %s = ", Entry.Type.c_str());
+				ImGui::SameLine(0.0f, 0.0f);
+				ImGui::TextColored(Entry.bChanged ? Theme.Accent : Theme.TextDim, "%s", Entry.Value.c_str());
+				if (Entry.bChanged)
+				{
+					ImGui::SameLine(0.0f, 0.0f);
+					ImGui::TextColored(Theme.TextFaint, " (default %s)", Entry.Default.c_str());
+				}
+			}
+
+			ImGui::PushFont(GetFont(EFont::Regular), 0.0f);
+			ImGui::PushStyleColor(ImGuiCol_Text, Theme.TextDim);
+			ImGui::TextUnformatted(Entry.Description.empty() ? "No description" : Entry.Description.c_str());
+			ImGui::PopStyleColor();
+			ImGui::PopFont();
+		}
+		ImGui::End();
+		ImGui::PopStyleVar(2);
+		PopConsolePopupStyle();
+		ImGui::PopFont();
+	}
+
+	// bIgnoreKey: the key that asked for the keyboard is not typed
+	static EConsoleInput ConsoleInputImpl(const char* Id, float Width, bool bFocus, bool bIgnoreKey)
+	{
+		HConsoleState& S = GConsole;
+		LoadConsoleHistory();
+
+		const ImGuiID InputId = ImGui::GetID(Id);
+		const bool bWasActive = S.ActiveId == InputId;
+		const bool bActive = ImGui::GetActiveID() == InputId;
+		EConsoleInput Result = EConsoleInput::None;
+
+		// Escape closes the list or hint first, and the line keeps its text
+		if (bActive && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+		{
+			if (S.bPopupShown)
+			{
+				S.bListOpen = false;
+				S.Selected = -1;
+				ImGui::SetKeyOwner(ImGuiKey_Escape, ImGui::GetID("##ConsoleEscape"), ImGuiInputFlags_LockThisFrame);
+			}
+			else
+			{
+				Result = EConsoleInput::Cancelled;
+			}
+		}
+
+		if (bIgnoreKey)
+			S.IgnoreCharsUntilFrame = ImGui::GetFrameCount() + 2;
+		if ((bFocus || S.RefocusId == InputId) && !bActive)
+			ImGui::SetKeyboardFocusHere();
+		if (S.RefocusId == InputId)
+			S.RefocusId = 0;
+
+		ImGui::SetNextItemWidth(Width > 0.0f ? Width : -FLT_MIN);
+		const ImGuiInputTextFlags Flags = ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_EscapeClearsAll
+			| ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackEdit
+			| ImGuiInputTextFlags_CallbackAlways | ImGuiInputTextFlags_CallbackCharFilter;
+		const bool bEnter = ImGui::InputTextWithHint(Id, "Command or variable (Tab completes, ` focuses)", S.Buffer, sizeof(S.Buffer), Flags, ConsoleInputCallback);
+		const ImVec2 Min = ImGui::GetItemRectMin();
+		const ImVec2 Max = ImGui::GetItemRectMax();
+		const bool bNowActive = ImGui::IsItemActive();
+
+		if (bEnter)
+		{
+			// A match chosen with the arrows is what runs
+			if (S.bListShown && S.Selected >= 0 && S.Selected < (int)S.Suggestions.size())
+				snprintf(S.Buffer, sizeof(S.Buffer), "%s", S.Suggestions[S.Selected].Name.c_str());
+
+			const std::string Line(TrimSpaces(S.Buffer));
+			S.Buffer[0] = '\0';
+			S.bListOpen = false;
+			S.bShowAll = false;
+			S.Selected = -1;
+			S.HistoryPos = -1;
+			S.Draft.clear();
+			S.RefocusId = InputId;
+
+			if (!Line.empty())
+			{
+				AddConsoleHistory(Line);
+				ConsoleVariableSystem::Execute(Line.c_str());
+				S.bScrollLogToEnd = true;
+				Result = EConsoleInput::Ran;
+			}
+		}
+
+		// The list while typing a name, the hint after it. Also the frame the line lost the keyboard,
+		// as a click in the list takes it.
+		S.bListShown = false;
+		S.bPopupShown = false;
+		if ((bNowActive || bWasActive) && S.bListOpen)
+		{
+			// Leading spaces only: a space after the name means it is complete
+			std::string_view Text = S.Buffer;
+			while (!Text.empty() && (Text.front() == ' ' || Text.front() == '\t'))
+				Text.remove_prefix(1);
+			const size_t Space = Text.find_first_of(" \t");
+			if (Space == std::string_view::npos && (!Text.empty() || S.bShowAll))
+			{
+				S.Suggestions = ConsoleVariableSystem::GetCompletions(std::string(Text).c_str());
+				if (Text != S.SuggestionsFor)
+				{
+					S.SuggestionsFor = Text;
+					S.Selected = -1;
+					S.bListChanged = true;
+				}
+				S.Selected = ImMin(S.Selected, (int)S.Suggestions.size() - 1);
+
+				if (!S.Suggestions.empty())
+				{
+					S.bListShown = S.bPopupShown = true;
+					const int Clicked = DrawConsoleList(Min, Max);
+					if (Clicked >= 0)
+					{
+						snprintf(S.Buffer, sizeof(S.Buffer), "%s ", S.Suggestions[Clicked].Name.c_str());
+						S.Selected = -1;
+						S.bShowAll = false;
+						S.RefocusId = InputId;
+					}
+				}
+			}
+			else if (Space != std::string_view::npos)
+			{
+				if (const auto Entry = ConsoleVariableSystem::FindEntry(std::string(Text.substr(0, Space)).c_str()))
+				{
+					S.bPopupShown = true;
+					DrawConsoleHint(*Entry, Min, Max);
+				}
+			}
+		}
+
+		if (bNowActive)
+			S.ActiveId = InputId;
+		else if (S.ActiveId == InputId)
+			S.ActiveId = 0;
+
+		return Result;
+	}
+
+	EConsoleInput ConsoleInput(const char* Id, float Width, bool bFocus)
+	{
+		return ConsoleInputImpl(Id, Width, bFocus, bFocus);
+	}
+
+	bool IsConsoleInputActive()
+	{
+		return GConsole.ActiveId != 0;
+	}
+
+	static ImVec4 GetConsoleLogColour(Log::Type Type)
+	{
+		const HTheme& Theme = GetTheme();
+		switch (Type)
+		{
+		case Log::Type_Initialization: return Theme.TextFaint;
+		case Log::Type_Success:        return Theme.Success;
+		case Log::Type_Warning:        return Theme.Warning;
+		case Log::Type_Error:          return Theme.Error;
+		case Log::Type_Fatal:          return Theme.Error;
+		case Log::Type_Command:        return Theme.Accent;
+		default:                       return Theme.Text;
+		}
+	}
+
+	// The log, a line of text per row
+	static void DrawConsoleLog()
+	{
+		struct HLine
+		{
+			Log::Type Type;
+			std::string Text;
+		};
+		static std::vector<HLine> Lines;
+		static size_t LinesFrom = 0; // log entries split into Lines
+
+		const std::vector<Log::Msg>& Entries = Log::GetData();
+		if (Entries.size() < LinesFrom) // cleared
+		{
+			Lines.clear();
+			LinesFrom = 0;
+		}
+		for (; LinesFrom < Entries.size(); LinesFrom++)
+		{
+			const Log::Msg& Entry = Entries[LinesFrom];
+			std::string_view Text = Entry.text;
+			bool bFirst = true;
+			while (true)
+			{
+				const size_t End = Text.find('\n');
+				std::string Line(Text.substr(0, End));
+				if (bFirst && Entry.type == Log::Type_Command)
+					Line = "> " + Line;
+				Lines.push_back(HLine{ Entry.type, std::move(Line) });
+				bFirst = false;
+				if (End == std::string_view::npos)
+					break;
+				Text.remove_prefix(End + 1);
+			}
+		}
+
+		const bool bAtEnd = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f;
+		ImGuiListClipper Clipper;
+		Clipper.Begin((int)Lines.size());
+		while (Clipper.Step())
+		{
+			for (int Index = Clipper.DisplayStart; Index < Clipper.DisplayEnd; Index++)
+			{
+				ImGui::PushStyleColor(ImGuiCol_Text, GetConsoleLogColour(Lines[Index].Type));
+				ImGui::TextUnformatted(Lines[Index].Text.c_str());
+				ImGui::PopStyleColor();
+			}
+		}
+		Clipper.End();
+
+		if (bAtEnd || GConsole.bScrollLogToEnd)
+			ImGui::SetScrollHereY(1.0f);
+		GConsole.bScrollLogToEnd = false;
+	}
+
+	EConsoleInput DropDownConsole(bool bOpen, float DeltaTime)
+	{
+		static float Amount = 0.0f;
+		static bool bWasOpen = false;
+		static ImGuiID InputId = 0;
+
+		const bool bOpened = bOpen && !bWasOpen;
+		if (!bOpen && bWasOpen && InputId != 0 && ImGui::GetActiveID() == InputId)
+			ImGui::ClearActiveID();
+		bWasOpen = bOpen;
+
+		constexpr float SlideTime = 0.15f;
+		Amount = ImClamp(Amount + (bOpen ? DeltaTime : -DeltaTime) / SlideTime, 0.0f, 1.0f);
+		if (Amount <= 0.0f)
+			return EConsoleInput::None;
+
+		const HTheme& Theme = GetTheme();
+		const ImGuiViewport* Viewport = ImGui::GetMainViewport();
+		const float Eased = 1.0f - (1.0f - Amount) * (1.0f - Amount) * (1.0f - Amount);
+		const float Height = IM_TRUNC(ImMax(Viewport->Size.y * 0.4f, 180.0f));
+
+		ImGui::SetNextWindowPos(ImVec2(Viewport->Pos.x, Viewport->Pos.y - Height * (1.0f - Eased)));
+		ImGui::SetNextWindowSize(ImVec2(Viewport->Size.x, Height));
+		ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(Theme.Background.x, Theme.Background.y, Theme.Background.z, 0.97f));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+
+		EConsoleInput Result = EConsoleInput::None;
+		const ImGuiWindowFlags Flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings
+			| ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoNav;
+		if (ImGui::Begin("##DropDownConsole", nullptr, Flags))
+		{
+			ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+
+			const float InputHeight = ImGui::GetFrameHeight();
+			ImGui::PushFont(GetFont(EFont::Mono), 0.0f);
+			ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+			if (ImGui::BeginChild("##ConsoleLog", ImVec2(0.0f, -(InputHeight + ImGui::GetStyle().ItemSpacing.y)), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar))
+				DrawConsoleLog();
+			ImGui::EndChild();
+			ImGui::PopStyleColor();
+
+			// The line keeps the keyboard while open: back after a click on the log
+			const bool bKeepFocus = bOpen && !ImGui::IsAnyItemActive() && !ImGui::IsMouseDown(ImGuiMouseButton_Left);
+			InputId = ImGui::GetID("##DropDownConsoleInput");
+			Result = ConsoleInputImpl("##DropDownConsoleInput", 0.0f, bOpened || bKeepFocus, bOpened);
+			ImGui::PopFont();
+
+			const ImVec2 WindowMin = ImGui::GetWindowPos();
+			const ImVec2 WindowMax = ImVec2(WindowMin.x + ImGui::GetWindowWidth(), WindowMin.y + ImGui::GetWindowHeight());
+			ImGui::GetWindowDrawList()->AddLine(ImVec2(WindowMin.x, WindowMax.y - 1.0f), ImVec2(WindowMax.x, WindowMax.y - 1.0f), ImGui::GetColorU32(Theme.Accent), 2.0f);
+		}
+		ImGui::End();
+		ImGui::PopStyleVar(3);
+		ImGui::PopStyleColor();
+
+		return Result;
+	}
+
 
 }

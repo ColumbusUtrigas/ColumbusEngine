@@ -1,9 +1,12 @@
 #pragma once
 
+#include <Core/CVar.h>
 #include <Game/Game.h>
 #include <Graphics/Camera.h>
 
 #include <memory>
+#include <span>
+#include <string>
 
 namespace Columbus { struct HLevel; }
 
@@ -13,6 +16,7 @@ namespace Columbus { struct HLevel; }
 //
 // This one is a fly camera to start from: WASD (Q/E down and up, Shift faster) and the mouse look
 // around. A click takes the mouse, Esc frees it, Esc again quits (or stops playing in the editor).
+// ` opens the console (in the editor: the Log panel's line), where "speed" is this game's own command.
 class @NAME@ : public Columbus::Game
 {
 public:
@@ -29,6 +33,10 @@ private:
 	std::unique_ptr<Columbus::HLevel> Level; // the level this game loaded (not in the editor: its world already holds one)
 	Columbus::Camera View;
 	float MoveSpeed = 4.0f; // metres per second
+
+	// Registered for as long as the game runs
+	void SpeedCommand(std::span<const std::string> Args);
+	ConsoleCommand Speed{ "speed", "Fly speed in metres per second", [this](std::span<const std::string> Args) { SpeedCommand(Args); }, "[metres per second]" };
 };
 
 std::unique_ptr<Columbus::Game> Create@NAME@(Columbus::EngineWorld& World, Columbus::IGameHost& Host);

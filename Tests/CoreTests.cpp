@@ -1,5 +1,6 @@
 #include "TestFramework.h"
 
+#include "Core/CVar.h"
 #include "Core/Reflection.h"
 #include "Core/Serialisation.h"
 #include "Graphics/World.h"
@@ -396,4 +397,93 @@ TEST_CASE(Core, LogFromWorkerThreads)
 	const std::vector<Log::Msg>& Messages = Log::GetData();
 	CHECK_MSG(Messages.size() == Before + 200, "every worker message arrives");
 	CHECK(Messages.back().text.starts_with("log test worker") && Messages.back().type == Log::Type_Message);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Console
+
+static ConsoleVariable<int>   GTestConsoleInt("test.ConsoleInt", "A console test variable", 3);
+static ConsoleVariable<bool>  GTestConsoleBool("test.ConsoleBool", "A console test variable", true);
+static ConsoleVariable<float> GTestConsoleFloat("test.ConsoleFloat", "A console test variable", 0.5f);
+
+static const Log::Msg& LastLogMessage()
+{
+	return Log::GetData().back();
+}
+
+// "name value" sets a variable as its type reads it; a bad value leaves it and fails
+TEST_CASE(Core, ConsoleSetsVariables)
+{
+	REQUIRE(ConsoleVariableSystem::Execute("test.consoleint 5"));
+	CHECK(GTestConsoleInt.GetValue() == 5);
+	CHECK(LastLogMessage().text == "test.ConsoleInt = 5");
+
+	const size_t Before = Log::GetData().size();
+	CHECK(!ConsoleVariableSystem::Execute("test.ConsoleInt five"));
+	CHECK(GTestConsoleInt.GetValue() == 5);
+	CHECK(LastLogMessage().type == Log::Type_Error);
+	REQUIRE(Log::GetData().size() >= Before + 2);
+	CHECK_MSG(Log::GetData()[Before].type == Log::Type_Command && Log::GetData()[Before].text == "test.ConsoleInt five", "the line is echoed first");
+
+	CHECK(ConsoleVariableSystem::Execute("test.ConsoleBool off"));
+	CHECK(GTestConsoleBool.GetValue() == false);
+	CHECK(ConsoleVariableSystem::Execute("test.ConsoleFloat 0.25"));
+	CHECK(GTestConsoleFloat.GetValue() == 0.25f);
+
+	CHECK(ConsoleVariableSystem::Execute("test.ConsoleInt"));
+	CHECK(LastLogMessage().text == "test.ConsoleInt = 5 (default 3)");
+	CHECK(!ConsoleVariableSystem::Execute("test.NoSuchVariable 1"));
+
+	ConsoleVariableSystem::Execute("test.ConsoleInt 3");
+	ConsoleVariableSystem::Execute("test.ConsoleBool 1");
+	ConsoleVariableSystem::Execute("test.ConsoleFloat 0.5");
+}
+
+// Names starting with the text come first, then those containing it; variables carry their values
+TEST_CASE(Core, ConsoleCompletions)
+{
+	ConsoleCommand Command("consoletestcmd", "A console test command", [](std::span<const std::string>) {});
+
+	const auto Matches = ConsoleVariableSystem::GetCompletions("consoletest");
+	REQUIRE(!Matches.empty());
+	CHECK(Matches[0].Name == "consoletestcmd" && Matches[0].bCommand);
+
+	const auto Contains = ConsoleVariableSystem::GetCompletions("CONSOLEINT");
+	REQUIRE(Contains.size() == 1);
+	CHECK(Contains[0].Name == "test.ConsoleInt" && Contains[0].Type == "int" && Contains[0].Value == "3" && !Contains[0].bChanged);
+
+	ConsoleVariableSystem::Execute("test.ConsoleInt 7");
+	const auto Changed = ConsoleVariableSystem::FindEntry("test.consoleint");
+	REQUIRE(Changed.has_value());
+	CHECK(Changed->Value == "7" && Changed->Default == "3" && Changed->bChanged);
+	ConsoleVariableSystem::Execute("test.ConsoleInt 3");
+
+	const auto Prefix = ConsoleVariableSystem::GetCompletions("test.console");
+	REQUIRE(Prefix.size() >= 3);
+	CHECK_MSG(Prefix[0].Name == "test.ConsoleBool" && Prefix[1].Name == "test.ConsoleFloat" && Prefix[2].Name == "test.ConsoleInt", "alphabetical");
+	CHECK(ConsoleVariableSystem::GetCompletions("").size() >= Prefix.size());
+}
+
+// Commands exist while their object does, get their words (quotes keep spaces), and cannot take a taken name
+TEST_CASE(Core, ConsoleCommands)
+{
+	std::vector<std::string> Received;
+	{
+		ConsoleCommand Command("consoletestargs", "A console test command", [&Received](std::span<const std::string> Args)
+		{
+			Received.assign(Args.begin(), Args.end());
+		});
+		CHECK(ConsoleVariableSystem::Execute("ConsoleTestArgs one  \"two words\" three"));
+		REQUIRE(Received.size() == 3);
+		CHECK(Received[0] == "one" && Received[1] == "two words" && Received[2] == "three");
+	}
+	CHECK_MSG(!ConsoleVariableSystem::Execute("consoletestargs"), "gone with its object");
+
+	bool bRan = false;
+	ConsoleCommand Taken("test.ConsoleInt", "Takes a variable's name", [&bRan](std::span<const std::string>) { bRan = true; });
+	CHECK(LastLogMessage().type == Log::Type_Error);
+	ConsoleVariableSystem::Execute("test.ConsoleInt");
+	CHECK_MSG(!bRan, "the variable keeps the name");
+
+	CHECK(ConsoleVariableSystem::FindEntry("help").has_value());
 }

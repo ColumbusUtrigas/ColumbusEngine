@@ -1145,6 +1145,7 @@ namespace Columbus
 			case Log::Type_Warning:        return "Warning";
 			case Log::Type_Error:          return "Error";
 			case Log::Type_Fatal:          return "Fatal";
+			case Log::Type_Command:        return "Command";
 			default:                       return "Other";
 		}
 	}
@@ -1159,6 +1160,7 @@ namespace Columbus
 			case Log::Type_Warning:        return ICON_WARNING;
 			case Log::Type_Error:          return ICON_ERROR;
 			case Log::Type_Fatal:          return ICON_SKULL;
+			case Log::Type_Command:        return ICON_CHEVRON_RIGHT;
 			default:                       return ICON_CIRCLE;
 		}
 	}
@@ -1175,11 +1177,13 @@ namespace Columbus
 			case Log::Type_Warning:        return Theme.Warning;
 			case Log::Type_Error:          return Theme.Error;
 			case Log::Type_Fatal:          return Theme.Error;
+			case Log::Type_Command:        return Theme.Accent;
 			default:                       return Theme.TextDim;
 		}
 	}
 
-	// The log's filter chips: errors (and fatal), warnings, and the rest
+	// The log's filter chips: errors (and fatal), warnings, and the rest. Console lines are none of them:
+	// always shown, to give what follows them its context.
 	enum class ELogFilter { Errors, Warnings, Info, Count };
 
 	static ELogFilter GetLogFilter(Log::Type Type)
@@ -1205,8 +1209,20 @@ namespace Columbus
 		}
 	}
 
+	static bool GFocusConsole = false;
+
+	void FocusEditorConsole()
+	{
+		GFocusConsole = true;
+	}
+
 	void DrawLogWindow(HEditorState& EditorState)
 	{
+		const bool bFocusConsole = GFocusConsole;
+		GFocusConsole = false;
+		if (bFocusConsole)
+			ImGui::SetNextWindowFocus();
+
 		if (ImGui::Begin(EditorUI::LogWindow))
 		{
 			if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
@@ -1219,7 +1235,8 @@ namespace Columbus
 
 			std::array<int, (size_t)ELogFilter::Count> Counts = {};
 			for (const Log::Msg& Entry : Log::GetData())
-				Counts[(size_t)GetLogFilter(Entry.type)]++;
+				if (Entry.type != Log::Type_Command)
+					Counts[(size_t)GetLogFilter(Entry.type)]++;
 
 			// Filter chips with counts, search, clear
 			{
@@ -1258,7 +1275,9 @@ namespace Columbus
 			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 4.0f));
 			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
 			ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Mono), 0.0f);
-			const bool bLogVisible = ImGui::BeginChild("log_scroll", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_HorizontalScrollbar);
+			static bool bScrollToEnd = false;
+			const float ConsoleHeight = ImGui::GetFrameHeight() + Style.ItemSpacing.y;
+			const bool bLogVisible = ImGui::BeginChild("log_scroll", ImVec2(0, -ConsoleHeight), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_HorizontalScrollbar);
 			ImGui::PopStyleVar(2);
 			ImGui::PopStyleColor();
 			if (bLogVisible)
@@ -1319,7 +1338,7 @@ namespace Columbus
 
 				for (int i = 0; i < (int)Entries.size(); ++i)
 				{
-					if (bAnyFilterEnabled && !EnabledFilters[(size_t)GetLogFilter(Entries[i].type)])
+					if (bAnyFilterEnabled && Entries[i].type != Log::Type_Command && !EnabledFilters[(size_t)GetLogFilter(Entries[i].type)])
 						continue;
 					if (!LowerSearch.empty())
 					{
@@ -1376,6 +1395,7 @@ namespace Columbus
 							Draw->AddText(ImVec2(Min.x + IconX, Y), ImGui::GetColorU32(GetLogTypeColour(Entry.type)), Icon);
 							const ImVec4 TextColour = Filter == ELogFilter::Errors ? Theme.ErrorText
 								: Filter == ELogFilter::Warnings ? DebugUI::MixColour(Theme.Warning, Theme.Text, 0.35f)
+								: Entry.type == Log::Type_Command ? DebugUI::MixColour(Theme.Accent, Theme.Text, 0.5f)
 								: Entry.type == Log::Type_Initialization ? Theme.TextDim : Theme.Text;
 							Draw->AddText(ImVec2(Min.x + TextX, Y), ImGui::GetColorU32(TextColour), TextBegin, TextEnd);
 							if (bMultiLine)
@@ -1451,10 +1471,15 @@ namespace Columbus
 				if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !SelectedEntries.empty() && Io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_C, false))
 					CopySelectionToClipboard();
 
-				if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 2.0f)
+				if (bScrollToEnd || ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 2.0f)
 					ImGui::SetScrollHereY(1.0f);
+				bScrollToEnd = false;
 			}
 			ImGui::EndChild();
+
+			// The console
+			if (DebugUI::ConsoleInput("##LogConsole", 0.0f, bFocusConsole) == DebugUI::EConsoleInput::Ran)
+				bScrollToEnd = true;
 			ImGui::PopFont();
 		}
 		ImGui::End();

@@ -152,6 +152,12 @@ namespace Columbus
 		Types.Draw  = [](HEditorState&, EngineWorld&) { DrawTypesWorkspace(); };
 		RegisterEditorWorkspace(std::move(Types));
 
+		HEditorAction Console;
+		Console.Name = "Focus Console";
+		Console.Shortcuts = { HEditorShortcut{ SDLK_BACKQUOTE, 0 } };
+		Console.Execute = [](HEditorState&, EngineWorld&) { FocusEditorConsole(); };
+		RegisterEditorAction(std::move(Console));
+
 		GCommandLine.RegisterGlobalArg("-open", "Editor: assets to open at start, relative to the project's Data folder and separated by ';'");
 		GCommandLine.RegisterGlobalArg("-workspace", "Editor: workspace to show at start, by name (Level, Textures, Types...)");
 	}
@@ -787,6 +793,8 @@ namespace Columbus
 			{
 				if (ImGui::BeginMenu("Tools"))
 				{
+					if (Editor::MenuItem(ICON_TERMINAL, "Console", "`"))
+						FocusEditorConsole();
 					if (Editor::MenuItem(nullptr, "Loaded Assets", nullptr, Editor.bShowLoadedAssets))
 						Editor.bShowLoadedAssets = !Editor.bShowLoadedAssets;
 					if (Editor::MenuItem(nullptr, "Stats", nullptr, Editor.bShowStats))

@@ -130,4 +130,30 @@ namespace Columbus::DebugUI
 	// The texture's ImGui image id, for ImGui::Image or a draw list; ReleaseTextureWidget frees it.
 	ImTextureID GetTextureImageId(Texture2* Texture, const TextureWidgetSettings& Settings = {});
 
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Console
+	//
+	// One input line shared by every console (the editor's Log panel, the game's drop-down console),
+	// with one history. As you type a name, a list of the commands and variables containing it opens
+	// by the line, with their values: Up and Down choose, Tab completes, Enter runs the chosen one,
+	// Escape closes the list. After a name and a space, a hint describes it. Without the list, Up and
+	// Down go through the history, kept in the project's Intermediate/ConsoleHistory.txt.
+
+	enum class EConsoleInput
+	{
+		None,
+		Ran,       // a line was run
+		Cancelled, // Escape, with no list to close
+	};
+
+	// At the cursor, Width wide (0: to the right edge). bFocus: take the keyboard (the cursor goes to
+	// the end of the line). The ` key is not typed: consoles open and close with it.
+	EConsoleInput ConsoleInput(const char* Id, float Width = 0.0f, bool bFocus = false);
+	// Whether a console input has the keyboard
+	bool IsConsoleInputActive();
+
+	// The game's console: the log, then the input line, sliding down over the top of the window while
+	// bOpen (and back up after). Opening gives the line the keyboard; it keeps it while open.
+	EConsoleInput DropDownConsole(bool bOpen, float DeltaTime);
+
 }

@@ -145,6 +145,11 @@ namespace Columbus
 		exit(1);
 	}
 
+	void Log::Command(const char* Fmt, ...)
+	{
+		Log("> ", Color_Cyan, Type_Command);
+	}
+
 	void Log::_InternalStack(const char *Fmt, ...)
 	{
 		Log("[STACKTRACE]: ", Color_Purple, Type_Message);
@@ -181,6 +186,7 @@ namespace Columbus
 			case Type_Warning:        typeStr = "Warning"; break;
 			case Type_Error:          typeStr = "Error";   break;
 			case Type_Fatal:          typeStr = "Fatal";   break;
+			case Type_Command:        typeStr = "Command"; break;
 			}
 
 			result += "[";

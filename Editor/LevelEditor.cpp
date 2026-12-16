@@ -1015,6 +1015,14 @@ namespace Columbus
 			case SDLK_F10: StepPlayFrame(Level); return;
 			default: break;
 			}
+
+			// The console: the game gives up the keyboard to the Log panel's line
+			if (Event.key.keysym.scancode == SDL_SCANCODE_GRAVE)
+			{
+				Play.Host->bHasInput = false;
+				FocusEditorConsole();
+				return;
+			}
 		}
 
 		if (Event.type == SDL_KEYDOWN && Event.key.repeat == 0 && (Event.key.keysym.mod & KMOD_SHIFT) != 0)
@@ -2036,8 +2044,6 @@ namespace Columbus
 			ImGui::EndChild();
 		}
 		ImGui::End();
-
-		ShowDebugConsole(false);
 
 		// While the game is shown: the view gives the game the input when clicked into, and takes it back when left
 		if (bViewingGame)
