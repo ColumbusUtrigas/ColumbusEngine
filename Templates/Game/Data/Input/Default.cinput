@@ -1,0 +1,202 @@
+{
+	"0_type_guid": "6A1C2E5B-7D44-4F0E-9B83-3E2B0C9D51A7",
+	"0_version": 2,
+	"Actions": [
+		{
+			"Bindings": [
+				{
+					"Code": 26,
+					"Component": 1,
+					"Device": "Key",
+					"Scale": 1.0,
+					"bFixed": false
+				},
+				{
+					"Code": 22,
+					"Component": 1,
+					"Device": "Key",
+					"Scale": -1.0,
+					"bFixed": false
+				},
+				{
+					"Code": 7,
+					"Component": 0,
+					"Device": "Key",
+					"Scale": 1.0,
+					"bFixed": false
+				},
+				{
+					"Code": 4,
+					"Component": 0,
+					"Device": "Key",
+					"Scale": -1.0,
+					"bFixed": false
+				},
+				{
+					"Code": 0,
+					"Component": 0,
+					"Device": "PadAxis",
+					"Scale": 1.0,
+					"bFixed": false
+				},
+				{
+					"Code": 1,
+					"Component": 1,
+					"Device": "PadAxis",
+					"Scale": 1.0,
+					"bFixed": false
+				}
+			],
+			"Category": "Camera",
+			"DeadZone": 0.2,
+			"HoldTime": 0.0,
+			"Name": "Fly",
+			"RepeatTime": 0.0
+		},
+		{
+			"Bindings": [
+				{
+					"Code": 8,
+					"Component": 0,
+					"Device": "Key",
+					"Scale": 1.0,
+					"bFixed": false
+				},
+				{
+					"Code": 20,
+					"Component": 0,
+					"Device": "Key",
+					"Scale": -1.0,
+					"bFixed": false
+				},
+				{
+					"Code": 5,
+					"Component": 0,
+					"Device": "PadAxis",
+					"Scale": 1.0,
+					"bFixed": false
+				},
+				{
+					"Code": 4,
+					"Component": 0,
+					"Device": "PadAxis",
+					"Scale": -1.0,
+					"bFixed": false
+				}
+			],
+			"Category": "Camera",
+			"DeadZone": 0.1,
+			"HoldTime": 0.0,
+			"Name": "Rise",
+			"RepeatTime": 0.0
+		},
+		{
+			"Bindings": [
+				{
+					"Code": 225,
+					"Component": 0,
+					"Device": "Key",
+					"Scale": 1.0,
+					"bFixed": false
+				},
+				{
+					"Code": 9,
+					"Component": 0,
+					"Device": "PadButton",
+					"Scale": 1.0,
+					"bFixed": false
+				}
+			],
+			"Category": "Camera",
+			"DeadZone": 0.0,
+			"HoldTime": 0.0,
+			"Name": "Fast",
+			"RepeatTime": 0.0
+		},
+		{
+			"Bindings": [
+				{
+					"Code": 2,
+					"Component": 0,
+					"Device": "PadAxis",
+					"Scale": 120.0,
+					"bFixed": false
+				},
+				{
+					"Code": 3,
+					"Component": 1,
+					"Device": "PadAxis",
+					"Scale": 120.0,
+					"bFixed": false
+				}
+			],
+			"Category": "Camera",
+			"DeadZone": 0.2,
+			"HoldTime": 0.0,
+			"Name": "Look Rate",
+			"RepeatTime": 0.0
+		},
+		{
+			"Bindings": [
+				{
+					"Code": 0,
+					"Component": 0,
+					"Device": "MouseMotion",
+					"Scale": 0.1,
+					"bFixed": false
+				},
+				{
+					"Code": 1,
+					"Component": 1,
+					"Device": "MouseMotion",
+					"Scale": 0.1,
+					"bFixed": false
+				}
+			],
+			"Category": "Camera",
+			"DeadZone": 0.0,
+			"HoldTime": 0.0,
+			"Name": "Mouse Look",
+			"RepeatTime": 0.0
+		},
+		{
+			"Bindings": [
+				{
+					"Code": 1,
+					"Component": 0,
+					"Device": "MouseButton",
+					"Scale": 1.0,
+					"bFixed": false
+				}
+			],
+			"Category": "Mouse",
+			"DeadZone": 0.0,
+			"HoldTime": 0.0,
+			"Name": "Capture Mouse",
+			"RepeatTime": 0.0
+		},
+		{
+			"Bindings": [
+				{
+					"Code": 41,
+					"Component": 0,
+					"Device": "Key",
+					"Scale": 1.0,
+					"bFixed": true
+				},
+				{
+					"Code": 4,
+					"Component": 0,
+					"Device": "PadButton",
+					"Scale": 1.0,
+					"bFixed": false
+				}
+			],
+			"Category": "Mouse",
+			"DeadZone": 0.0,
+			"HoldTime": 0.0,
+			"Name": "Back",
+			"RepeatTime": 0.0
+		}
+	]
+}

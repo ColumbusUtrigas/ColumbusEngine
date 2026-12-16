@@ -3470,6 +3470,8 @@ namespace Columbus
 		};
 		Animation.Destroy = [AnimationDocs](HEditorState&, EngineWorld& World) { AnimationDocs->DestroyAll(World); };
 		RegisterEditorWorkspace(std::move(Animation));
+
+		RegisterInputWorkspace();
 	}
 
 }

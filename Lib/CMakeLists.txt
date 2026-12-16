@@ -18,12 +18,24 @@ add_library(spirv_reflect STATIC ${SPIRV_REFLECT_SRC})
 target_include_directories(spirv_reflect PUBLIC ./SPIRV-Reflect)
 set_target_properties(spirv_reflect PROPERTIES FOLDER "Lib")
 
-########## IMGUI SDL2 VK ##########
+########## SDL3 ##########
+# Built from source (Lib/SDL3, an SDL release without its docs, tests and platform projects), as a
+# static library: windows, events, input devices, haptics and audio.
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+add_subdirectory(SDL3 EXCLUDE_FROM_ALL)
+set_target_properties(SDL3-static PROPERTIES FOLDER "Lib")
+
+########## IMGUI SDL3 VK ##########
 file(GLOB IMGUI_SRC
 	imgui/imgui.h
 	imgui/*.cpp
 	imgui/misc/cpp/*.cpp
-	imgui/backends/imgui_impl_sdl2.cpp
+	imgui/backends/imgui_impl_sdl3.cpp
 	imgui/backends/imgui_impl_vulkan.cpp
 	ImGuizmo/src/ImGuizmo.cpp)
 
@@ -31,10 +43,8 @@ add_library(imgui STATIC ${IMGUI_SRC})
 target_include_directories(imgui PUBLIC imgui)
 set_target_properties(imgui PROPERTIES FOLDER "Lib")
 
-if(LINUX)
-	target_include_directories(imgui PUBLIC /usr/include/SDL2/)
-elseif(WIN32)
-	target_include_directories(imgui PUBLIC SDL2/include)
+target_link_libraries(imgui PUBLIC SDL3::SDL3)
+if(WIN32)
 	target_include_directories(imgui PUBLIC $ENV{VULKAN_SDK}/Include)
 endif()
 

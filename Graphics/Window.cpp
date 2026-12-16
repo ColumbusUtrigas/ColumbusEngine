@@ -1,18 +1,21 @@
 #include "Window.h"
 
 // Third party
-#define SDL_MAIN_HANDLED
-#include <SDL.h>
-#include <SDL_vulkan.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include <System/Log.h>
 
 namespace Columbus
 {
 
 	WindowVulkan::WindowVulkan(InstanceVulkan& Instance, SPtr<DeviceVulkan> Device) : Instance(Instance), Device(Device)
 	{
-		SDL_Init(SDL_INIT_EVERYTHING);
-		Window = SDL_CreateWindow("Columbus Engine (Vulkan)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, Size.X, Size.Y, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
-		SDL_Vulkan_CreateSurface(Window, Instance.instance, &Surface);
+		// Input devices (joysticks, gamepads, haptics, sensors) are the input system's to start
+		if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_EVENTS))
+			Log::Fatal("SDL video: %s", SDL_GetError());
+		Window = SDL_CreateWindow("Columbus Engine (Vulkan)", Size.X, Size.Y, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+		if (Window == nullptr || !SDL_Vulkan_CreateSurface(Window, Instance.instance, nullptr, &Surface))
+			Log::Fatal("Window: %s", SDL_GetError());
 
 		Swapchain = Device->CreateSwapchain(Surface, nullptr);
 

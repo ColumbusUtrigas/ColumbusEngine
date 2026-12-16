@@ -1,151 +1,122 @@
 #include <Audio/AudioPlayer.h>
 #include <System/Log.h>
 #include <Core/Assert.h>
-#include <SDL.h>
+#include <SDL3/SDL.h>
 #include <cstring>
+#include <vector>
 
 namespace Columbus
 {
 
-	static void AudioCallback(void* UserData, Uint8* Stream, int StreamSize)
+	// Fills Size frames from the mixer, at its speed
+	static void MixFrames(AudioMixer* Mixer, Sound::Frame* Data, uint32 Size)
 	{
-		if (UserData != nullptr)
+		const float Speed = Mixer->GetSpeed();
+		if (Speed == 0.0f)
 		{
-			auto Mixer = static_cast<AudioMixer*>(UserData);
-			float Speed = Mixer->GetSpeed();
-
-			if (Speed != 0.0f)
-			{
-				uint32 Size = static_cast<uint32>(StreamSize) / sizeof(Sound::Frame);
-				static Sound::Frame* Frames = new Sound::Frame[Size];
-				Sound::Frame* Data = reinterpret_cast<Sound::Frame*>(Stream);
-
-				if (Speed == 1.0f)
-				{
-					Mixer->Update(Data, Size);
-					return;
-				}
-
-				Mixer->Update(Frames, static_cast<uint32>(Size * Speed));
-
-				const float Step = 1.0f / Speed;
-
-				for (uint32 i = 0; i < Size; i++)
-				{
-					uint32 Left  = static_cast<uint32>(i * Speed);
-					uint32 Right = static_cast<uint32>(i * Speed + 1);
-					float S = fmodf(Step * i, Speed);
-					Data[i].L = int16(Math::Mix(float(Frames[Left].L), float(Frames[Right].L), S));
-					Data[i].R = int16(Math::Mix(float(Frames[Left].R), float(Frames[Right].R), S));
-				}
-
-				return;
-			}
+			memset(Data, 0, Size * sizeof(Sound::Frame));
+			return;
 		}
-		
-		memset(Stream, 0, static_cast<size_t>(StreamSize));
+
+		if (Speed == 1.0f)
+		{
+			Mixer->Update(Data, Size);
+			return;
+		}
+
+		// Resampled: Size * Speed frames from the mixer, and one more to interpolate towards
+		static std::vector<Sound::Frame> Frames;
+		const uint32 Needed = static_cast<uint32>(Size * Speed) + 2;
+		if (Frames.size() < Needed)
+			Frames.resize(Needed);
+		memset(Frames.data(), 0, Needed * sizeof(Sound::Frame));
+		Mixer->Update(Frames.data(), static_cast<uint32>(Size * Speed));
+
+		const float Step = 1.0f / Speed;
+		for (uint32 i = 0; i < Size; i++)
+		{
+			const uint32 Left  = static_cast<uint32>(i * Speed);
+			const uint32 Right = Left + 1;
+			const float S = fmodf(Step * i, Speed);
+			Data[i].L = int16(Math::Mix(float(Frames[Left].L), float(Frames[Right].L), S));
+			Data[i].R = int16(Math::Mix(float(Frames[Left].R), float(Frames[Right].R), S));
+		}
+	}
+
+	// SDL asks for AdditionalAmount more bytes on its audio thread
+	static void SDLCALL AudioStreamCallback(void* UserData, SDL_AudioStream* Stream, int AdditionalAmount, int TotalAmount)
+	{
+		const uint32 Size = static_cast<uint32>(AdditionalAmount > 0 ? AdditionalAmount : 0) / sizeof(Sound::Frame);
+		if (Size == 0)
+			return;
+
+		static std::vector<Sound::Frame> Buffer;
+		if (Buffer.size() < Size)
+			Buffer.resize(Size);
+		MixFrames(static_cast<AudioMixer*>(UserData), Buffer.data(), Size);
+		SDL_PutAudioStreamData(Stream, Buffer.data(), static_cast<int>(Size * sizeof(Sound::Frame)));
 	}
 
 	AudioPlayer::AudioPlayer(uint16 Channels, uint32 Frequency, AudioMixer* Mixer)
 	{
 		Log::Initialization("Audio system initialization");
-		COLUMBUS_ASSERT_MESSAGE(Channels >= 1, "AudioPlayer::AudioPlayer(): Invalid channels count")
+		COLUMBUS_ASSERT_MESSAGE(Channels == 2, "AudioPlayer::AudioPlayer(): the mixer gives stereo frames")
 		COLUMBUS_ASSERT_MESSAGE(Frequency > 0, "AudioPlayer::AudioPlayer(): Invalid frequency")
 		COLUMBUS_ASSERT_MESSAGE(Mixer, "AudioPlayer::AudioPlayer(): Invalid mixer")
 
-		SDL_AudioSpec Spec;
-
-		Spec.freq = static_cast<int>(Frequency);
-		Spec.format = AUDIO_S16;
-		Spec.channels = static_cast<Uint8>(Channels);
-		Spec.userdata = Mixer;
-		Spec.callback = AudioCallback;
-
-		if (Spec.freq <= 11025)
+		// About 23 ms at 44.1 kHz, as before
+		SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "1024");
+		if (!SDL_InitSubSystem(SDL_INIT_AUDIO))
 		{
-			Spec.samples = 256;
-		}
-		else if (Spec.freq <= 22050)
-		{
-			Spec.samples = 512;
-		}
-		else if (Spec.freq <= 44100)
-		{
-			Spec.samples = 1024;
-		}
-		else
-		{
-			Spec.samples = 2048;
+			Log::Error("Audio: %s", SDL_GetError());
+			return;
 		}
 
-		if (SDL_OpenAudio(&Spec, nullptr) < 0)
+		const SDL_AudioSpec Spec{ SDL_AUDIO_S16, static_cast<int>(Channels), static_cast<int>(Frequency) };
+		Stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &Spec, AudioStreamCallback, Mixer);
+		if (Stream == nullptr)
 		{
-			Log::Error("%s\n", SDL_GetError());
-			COLUMBUS_ASSERT_MESSAGE(0, "AudioPlayer::AudioPlayer(): Couldn't initialize audio stream")
+			Log::Error("Audio: no playback device could be opened: %s", SDL_GetError());
+			return;
 		}
 
-		int AudioDriversCount = SDL_GetNumAudioDrivers();
-		int AudioPlaybackDevicesCount = SDL_GetNumAudioDevices(0);
-		int AudioRecordingDevicesCount = SDL_GetNumAudioDevices(1);
-
-		if (AudioDriversCount == 0)
-		{
-			COLUMBUS_ASSERT_MESSAGE(0, "Couldn't find audio driver")
-		}
-
-		if (AudioPlaybackDevicesCount == 0)
-		{
-			COLUMBUS_ASSERT_MESSAGE(0, "Couldn't find audio playback device")
-		}
-
-		if (AudioRecordingDevicesCount == 0)
-		{
-			Log::Error("Couldn't find audio recording device");
-		}
-
+		const int AudioDriversCount = SDL_GetNumAudioDrivers();
 		Log::Initialization("Audio drivers count: %i", AudioDriversCount);
-
 		for (int i = 0; i < AudioDriversCount; i++)
-		{
 			Log::Initialization("Audio driver (%i): %s", i + 1, SDL_GetAudioDriver(i));
-		}
-
 		Log::Initialization("Current audio driver: %s", SDL_GetCurrentAudioDriver());
-		Log::Initialization("Audio playback devices count: %i", AudioPlaybackDevicesCount);
 
-		for (int i = 0; i < AudioPlaybackDevicesCount; i++)
+		int PlaybackCount = 0;
+		if (SDL_AudioDeviceID* Devices = SDL_GetAudioPlaybackDevices(&PlaybackCount))
 		{
-			const char* Name = SDL_GetAudioDeviceName(i, 0);
-			Log::Initialization("Audio playback device name (%i): %s", i + 1, Name != nullptr ? Name : "");
+			Log::Initialization("Audio playback devices count: %i", PlaybackCount);
+			for (int i = 0; i < PlaybackCount; i++)
+			{
+				const char* Name = SDL_GetAudioDeviceName(Devices[i]);
+				Log::Initialization("Audio playback device name (%i): %s", i + 1, Name != nullptr ? Name : "");
+			}
+			SDL_free(Devices);
 		}
 
-		Log::Initialization("Audio recording devices count: %i", AudioRecordingDevicesCount);
-
-		for (int i = 0; i < AudioRecordingDevicesCount; i++)
-		{
-			const char* Name = SDL_GetAudioDeviceName(i, 1);
-			Log::Initialization("Audio recording device name (%i): %s", i + 1, Name != nullptr ? Name : "");
-		}
-
-		Log::Initialization("Audio system initialized\n");
+		Log::Initialization("Audio system initialized");
 	}
 
 	void AudioPlayer::Play()
 	{
-		SDL_PauseAudio(0);
+		if (Stream != nullptr)
+			SDL_ResumeAudioStreamDevice(Stream);
 	}
 
 	void AudioPlayer::Stop()
 	{
-		SDL_PauseAudio(1);
+		if (Stream != nullptr)
+			SDL_PauseAudioStreamDevice(Stream);
 	}
 
 	AudioPlayer::~AudioPlayer()
 	{
-		SDL_PauseAudio(1);
-		SDL_CloseAudio();
+		if (Stream != nullptr)
+			SDL_DestroyAudioStream(Stream); // also closes the device, after its callback returns
 	}
 
 }
-
-

@@ -117,6 +117,10 @@
 #define ICON_COMPONENT      "\xee\x81\xac"
 #define ICON_TERMINAL       "\xee\x81\xad"
 #define ICON_ZAP            "\xee\x81\xae"
+#define ICON_GAMEPAD        "\xee\x81\xaf"
+#define ICON_MOUSE          "\xee\x81\xb0"
+#define ICON_VIBRATE        "\xee\x81\xb1"
+#define ICON_WHEEL          "\xee\x81\xb2"
 
 namespace Columbus::UIIcons
 {
@@ -235,6 +239,10 @@ namespace Columbus::UIIcons
 		"component",
 		"terminal",
 		"zap",
+		"gamepad-2",
+		"mouse",
+		"vibrate",
+		"steering-wheel",
 	};
 
 }

@@ -34,8 +34,22 @@ static void Reflection_SerialiseFieldJson(char* Object, const Reflection::Field&
 		COLUMBUS_ASSERT(false && "Blob fields are not supported by JSON serialisation");
 		break;
 	case Reflection::FieldType::Enum:
-		json[Field.Name] = *(int*)FieldData;
+	{
+		// By name ("Linear" of EAnimInterpolation::Linear); the number when the value has none
+		const int Value = *(int*)FieldData;
+		const Reflection::EnumField* EnumValue = Field.Enum != nullptr ? Field.Enum->FindFieldByValue(Value) : nullptr;
+		if (EnumValue != nullptr)
+		{
+			const std::string_view Name = EnumValue->Name;
+			const size_t Scope = Name.rfind("::");
+			json[Field.Name] = std::string(Scope == std::string_view::npos ? Name : Name.substr(Scope + 2));
+		}
+		else
+		{
+			json[Field.Name] = Value;
+		}
 		break;
+	}
 	case Reflection::FieldType::Struct:
 	{
 		auto& sjson = json[Field.Name];
@@ -136,8 +150,30 @@ static void Reflection_DeserialiseFieldInternalJson(char* FieldData, const Refle
 		break;
 	}
 	case Reflection::FieldType::Enum:
-		*(int*)FieldData = json;
+	{
+		// A name, or a number as files before names had
+		if (!json.is_string())
+		{
+			*(int*)FieldData = json;
+			break;
+		}
+		const std::string Name = json;
+		bool bFound = false;
+		for (const Reflection::EnumField& EnumValue : Field.Enum != nullptr ? Field.Enum->Fields : std::vector<Reflection::EnumField>{})
+		{
+			const std::string_view Full = EnumValue.Name;
+			const size_t Scope = Full.rfind("::");
+			if ((Scope == std::string_view::npos ? Full : Full.substr(Scope + 2)) == Name)
+			{
+				*(int*)FieldData = EnumValue.Value;
+				bFound = true;
+				break;
+			}
+		}
+		if (!bFound)
+			Log::Error("Enum field %s has no value %s", Field.Name, Name.c_str());
 		break;
+	}
 	case Reflection::FieldType::Struct:
 	{
 		auto& sjson = json;

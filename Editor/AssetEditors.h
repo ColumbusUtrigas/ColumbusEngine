@@ -215,4 +215,7 @@ namespace Columbus
 	// Audio, Textures, Meshes, Materials, Particles and Animation workspaces, each owning its documents.
 	void RegisterAssetEditorWorkspaces();
 
+	// The Input workspace (InputWorkspace.cpp): the project's input maps, and the devices.
+	void RegisterInputWorkspace();
+
 }

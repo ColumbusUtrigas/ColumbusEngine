@@ -41,10 +41,7 @@ function(target_include_engine_directories TO_TARGET)
     target_include_directories(${TO_TARGET} PUBLIC ./Lib/bullet3/src)
     target_include_directories(${TO_TARGET} PUBLIC ./Lib/GLM)
 
-    if(LINUX)
-        target_include_directories(${TO_TARGET} PUBLIC /usr/include/SDL2/)
-    elseif(WIN32)
-        target_include_directories(${TO_TARGET} PUBLIC ./Lib/SDL2/include)
+    if(WIN32)
         target_include_directories(${TO_TARGET} PUBLIC ./Lib/LibTIFF/Include)
         target_include_directories(${TO_TARGET} PUBLIC ./Lib/WinPixEventRuntime/Include)
 
@@ -70,6 +67,7 @@ add_dir_to_target_recurse(${TARGET} Graphics/RenderPasses)
 add_dir_to_target(${TARGET} Graphics/Core)
 
 add_dir_to_target(${TARGET} Game)
+add_dir_to_target(${TARGET} Input)
 add_dir_to_target(${TARGET} Math)
 add_dir_to_target(${TARGET} Physics)
 add_dir_to_target(${TARGET} Profiling)
@@ -89,21 +87,21 @@ if (LINUX)
 	# target_compile_options(${TARGET} PUBLIC -fsanitize=address)
 	# target_link_libraries(${TARGET} asan)
 
-	target_link_libraries(${TARGET} SDL2 SDL2main png tiff jpeg
+	target_link_libraries(${TARGET} png tiff jpeg
 		${BULLET_LIB} pthread zstd vulkan)
 	target_link_libraries(${TARGET} unwind dw)
 elseif(WIN32)
 	target_link_directories(${TARGET} PUBLIC
-		./Lib/SDL2/lib/x64
 		./Lib/ZSTD/lib
 		./Lib/LibTIFF/lib/x64
 		./Lib/WinPixEVentRuntime/bin/x64
 		$ENV{VULKAN_SDK}/Lib
 	)
-	target_link_libraries(${TARGET} SDL2 zstd tiff bullet WinPixEventRuntime)
+	target_link_libraries(${TARGET} zstd tiff bullet WinPixEventRuntime)
 	target_link_libraries(${TARGET} vulkan-1)
 endif()
 
+target_link_libraries(${TARGET} SDL3::SDL3) # public: games and the editor use its headers
 target_link_libraries(${TARGET} bc7enc)
 target_link_libraries(${TARGET} CMP_Compressonator)
 target_link_libraries(${TARGET} nfd)
@@ -156,12 +154,13 @@ add_executable(EngineTests EXCLUDE_FROM_ALL
     Tests/RenderingTests.cpp
     Tests/RenderGraphTests.cpp
     Tests/EditorTests.cpp
+    Tests/InputTests.cpp
 )
 target_link_libraries(EngineTests PRIVATE ColumbusEditor)
 target_include_engine_directories(EngineTests)
 set_target_properties(EngineTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES FOLDER "Engine/Tests")
 
-set(ENGINE_TEST_CPU_SUITES Core Rendering Editor)
+set(ENGINE_TEST_CPU_SUITES Core Rendering Editor Input)
 set(ENGINE_TEST_GPU_SUITES World RenderGraph EditorWorld)
 foreach(Suite IN LISTS ENGINE_TEST_CPU_SUITES ENGINE_TEST_GPU_SUITES)
     add_test(NAME Engine.${Suite} COMMAND EngineTests --suite ${Suite} WORKING_DIRECTORY $<TARGET_FILE_DIR:EngineTests>)

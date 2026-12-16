@@ -15,7 +15,9 @@ namespace Columbus { struct HLevel; }
 // See Game/Game.h in the engine for the frame order and the hosts.
 //
 // This one is a fly camera to start from: WASD (Q/E down and up, Shift faster) and the mouse look
-// around. A click takes the mouse, Esc frees it, Esc again quits (or stops playing in the editor).
+// around, or a gamepad's sticks and triggers. A click takes the mouse, Esc frees it, Esc again quits
+// (or stops playing in the editor). The keys are in Data/Input/Default.cinput: the editor's Input
+// workspace edits them.
 // ` opens the console (in the editor: the Log panel's line), where "speed" is this game's own command.
 class @NAME@ : public Columbus::Game
 {
@@ -24,7 +26,6 @@ public:
 	~@NAME@() override;
 
 	void Start(const Columbus::HGameStart& Options) override;
-	void ProcessEvent(const SDL_Event& Event) override;
 	void Tick(float DeltaTime) override;
 	Columbus::HGameView GetView() override;
 	void DrawUI() override;

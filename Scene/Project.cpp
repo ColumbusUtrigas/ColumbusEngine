@@ -97,6 +97,14 @@ namespace Columbus
 			Project->ProjectName = json.value("ProjectName", std::string("Project"));
 			Project->StartLevelIndex = json.value("StartLevelIndex", -1);
 			Project->StartLevel = json.value("StartLevel", std::string());
+			if (json.contains("InputMaps") && json["InputMaps"].is_array())
+			{
+				for (const auto& Element : json["InputMaps"])
+				{
+					if (Element.is_string())
+						Project->InputMaps.push_back(Element.get<std::string>());
+				}
+			}
 
 			for (auto& Element : json["Levels"].array())
 			{
@@ -123,6 +131,8 @@ namespace Columbus
 		json["StartLevelIndex"] = Project->StartLevelIndex;
 		if (!Project->StartLevel.empty())
 			json["StartLevel"] = Project->StartLevel;
+		if (!Project->InputMaps.empty())
+			json["InputMaps"] = Project->InputMaps;
 
 		for (int i = 0; i < (int)Project->Levels.size(); i++)
 		{

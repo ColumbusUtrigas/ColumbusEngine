@@ -1,3 +1,4 @@
+#include "Input/Input.h"
 #include "Editor/EditorPanels.h"
 #include "Editor/LevelEditor.h"
 
@@ -68,6 +69,11 @@ namespace Columbus
 			return Reflection::FindStruct<HLevel>();
 		}
 
+		static const Reflection::Struct* GetInputMapAssetStruct()
+		{
+			return Reflection::FindStruct<HInputMap>();
+		}
+
 		static const Reflection::Struct* GetMaterialAssetStruct()
 		{
 			return Reflection::FindStruct<Material>();
@@ -98,6 +104,7 @@ namespace Columbus
 			{ ".cas",  EAssetSourceImportKind::Texture, nullptr,                true,  false },
 			{ ".mat",  EAssetSourceImportKind::Level,   GetMaterialAssetStruct, true,  false },
 			{ ".par",  EAssetSourceImportKind::Level,   GetParticleAssetStruct, true,  false },
+			{ ".cinput", EAssetSourceImportKind::Level, GetInputMapAssetStruct, true,  false },
 			{ ".cskel", EAssetSourceImportKind::Level,  GetSkeletonAssetStruct, true,  false },
 			{ ".canim", EAssetSourceImportKind::Level,  GetAnimClipAssetStruct, true,  false },
 			{ ".dds",  EAssetSourceImportKind::Texture, nullptr,                false, true  },

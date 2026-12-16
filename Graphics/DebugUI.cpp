@@ -9,7 +9,7 @@
 #include <Lib/imgui/imgui.h>
 #include <Lib/imgui/imgui_internal.h>
 #include <Lib/imgui/backends/imgui_impl_vulkan.h>
-#include <Lib/imgui/backends/imgui_impl_sdl2.h>
+#include <Lib/imgui/backends/imgui_impl_sdl3.h>
 #include <Lib/implot/implot.h>
 #include <Lib/ImGuizmo/src/ImGuizmo.h>
 
@@ -645,7 +645,7 @@ namespace Columbus::DebugUI
 		ApplyTheme();
 		SetupFonts();
 
-		ImGui_ImplSDL2_InitForVulkan(Window->Window);
+		ImGui_ImplSDL3_InitForVulkan(Window->Window);
 		SetupImguiForContext(Ctx);
 
 		return Ctx;
@@ -659,13 +659,13 @@ namespace Columbus::DebugUI
 		io.DisplaySize = { (float)Ctx->Window->Size.X, (float)Ctx->Window->Size.Y };
 
 		ImGui_ImplVulkan_NewFrame();
-		ImGui_ImplSDL2_NewFrame();
+		ImGui_ImplSDL3_NewFrame();
 		ImGui::NewFrame();
 	}
 
 	void ProcessInputSDL(Context* Ctx, SDL_Event* Event)
 	{
-		ImGui_ImplSDL2_ProcessEvent(Event);
+		ImGui_ImplSDL3_ProcessEvent(Event);
 	}
 
 	RenderResult Render(Context* Ctx, VkSemaphore WaitSemaphore)
@@ -885,7 +885,7 @@ namespace Columbus::DebugUI
 		ClearImguiTextureBindings();
 		GDebugUIDevice.reset();
 		ImGui_ImplVulkan_Shutdown();
-		ImGui_ImplSDL2_Shutdown();
+		ImGui_ImplSDL3_Shutdown();
 
 		if (ImPlot::GetCurrentContext() != nullptr)
 		{

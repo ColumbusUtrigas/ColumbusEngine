@@ -7,7 +7,7 @@
 	#include <windows.h>
 	#define MESSAGE_BOX(message) MessageBox(NULL, message, "Fatal Error", MB_APPLMODAL | MB_ICONERROR | MB_OK);
 #else
-	#include <SDL.h>
+	#include <SDL3/SDL.h>
 	#define MESSAGE_BOX(message) \
 		SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, \
 			"Fatal Error", \

@@ -9,8 +9,7 @@
 #include <cstring>
 #include <random>
 
-#define SDL_MAIN_HANDLED
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 namespace Columbus::Testing
 {
@@ -237,7 +236,6 @@ int main(int argc, char** argv)
 	Testing::GExecutableDirectory = std::filesystem::absolute(argv[0]).parent_path();
 	std::filesystem::current_path(Testing::GExecutableDirectory);
 
-	SDL_SetMainReady();
 	InitializeEngine(argc, argv);
 	return Testing::Run(argc, argv);
 }

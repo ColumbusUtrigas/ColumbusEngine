@@ -103,7 +103,7 @@ namespace Columbus
 		ShortcutAlt   = 1 << 2,
 	};
 
-	// A key (SDL_Keycode, such as SDLK_z) with exactly these modifiers.
+	// A key (SDL_Keycode, such as SDLK_Z) with exactly these modifiers.
 	struct HEditorShortcut
 	{
 		i32 Key = 0;

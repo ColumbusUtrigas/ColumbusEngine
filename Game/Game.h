@@ -11,14 +11,18 @@
 //   the editor      - Play In Editor runs the same Game in the editor's world and viewport.
 //   your own loop   - an application can use the engine as a library: construct the Game itself and
 //                     call UpdateGameFrame / ApplyGameView, or not use Game at all. Automated
-//                     playthroughs are such a host: fixed delta time, events fed to ProcessEvent.
+//                     playthroughs are such a host: fixed delta time, keys fed to Input as SDL events.
 //
 // One play session is one Game object: constructed when play starts, Start() called once, destroyed
 // when play stops. The world outlives it, so the destructor must undo what the game added to the
 // world (UI images, rigidbodies, globals). Hosts wait for the GPU to be idle before destroying it.
 //
+// Input is polled: the host updates Input (Input/Input.h) before Tick, and the game reads its actions
+// there, Input.Triggered("Jump"). Without the input (console, paused, editor) everything reads as
+// nothing.
+//
 // A frame, in every host (see UpdateGameFrame):
-//   ProcessEvent for each event the host gives the game
+//   Input.Update
 //   Tick -> World.Update -> PostPhysics -> World.UpdateTransforms / PostUpdate
 //   GetView -> camera and audio listener
 //   DrawUI, then the world is rendered with the UI over it
@@ -27,6 +31,7 @@
 // made anywhere else (Tick, a Thing's OnTick) are debug windows: in the standalone game they share
 // the same screen; in the editor they become editor windows.
 
+#include <Input/Input.h>
 #include <Math/Vector2.h>
 #include <Math/Vector3.h>
 
@@ -34,8 +39,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-
-union SDL_Event;
 
 namespace Columbus
 {
@@ -72,9 +75,9 @@ namespace Columbus
 		// The size of what the game is shown in: the window, or the editor viewport.
 		virtual iVector2 GetViewSize() const = 0;
 
-		// Whether input is the game's now: the standalone window has the keyboard focus; in the editor,
-		// the viewport is playing and has not been left. Events come only then; polled input
-		// (SDL_GetKeyboardState, joysticks) should be ignored otherwise.
+		// Whether input is the game's now: the standalone window has the keyboard focus and the console
+		// is closed; in the editor, the viewport is playing and has not been left. Input's actions read
+		// nothing otherwise.
 		virtual bool HasInputFocus() const = 0;
 	};
 
@@ -90,16 +93,13 @@ namespace Columbus
 	class Game
 	{
 	public:
-		Game(EngineWorld& World, IGameHost& Host) : World(World), Host(Host) {}
+		Game(EngineWorld& World, IGameHost& Host) : World(World), Host(Host), Input(GetInput()) {}
 		virtual ~Game() = default;
 
 		Game(const Game&) = delete;
 		Game& operator=(const Game&) = delete;
 
 		virtual void Start(const HGameStart& Options) {}
-
-		// Each event the host routes to the game: all of them standalone, only those for the viewport in the editor.
-		virtual void ProcessEvent(const SDL_Event& Event) {}
 
 		// Before the world updates: input, game logic, everything physics should see this frame.
 		virtual void Tick(float DeltaTime) {}
@@ -115,6 +115,7 @@ namespace Columbus
 	public:
 		EngineWorld& World;
 		IGameHost& Host;
+		HInput& Input; // the player's actions and devices
 	};
 
 	using GameFactory = std::function<std::unique_ptr<Game>(EngineWorld& World, IGameHost& Host)>;

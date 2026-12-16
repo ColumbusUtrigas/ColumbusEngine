@@ -13,14 +13,14 @@
 #include "Graphics/DebugUI.h"
 #include "Common/Image/Image.h"
 
-#define SDL_MAIN_HANDLED
-#include <SDL.h>
-#include <SDL_vulkan.h>
+#include "Input/Input.h"
+
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <SDL_syswm.h>
 #include <dwmapi.h>
 #endif
 
@@ -154,7 +154,7 @@ namespace Columbus
 
 		HEditorAction Console;
 		Console.Name = "Focus Console";
-		Console.Shortcuts = { HEditorShortcut{ SDLK_BACKQUOTE, 0 } };
+		Console.Shortcuts = { HEditorShortcut{ SDLK_GRAVE, 0 } };
 		Console.Execute = [](HEditorState&, EngineWorld&) { FocusEditorConsole(); };
 		RegisterEditorAction(std::move(Console));
 
@@ -224,14 +224,14 @@ namespace Columbus
 	// when it cannot run now, so that the key does not reach a lower-priority action.
 	static bool RunActionShortcut(std::vector<HEditorAction>& Actions, HEditorState& Editor, EngineWorld& World, const SDL_KeyboardEvent& Key, bool bTextInput)
 	{
-		const u16 Mods = Key.keysym.mod;
-		const u8 Pressed = ((Mods & KMOD_CTRL) ? ShortcutCtrl : 0) | ((Mods & KMOD_SHIFT) ? ShortcutShift : 0) | ((Mods & KMOD_ALT) ? ShortcutAlt : 0);
+		const u16 Mods = Key.mod;
+		const u8 Pressed = ((Mods & SDL_KMOD_CTRL) ? ShortcutCtrl : 0) | ((Mods & SDL_KMOD_SHIFT) ? ShortcutShift : 0) | ((Mods & SDL_KMOD_ALT) ? ShortcutAlt : 0);
 
 		for (HEditorAction& Action : Actions)
 		{
 			const bool bBound = std::any_of(Action.Shortcuts.begin(), Action.Shortcuts.end(), [&](const HEditorShortcut& Shortcut)
 			{
-				return Shortcut.Key == (i32)Key.keysym.sym && Shortcut.Modifiers == Pressed;
+				return Shortcut.Key == (i32)Key.key && Shortcut.Modifiers == Pressed;
 			});
 			if (!bBound || (bTextInput && !Action.bAllowInTextInput))
 				continue;
@@ -251,7 +251,7 @@ namespace Columbus
 	// for actions that allow them; a modal window (such as the unsaved changes prompt) takes every key.
 	static bool RunEditorShortcut(HEditorState& Editor, EngineWorld& World, const SDL_Event& Event)
 	{
-		if (Event.type != SDL_KEYDOWN || ImGui::GetTopMostPopupModal() != nullptr || Editor.bGameHasInput)
+		if (Event.type != SDL_EVENT_KEY_DOWN || ImGui::GetTopMostPopupModal() != nullptr || Editor.bGameHasInput)
 			return false;
 
 		const bool bTextInput = ImGui::GetIO().WantTextInput;
@@ -504,18 +504,17 @@ namespace Columbus
 #endif
 			SDL_SetWindowTitle(Window, "Columbus Editor");
 			SDL_SetWindowMinimumSize(Window, 720, 480);
-			if (SDL_SetWindowHitTest(Window, HitTestWindow, &Frame) == 0)
+			if (SDL_SetWindowHitTest(Window, HitTestWindow, &Frame))
 			{
 #ifdef _WIN32
-				SDL_SysWMinfo Info{};
-				SDL_VERSION(&Info.version);
-				if (!SDL_GetWindowWMInfo(Window, &Info) || !SetPropW(Info.info.win.window, WindowFrameProperty, &Frame))
+				const HWND NativeWindow = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(Window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+				if (NativeWindow == nullptr || !SetPropW(NativeWindow, WindowFrameProperty, &Frame))
 				{
 					SDL_SetWindowHitTest(Window, nullptr, nullptr);
 					Log::Warning("Could not initialise the native editor frame.");
 					return;
 				}
-				Frame.NativeWindow = Info.info.win.window;
+				Frame.NativeWindow = NativeWindow;
 				Frame.OriginalWindowProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(Frame.NativeWindow, GWLP_WNDPROC));
 				if (!SetWindowLongPtrW(Frame.NativeWindow, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(WindowFrameProc)))
 				{
@@ -526,7 +525,7 @@ namespace Columbus
 					return;
 				}
 #endif
-				SDL_SetWindowBordered(Window, SDL_FALSE);
+				SDL_SetWindowBordered(Window, false);
 #ifdef _WIN32
 				// DWM needs normal top-level frame styles to supply rounding and a shadow.
 				const LONG_PTR Style = GetWindowLongPtrW(Frame.NativeWindow, GWL_STYLE);
@@ -1290,6 +1289,7 @@ namespace Columbus
 
 		DebugUI::Context* UiContext = DebugUI::Create(&Window);
 		Editor.Window = &Window;
+		GetInput().Init(); // game controllers: the Input workspace's devices, and Play
 
 		bool bRunning = true;
 
@@ -1328,20 +1328,21 @@ namespace Columbus
 				while (SDL_PollEvent(&event))
 				{
 					DebugUI::ProcessInputSDL(UiContext, &event);
+					GetInput().ProcessEvent(event);
 
 					const auto CloseEditor = [&bRunning](HEditorState&, EngineWorld&) { bRunning = false; };
-					if (event.type == SDL_QUIT)
+					if (event.type == SDL_EVENT_QUIT)
 					{
 						ConfirmUnsavedChanges(Editor, World, -1, CloseEditor);
 					}
 
-					if (event.type == SDL_WINDOWEVENT && event.window.windowID == SDL_GetWindowID(Window.Window))
+					if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST && event.window.windowID == SDL_GetWindowID(Window.Window))
 					{
-						if (event.window.event == SDL_WINDOWEVENT_CLOSE)
+						if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
 							ConfirmUnsavedChanges(Editor, World, -1, CloseEditor);
-						if (event.window.event == SDL_WINDOWEVENT_SIZE_CHANGED
-							|| event.window.event == SDL_WINDOWEVENT_RESTORED
-							|| event.window.event == SDL_WINDOWEVENT_MAXIMIZED)
+						if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+							|| event.type == SDL_EVENT_WINDOW_RESTORED
+							|| event.type == SDL_EVENT_WINDOW_MAXIMIZED)
 							bWindowSizeChanged = true;
 					}
 
@@ -1349,7 +1350,7 @@ namespace Columbus
 					if (HEditorWorkspace& Active = GWorkspaces[Editor.ActiveWorkspace]; Active.ProcessEvent && !bShortcutTaken)
 						Active.ProcessEvent(Editor, World, event);
 
-					if (event.type == SDL_MOUSEMOTION) {
+					if (event.type == SDL_EVENT_MOUSE_MOTION) {
 						Editor.MouseMotion.X += event.motion.xrel;
 						Editor.MouseMotion.Y += event.motion.yrel;
 						if (Editor.bLeftMouseDown)
@@ -1358,7 +1359,7 @@ namespace Columbus
 						}
 					}
 
-					if (event.type == SDL_MOUSEBUTTONDOWN) {
+					if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
 						if (event.button.button == SDL_BUTTON_LEFT) {
 							Editor.LeftClicked = true;
 							Editor.bLeftMouseDown = true;
@@ -1366,7 +1367,7 @@ namespace Columbus
 						}
 					}
 
-					if (event.type == SDL_MOUSEBUTTONUP) {
+					if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
 						if (event.button.button == SDL_BUTTON_LEFT) {
 							Editor.LeftReleased = true;
 							Editor.bLeftMouseDown = false;
@@ -1401,6 +1402,10 @@ namespace Columbus
 			{
 				Editor.DeltaTime = DeltaTime;
 				Editor.EditorTime += DeltaTime;
+
+				// The game's input: keys read as released unless Play has the input (as of the last frame)
+				GetInput().SetFocus(Editor.bGameHasInput);
+				GetInput().Update(DeltaTime);
 
 				bool bWorldUpdated = false;
 				for (HEditorWorkspace& Workspace : GWorkspaces)
@@ -1465,6 +1470,7 @@ namespace Columbus
 						ShowLoadedAssets(&Editor.bShowLoadedAssets);
 					if (Editor.bShowStats)
 						ShowDebugStats(&Editor.bShowStats);
+					GetInput().DrawDebugWindow();
 					if (Editor.bShowRenderGraphViz)
 						ShowRenderGraphVisualiser(renderGraph, &Editor.bShowRenderGraphViz);
 					EditorUI::DrawKeyboardShortcutsWindow(Editor);
@@ -1506,6 +1512,7 @@ namespace Columbus
 		}
 		// Workspace callbacks own GPU state: release it before the device.
 		GWorkspaces.clear();
+		GetInput().Shutdown();
 		}
 
 		device.reset();

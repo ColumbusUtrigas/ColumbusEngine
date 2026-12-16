@@ -6,7 +6,6 @@
 
 #include <cstdlib>
 
-#include <SDL.h>
 #include <Lib/imgui/imgui.h>
 
 using namespace Columbus;
@@ -38,44 +37,33 @@ void @NAME@::Start(const HGameStart& Options)
 	Host.SetMouseCaptured(true);
 }
 
-void @NAME@::ProcessEvent(const SDL_Event& Event)
+void @NAME@::Tick(float DeltaTime)
 {
-	if (Event.type == SDL_KEYDOWN && Event.key.keysym.sym == SDLK_ESCAPE && Event.key.repeat == 0)
+	// Actions of Data/Input/Default.cinput. They read nothing while the game does not have the input
+	// (the console is open, or the editor has it).
+
+	// The mouse looks while the game has it: a click takes it, Esc frees it, Esc again quits
+	if (Input.Triggered("Back"))
 	{
 		if (Host.IsMouseCaptured())
 			Host.SetMouseCaptured(false);
 		else
 			Host.RequestQuit();
 	}
-
-	if (Event.type == SDL_MOUSEBUTTONDOWN && Event.button.button == SDL_BUTTON_LEFT && !Host.IsMouseCaptured())
+	if (Input.Triggered("Capture Mouse") && !Host.IsMouseCaptured())
 		Host.SetMouseCaptured(true);
 
-	if (Event.type == SDL_MOUSEMOTION && Host.IsMouseCaptured())
-	{
-		View.Rot.X = Math::Clamp(View.Rot.X + Event.motion.yrel * 0.1f, -89.0f, 89.0f);
-		View.Rot.Y -= Event.motion.xrel * 0.1f;
-	}
-}
-
-void @NAME@::Tick(float DeltaTime)
-{
+	// Degrees: the mouse's this frame, the stick's per second. Up and right are positive.
+	Vector2 Look = Input.Vector("Look Rate") * DeltaTime;
+	if (Host.IsMouseCaptured())
+		Look += Input.Vector("Mouse Look");
+	View.Rot.X = Math::Clamp(View.Rot.X - Look.Y, -89.0f, 89.0f);
+	View.Rot.Y -= Look.X;
 	View.Update();
 
-	// Polled input is the game's only while it has the input (the editor's viewport may not)
-	if (!Host.HasInputFocus())
-		return;
-
-	const Uint8* Keys = SDL_GetKeyboardState(nullptr);
-	Vector3 Move(0.0f);
-	if (Keys[SDL_SCANCODE_W]) Move += View.Direction();
-	if (Keys[SDL_SCANCODE_S]) Move -= View.Direction();
-	if (Keys[SDL_SCANCODE_D]) Move += View.Right();
-	if (Keys[SDL_SCANCODE_A]) Move -= View.Right();
-	if (Keys[SDL_SCANCODE_E]) Move += Vector3(0.0f, 1.0f, 0.0f);
-	if (Keys[SDL_SCANCODE_Q]) Move -= Vector3(0.0f, 1.0f, 0.0f);
-
-	const float Speed = Keys[SDL_SCANCODE_LSHIFT] ? MoveSpeed * 3.0f : MoveSpeed;
+	const Vector2 Fly = Input.Vector("Fly"); // right, forward
+	const Vector3 Move = View.Right() * Fly.X + View.Direction() * Fly.Y + Vector3(0.0f, 1.0f, 0.0f) * Input.Axis("Rise");
+	const float Speed = Input.Down("Fast") ? MoveSpeed * 3.0f : MoveSpeed;
 	View.Pos += Move * Speed * DeltaTime;
 }
 

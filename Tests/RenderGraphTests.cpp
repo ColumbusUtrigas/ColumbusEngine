@@ -10,9 +10,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#define SDL_MAIN_HANDLED
-#include <SDL.h>
-#include <SDL_vulkan.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
 
 using namespace Columbus;
 
@@ -229,13 +228,12 @@ static void TestGraph(const SPtr<DeviceVulkan>& Device)
 // Optional desktop test: keep the default suite usable without a window system.
 static void TestSwapchain(const SPtr<DeviceVulkan>& Device, InstanceVulkan& Instance)
 {
-	SDL_SetMainReady();
-	REQUIRE_MSG(SDL_Init(SDL_INIT_VIDEO) == 0, "SDL video initialization");
-	SDL_Window* Window = SDL_CreateWindow("Texture view test", 0, 0, 64, 48, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
+	REQUIRE_MSG(SDL_InitSubSystem(SDL_INIT_VIDEO), "SDL video initialization");
+	SDL_Window* Window = SDL_CreateWindow("Texture view test", 64, 48, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
 	REQUIRE_MSG(Window != nullptr, "hidden swapchain test window");
 
 	VkSurfaceKHR Surface = VK_NULL_HANDLE;
-	REQUIRE_MSG(SDL_Vulkan_CreateSurface(Window, Instance.instance, &Surface) == SDL_TRUE, "swapchain test surface");
+	REQUIRE_MSG(SDL_Vulkan_CreateSurface(Window, Instance.instance, nullptr, &Surface), "swapchain test surface");
 	SwapchainVulkan* Swapchain = Device->CreateSwapchain(Surface, nullptr);
 	VkSemaphore Acquired = Device->CreateSemaphore();
 	VkSemaphore Finished = Device->CreateSemaphore();

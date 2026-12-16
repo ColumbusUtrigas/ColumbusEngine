@@ -15,7 +15,8 @@
 #include "Graphics/RenderPasses/RenderPasses.h"
 #include "Audio/AudioListener.h"
 
-#include <SDL.h>
+#include "Input/Input.h"
+#include <SDL3/SDL.h>
 
 #include "Lib/imgui/imgui_internal.h"
 #include "Lib/imgui/misc/cpp/imgui_stdlib.h"
@@ -747,6 +748,8 @@ namespace Columbus
 		Play->Host = std::make_unique<HEditorGameHost>();
 		Play->Host->ViewSize = World.MainView.OutputSize;
 		Play->Host->bHasInput = true;
+		GetInput().LoadProject(); // as saved in the Input workspace
+		GetInput().Reset();
 		Play->TheGame = CreateGame(World, *Play->Host);
 
 		HGameStart Start;
@@ -761,6 +764,9 @@ namespace Columbus
 	}
 
 	// bRestoreWorld false: at shutdown, the world is left as the game left it.
+	// The window whose mouse Play captures (relative mouse mode is per window)
+	static SDL_Window* GPlayMouseWindow = nullptr;
+
 	static void StopPlay(HLevelEditorState& Level, EngineWorld& World, bool bRestoreWorld = true)
 	{
 		if (!IsPlaying(Level))
@@ -772,10 +778,12 @@ namespace Columbus
 		World.Device->QueueWaitIdle();
 		Play->TheGame.reset();
 		Play->Host.reset();
+		GetInput().Reset(); // what the game left shaking stops
 		Play->GameImage.reset();
 		DebugUI::DestroyOverlay(Play->UI);
 		Play->UI = nullptr;
-		SDL_SetRelativeMouseMode(SDL_FALSE);
+		if (GPlayMouseWindow != nullptr)
+			SDL_SetWindowRelativeMouseMode(GPlayMouseWindow, false);
 
 		for (const auto& [Name, Saved] : Play->ConsoleVariables)
 		{
@@ -865,9 +873,8 @@ namespace Columbus
 		if (Name.empty())
 			return {};
 
-		char* Base = SDL_GetBasePath();
+		const char* Base = SDL_GetBasePath(); // owned by SDL
 		std::filesystem::path Path = Base != nullptr ? std::filesystem::u8path(Base) : std::filesystem::path();
-		SDL_free(Base);
 		Path /= Name;
 	#if defined(_WIN32)
 		Path += ".exe";
@@ -995,20 +1002,21 @@ namespace Columbus
 		if (Editor.ActiveWorkspace != GLevelWorkspace || Level.Play->bDetached || Level.Play->bPaused)
 			Host.bHasInput = false;
 		Editor.bGameHasInput = Host.bHasInput;
-		SDL_SetRelativeMouseMode(Host.IsMouseCaptured() ? SDL_TRUE : SDL_FALSE);
+		GPlayMouseWindow = Editor.Window->Window;
+		SDL_SetWindowRelativeMouseMode(GPlayMouseWindow, Host.IsMouseCaptured());
 	}
 
 	// Events while the view plays with input: Shift+Esc stops, Shift+F1 frees the input, F8 F9 F10 as
-	// their actions (whose shortcuts are off meanwhile), the rest is the game's.
+	// their actions (whose shortcuts are off meanwhile).
 	static void ProcessPlayEvent(HLevelEditorState& Level, const SDL_Event& Event)
 	{
 		HPlaySession& Play = *Level.Play;
 		if (!Play.Host->bHasInput)
 			return;
 
-		if (Event.type == SDL_KEYDOWN && Event.key.repeat == 0 && (Event.key.keysym.mod & (KMOD_CTRL | KMOD_SHIFT | KMOD_ALT)) == 0)
+		if (Event.type == SDL_EVENT_KEY_DOWN && Event.key.repeat == 0 && (Event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_SHIFT | SDL_KMOD_ALT)) == 0)
 		{
-			switch (Event.key.keysym.sym)
+			switch (Event.key.key)
 			{
 			case SDLK_F8:  SetPlayDetached(Level, true); return;
 			case SDLK_F9:  SetPlayPaused(Level, true); return;
@@ -1017,7 +1025,7 @@ namespace Columbus
 			}
 
 			// The console: the game gives up the keyboard to the Log panel's line
-			if (Event.key.keysym.scancode == SDL_SCANCODE_GRAVE)
+			if (Event.key.scancode == SDL_SCANCODE_GRAVE)
 			{
 				Play.Host->bHasInput = false;
 				FocusEditorConsole();
@@ -1025,24 +1033,23 @@ namespace Columbus
 			}
 		}
 
-		if (Event.type == SDL_KEYDOWN && Event.key.repeat == 0 && (Event.key.keysym.mod & KMOD_SHIFT) != 0)
+		if (Event.type == SDL_EVENT_KEY_DOWN && Event.key.repeat == 0 && (Event.key.mod & SDL_KMOD_SHIFT) != 0)
 		{
-			if (Event.key.keysym.sym == SDLK_ESCAPE)
+			if (Event.key.key == SDLK_ESCAPE)
 			{
 				Play.Host->bQuitRequested = true;
 				return;
 			}
-			if (Event.key.keysym.sym == SDLK_F1)
+			if (Event.key.key == SDLK_F1)
 			{
 				Play.Host->bHasInput = false;
 				return;
 			}
 		}
 
-		if (Event.type == SDL_MOUSEWHEEL)
+		// The game reads its input through Input, which the shell feeds every event
+		if (Event.type == SDL_EVENT_MOUSE_WHEEL)
 			Play.WheelY += (float)Event.wheel.y;
-
-		Play.TheGame->ProcessEvent(Event);
 	}
 
 	// After the main graph: the game's UI over this frame's view.
@@ -1061,14 +1068,14 @@ namespace Columbus
 		Play.WheelY = 0.0f;
 		if (Play.Host->bHasInput && !Play.Host->IsMouseCaptured())
 		{
-			int X = 0, Y = 0;
-			const Uint32 Buttons = SDL_GetMouseState(&X, &Y);
-			Input.MousePos = Vector2((float)X - Play.ImagePos.x, (float)Y - Play.ImagePos.y);
+			float X = 0.0f, Y = 0.0f;
+			const SDL_MouseButtonFlags Buttons = SDL_GetMouseState(&X, &Y);
+			Input.MousePos = Vector2(X - Play.ImagePos.x, Y - Play.ImagePos.y);
 			Input.bMouseValid = Input.MousePos.X >= 0.0f && Input.MousePos.Y >= 0.0f
 				&& Input.MousePos.X < Play.ImageSize.x && Input.MousePos.Y < Play.ImageSize.y;
-			Input.MouseDown[0] = (Buttons & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0;
-			Input.MouseDown[1] = (Buttons & SDL_BUTTON(SDL_BUTTON_RIGHT)) != 0;
-			Input.MouseDown[2] = (Buttons & SDL_BUTTON(SDL_BUTTON_MIDDLE)) != 0;
+			Input.MouseDown[0] = (Buttons & SDL_BUTTON_MASK(SDL_BUTTON_LEFT)) != 0;
+			Input.MouseDown[1] = (Buttons & SDL_BUTTON_MASK(SDL_BUTTON_RIGHT)) != 0;
+			Input.MouseDown[2] = (Buttons & SDL_BUTTON_MASK(SDL_BUTTON_MIDDLE)) != 0;
 		}
 
 		const TextureDesc2& Desc = Play.GameImage->GetDesc();
@@ -2061,7 +2068,7 @@ namespace Columbus
 		{
 			auto keyboard = SDL_GetKeyboardState(NULL);
 
-			if (SDL_GetMouseState(NULL, NULL) & SDL_BUTTON(SDL_BUTTON_RIGHT))
+			if (SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_MASK(SDL_BUTTON_RIGHT))
 			{
 				if (keyboard[SDL_SCANCODE_W]) camera.Pos += camera.Direction() * Editor.DeltaTime * Level.CameraSpeed;
 				if (keyboard[SDL_SCANCODE_S]) camera.Pos -= camera.Direction() * Editor.DeltaTime * Level.CameraSpeed;
@@ -3330,7 +3337,7 @@ namespace Columbus
 		if (!Level.bIsViewportFocused)
 			return;
 
-		if (Event.type == SDL_MOUSEWHEEL)
+		if (Event.type == SDL_EVENT_MOUSE_WHEEL)
 		{
 			Level.CameraSpeed += float(Event.wheel.y);
 			Level.CameraSpeed = Math::Clamp(Level.CameraSpeed, Level.MinCameraSpeed, Level.MaxCameraSpeed);
@@ -3502,7 +3509,7 @@ namespace Columbus
 		New.Icon = ICON_FILE;
 		HEditorAction Open = MakeLevelAction(State, "File", "Open Level...", {}, OpenLevelWithDialog);
 		Open.Icon = ICON_FOLDER_OPEN;
-		HEditorAction Save = MakeLevelAction(State, "File", "Save Level", { { SDLK_s, ShortcutCtrl } }, SaveLevel);
+		HEditorAction Save = MakeLevelAction(State, "File", "Save Level", { { SDLK_S, ShortcutCtrl } }, SaveLevel);
 		Save.Icon = ICON_SAVE;
 		Save.bAllowInTextInput = true;
 
@@ -3529,14 +3536,14 @@ namespace Columbus
 	{
 		std::vector<HEditorAction> Actions;
 
-		HEditorAction Undo = MakeLevelAction(State, "Edit", "Undo", { { SDLK_z, ShortcutCtrl } }, [](HLevelEditorState& Level, EngineWorld& World) { UndoLevelStep(Level, World, true); });
+		HEditorAction Undo = MakeLevelAction(State, "Edit", "Undo", { { SDLK_Z, ShortcutCtrl } }, [](HLevelEditorState& Level, EngineWorld& World) { UndoLevelStep(Level, World, true); });
 		Undo.Icon = ICON_UNDO;
 		Undo.bRepeat = true;
 		Undo.CanExecute = [State](HEditorState&, EngineWorld&) { return State->History.CanUndo() && !IsLevelInteractionActive() && !IsPlaying(*State); };
 		Undo.Label = [State](HEditorState&, EngineWorld&) { return State->History.CanUndo() ? "Undo " + State->History.GetUndoName() : std::string("Undo"); };
 		Actions.push_back(std::move(Undo));
 
-		HEditorAction Redo = MakeLevelAction(State, "Edit", "Redo", { { SDLK_y, ShortcutCtrl }, { SDLK_z, ShortcutCtrl | ShortcutShift } }, [](HLevelEditorState& Level, EngineWorld& World) { UndoLevelStep(Level, World, false); });
+		HEditorAction Redo = MakeLevelAction(State, "Edit", "Redo", { { SDLK_Y, ShortcutCtrl }, { SDLK_Z, ShortcutCtrl | ShortcutShift } }, [](HLevelEditorState& Level, EngineWorld& World) { UndoLevelStep(Level, World, false); });
 		Redo.Icon = ICON_REDO;
 		Redo.bRepeat = true;
 		Redo.CanExecute = [State](HEditorState&, EngineWorld&) { return State->History.CanRedo() && !IsLevelInteractionActive() && !IsPlaying(*State); };
@@ -3546,28 +3553,28 @@ namespace Columbus
 		// Clipboard and selection. Not during a drag or while typing (text fields keep these keys).
 		const HEditorAction::Predicate CanEditSelection = [State](HEditorState&, EngineWorld&) { return HasSavedSelection(*State) && !IsLevelInteractionActive(); };
 
-		HEditorAction Cut = MakeLevelAction(State, "Edit", "Cut", { { SDLK_x, ShortcutCtrl } }, CutSelectedThings);
+		HEditorAction Cut = MakeLevelAction(State, "Edit", "Cut", { { SDLK_X, ShortcutCtrl } }, CutSelectedThings);
 		Cut.Icon = ICON_CUT;
 		Cut.bSeparatorBefore = true;
 		Cut.CanExecute = CanEditSelection;
 		Actions.push_back(std::move(Cut));
 
-		HEditorAction Copy = MakeLevelAction(State, "Edit", "Copy", { { SDLK_c, ShortcutCtrl } }, CopySelectedThings);
+		HEditorAction Copy = MakeLevelAction(State, "Edit", "Copy", { { SDLK_C, ShortcutCtrl } }, CopySelectedThings);
 		Copy.Icon = ICON_COPY;
 		Copy.CanExecute = [State](HEditorState&, EngineWorld&) { return HasSavedSelection(*State); };
 		Actions.push_back(std::move(Copy));
 
-		HEditorAction Paste = MakeLevelAction(State, "Edit", "Paste", { { SDLK_v, ShortcutCtrl } }, PasteThings);
+		HEditorAction Paste = MakeLevelAction(State, "Edit", "Paste", { { SDLK_V, ShortcutCtrl } }, PasteThings);
 		Paste.Icon = ICON_PASTE;
 		Paste.CanExecute = [](HEditorState&, EngineWorld&) { return ClipboardMayHoldThings() && !IsLevelInteractionActive(); };
 		Actions.push_back(std::move(Paste));
 
-		HEditorAction Duplicate = MakeLevelAction(State, "Edit", "Duplicate", { { SDLK_d, ShortcutCtrl } }, DuplicateSelectedThings);
+		HEditorAction Duplicate = MakeLevelAction(State, "Edit", "Duplicate", { { SDLK_D, ShortcutCtrl } }, DuplicateSelectedThings);
 		Duplicate.Icon = ICON_LAYERS;
 		Duplicate.CanExecute = CanEditSelection;
 		Actions.push_back(std::move(Duplicate));
 
-		HEditorAction MoveToFolder = MakeLevelAction(State, "Edit", "Move to New Folder", { { SDLK_g, ShortcutCtrl } }, MoveSelectionToNewFolder);
+		HEditorAction MoveToFolder = MakeLevelAction(State, "Edit", "Move to New Folder", { { SDLK_G, ShortcutCtrl } }, MoveSelectionToNewFolder);
 		MoveToFolder.Icon = ICON_FOLDER_PLUS;
 		MoveToFolder.CanExecute = CanEditSelection;
 		Actions.push_back(std::move(MoveToFolder));
@@ -3578,7 +3585,7 @@ namespace Columbus
 		Delete.CanExecute = CanEditSelection;
 		Actions.push_back(std::move(Delete));
 
-		HEditorAction SelectAll = MakeLevelAction(State, "Edit", "Select All", { { SDLK_a, ShortcutCtrl } }, SelectAllThings);
+		HEditorAction SelectAll = MakeLevelAction(State, "Edit", "Select All", { { SDLK_A, ShortcutCtrl } }, SelectAllThings);
 		SelectAll.bSeparatorBefore = true;
 		Actions.push_back(std::move(SelectAll));
 
@@ -3587,13 +3594,13 @@ namespace Columbus
 		Deselect.CanExecute = [State](HEditorState&, EngineWorld&) { return State->SelectedThing != nullptr; };
 		Actions.push_back(std::move(Deselect));
 
-		HEditorAction Focus = MakeLevelAction(State, "Edit", "Focus Selection", { { SDLK_f, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.FocusOnSelection(Level.ViewportCamera); });
+		HEditorAction Focus = MakeLevelAction(State, "Edit", "Focus Selection", { { SDLK_F, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.FocusOnSelection(Level.ViewportCamera); });
 		Focus.Icon = ICON_FOCUS;
 		Focus.Scope = EEditorShortcutScope::Viewport;
 		Focus.CanExecute = [State](HEditorState&, EngineWorld&) { return State->SelectedThing != nullptr; };
 		Actions.push_back(std::move(Focus));
 
-		HEditorAction Debug = MakeLevelAction(State, "View", "Debug Drawing", { { SDLK_g, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.bShowDebug = !Level.bShowDebug; });
+		HEditorAction Debug = MakeLevelAction(State, "View", "Debug Drawing", { { SDLK_G, 0 } }, [](HLevelEditorState& Level, EngineWorld&) { Level.bShowDebug = !Level.bShowDebug; });
 		Debug.Scope = EEditorShortcutScope::Viewport;
 		Debug.IsChecked = [State](HEditorState&, EngineWorld&) { return State->bShowDebug; };
 		Actions.push_back(std::move(Debug));
@@ -3601,16 +3608,16 @@ namespace Columbus
 		// Gizmo modes, shortcut only (the viewport toolbar shows them). Not while flying with the right mouse button.
 		const std::pair<i32, ImGuizmo::OPERATION> GizmoKeys[] =
 		{
-			{ SDLK_q, ImGuizmo::OPERATION::TRANSLATE },
-			{ SDLK_w, ImGuizmo::OPERATION::ROTATE },
-			{ SDLK_e, ImGuizmo::OPERATION::SCALE },
-			{ SDLK_r, ImGuizmo::OPERATION::BOUNDS },
+			{ SDLK_Q, ImGuizmo::OPERATION::TRANSLATE },
+			{ SDLK_W, ImGuizmo::OPERATION::ROTATE },
+			{ SDLK_E, ImGuizmo::OPERATION::SCALE },
+			{ SDLK_R, ImGuizmo::OPERATION::BOUNDS },
 		};
 		for (const auto& [Key, Operation] : GizmoKeys)
 		{
 			HEditorAction Gizmo = MakeLevelAction(State, "", GetGizmoStepVerb(Operation), { { Key, 0 } }, [Operation](HLevelEditorState& Level, EngineWorld&) { Level.GizmoOperation = Operation; });
 			Gizmo.Scope = EEditorShortcutScope::Viewport;
-			Gizmo.CanExecute = [](HEditorState&, EngineWorld&) { return (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON(SDL_BUTTON_RIGHT)) == 0; };
+			Gizmo.CanExecute = [](HEditorState&, EngineWorld&) { return (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_MASK(SDL_BUTTON_RIGHT)) == 0; };
 			Actions.push_back(std::move(Gizmo));
 		}
 
@@ -3626,17 +3633,17 @@ namespace Columbus
 		};
 		const HEditorAction::Predicate IsPlayingPredicate = [State](HEditorState&, EngineWorld&) { return IsPlaying(*State); };
 
-		HEditorAction Play = MakeLevelAction(State, "Play", "Play", { { SDLK_p, ShortcutAlt } }, [](HLevelEditorState& Level, EngineWorld&) { Level.PendingPlay = false; });
+		HEditorAction Play = MakeLevelAction(State, "Play", "Play", { { SDLK_P, ShortcutAlt } }, [](HLevelEditorState& Level, EngineWorld&) { Level.PendingPlay = false; });
 		Play.Icon = ICON_PLAY;
 		Play.CanExecute = CanPlay;
 		Actions.push_back(std::move(Play));
 
-		HEditorAction PlayHere = MakeLevelAction(State, "Play", "Play from Camera", { { SDLK_p, ShortcutAlt | ShortcutShift } }, [](HLevelEditorState& Level, EngineWorld&) { Level.PendingPlay = true; });
+		HEditorAction PlayHere = MakeLevelAction(State, "Play", "Play from Camera", { { SDLK_P, ShortcutAlt | ShortcutShift } }, [](HLevelEditorState& Level, EngineWorld&) { Level.PendingPlay = true; });
 		PlayHere.Icon = ICON_CROSSHAIR;
 		PlayHere.CanExecute = CanPlay;
 		Actions.push_back(std::move(PlayHere));
 
-		HEditorAction Standalone = MakeLevelAction(State, "Play", "Play Standalone", { { SDLK_p, ShortcutCtrl | ShortcutAlt } }, [](HLevelEditorState& Level, EngineWorld& World) { StartStandalone(Level, World, false); });
+		HEditorAction Standalone = MakeLevelAction(State, "Play", "Play Standalone", { { SDLK_P, ShortcutCtrl | ShortcutAlt } }, [](HLevelEditorState& Level, EngineWorld& World) { StartStandalone(Level, World, false); });
 		Standalone.Icon = ICON_EXTERNAL;
 		Standalone.CanExecute = CanPlayStandalone;
 		Actions.push_back(std::move(Standalone));

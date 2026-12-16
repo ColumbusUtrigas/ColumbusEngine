@@ -31,6 +31,8 @@ namespace Columbus
 		// Relative to Data: what the game plays without -level, and what the editor opens without -level.
 		std::string StartLevel;
 		std::vector<EngineProjectLevelEntry> Levels;
+		// Relative to Data: the game's input maps, merged in order. Empty: Input/Default.cinput when it exists.
+		std::vector<std::string> InputMaps;
 
 	public:
 		EngineWorld* World = nullptr;

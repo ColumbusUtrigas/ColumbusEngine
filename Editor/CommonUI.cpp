@@ -1155,6 +1155,7 @@ namespace Columbus::Editor
 		if (e == "lig") return ICON_LIGHTBULB;
 		if (e == "mat") return ICON_CIRCLE;
 		if (e == "par") return ICON_SPARKLES;
+		if (e == "cinput") return ICON_GAMEPAD;
 		if (e == "cmf" || e == "obj" || e == "dae" || e == "fbx") return ICON_BOX;
 		if (e == "ttf") return ICON_TYPE;
 
