@@ -650,13 +650,28 @@ namespace Columbus
 		const bool bListed = !GCurrentProject->InputMaps.empty();
 		const std::vector<std::string> Paths = bListed ? GCurrentProject->InputMaps : std::vector<std::string>{ "Input/Default.cinput" };
 		std::vector<HInputAction> All;
+		std::vector<const std::string*> Origins; // The file each action of All came from
 		for (const std::string& Path : Paths)
 		{
 			HInputMap Map;
-			if (LoadInputMap(GCurrentProject->DataPath + "/" + Path, Map))
-				All.insert(All.end(), Map.Actions.begin(), Map.Actions.end());
-			else if (bListed)
-				Log::Error("Input: could not load %s", Path.c_str());
+			if (!LoadInputMap(GCurrentProject->DataPath + "/" + Path, Map))
+			{
+				if (bListed)
+					Log::Error("Input: could not load %s", Path.c_str());
+				continue;
+			}
+
+			for (HInputAction& Action : Map.Actions)
+			{
+				const auto Same = std::find_if(All.begin(), All.end(), [&](const HInputAction& A) { return A.Name == Action.Name; });
+				if (Same != All.end())
+				{
+					Log::Error("Input: action %s in %s is already defined in %s, ignored", Action.Name.c_str(), Path.c_str(), Origins[Same - All.begin()]->c_str());
+					continue;
+				}
+				All.push_back(std::move(Action));
+				Origins.push_back(&Path);
+			}
 		}
 		SetActions(std::move(All));
 
