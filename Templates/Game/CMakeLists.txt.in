@@ -31,6 +31,8 @@ add_executable(@NAME@Editor ${GameSources} Source/EditorMain.cpp)
 target_link_libraries(@NAME@ ColumbusEngine)
 target_link_libraries(@NAME@Editor ColumbusEditor)
 target_compile_definitions(@NAME@Editor PUBLIC WITH_EDITOR)
+# The editor's Play Standalone runs @NAME@: building the editor builds it too
+add_dependencies(@NAME@Editor @NAME@)
 
 foreach(Target @NAME@ @NAME@Editor)
     target_include_engine_directories(${Target})
