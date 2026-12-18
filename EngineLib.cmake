@@ -158,6 +158,7 @@ add_executable(EngineTests EXCLUDE_FROM_ALL
     Tests/InputTests.cpp
     Tests/AudioTests.cpp
     Tests/AudioStreamTests.cpp
+    Tests/AudioBench.cpp
     Tests/AsyncIOTests.cpp
 )
 target_link_libraries(EngineTests PRIVATE ColumbusEditor)
