@@ -2,6 +2,7 @@
 #include <Math/MathUtil.h>
 #include <Math/Vector4.h>
 #include <cstdlib>
+#include <vector>
 #include <cstring>
 
 // third party compression
@@ -1093,6 +1094,43 @@ namespace Columbus
 			return true;
 		}
 
+		// Compressonator can read padding as real texels on partial BC blocks.
+		// Extend the last row and column in scratch storage. The number of encoded
+		// blocks stays unchanged, as do the logical image dimensions on disk.
+		static void PadCompressionBlocks(CMP_Texture& Source, CMP_Texture& Target, u32 PixelBytes, std::vector<u8>& Scratch)
+		{
+			const u32 Width  = Source.dwWidth;
+			const u32 Height = Source.dwHeight;
+
+			if (Width % 4 == 0 && Height % 4 == 0)
+			{
+				return;
+			}
+
+			const u32 PaddedWidth  = (Width + 3u) & ~3u;
+			const u32 PaddedHeight = (Height + 3u) & ~3u;
+			const u32 Pitch        = PaddedWidth * PixelBytes;
+			Scratch.resize(size_t(Pitch) * PaddedHeight);
+
+			for (u32 Row = 0; Row < PaddedHeight; ++Row)
+			{
+				const u8* Input  = Source.pData + size_t(Math::Min(Row, Height - 1)) * Source.dwPitch;
+				u8*       Output = Scratch.data() + size_t(Row) * Pitch;
+				memcpy(Output, Input, Width * PixelBytes);
+
+				for (u32 Column = Width; Column < PaddedWidth; ++Column)
+				{
+					memcpy(Output + Column * PixelBytes, Input + (Width - 1) * PixelBytes, PixelBytes);
+				}
+			}
+
+			Source.dwWidth    = Target.dwWidth = PaddedWidth;
+			Source.dwHeight   = Target.dwHeight = PaddedHeight;
+			Source.dwPitch    = Pitch;
+			Source.dwDataSize = (u32)Scratch.size();
+			Source.pData      = Scratch.data();
+		}
+
 		bool CompressImageCompressonator(const Image& InImg, Image& DstImage, CompressionParams Params)
 		{
 			Image TranscodedImage;
@@ -1211,6 +1249,7 @@ namespace Columbus
 			u64 DstDataSize = ImageUtils::ImageCalcByteSize(DstImage.Width, DstImage.Height, DstImage.Depth, DstImage.MipMaps, DstImage.Format) * LayerCount;
 			DstImage.Data = new u8[DstDataSize];
 
+			std::vector<u8> BlockScratch;
 			CMP_CompressOptions Options{ 0 };
 			Options.dwSize = sizeof(Options);
 			Options.fquality = 0.1f;
@@ -1253,6 +1292,11 @@ namespace Columbus
 
 						SrcDepthOffset += SrcMipDepthSliceSize;
 						DstDepthOffset += DstMipDepthSliceSize;
+
+						if (!SourceFormatInfo.HasCompression && TargetFormatInfo.HasCompression)
+						{
+							PadCompressionBlocks(SrcTexture, DstTexture, SourceFormatInfo.BitsPerPixel / 8, BlockScratch);
+						}
 
 						CMP_ERROR Err = CMP_ConvertTexture(&SrcTexture, &DstTexture, &Options, [](float Progress, CMP_DWORD_PTR pUser1, CMP_DWORD_PTR pUser2)
 						{

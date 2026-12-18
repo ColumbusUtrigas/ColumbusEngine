@@ -1,11 +1,14 @@
 #include "TestFramework.h"
 
+#include "Common/Image/Image.h"
+#include "Lib/bc7enc/rgbcx.h"
 #include "Core/CVar.h"
 #include "Core/Reflection.h"
 #include "Core/Serialisation.h"
 #include "Graphics/World.h"
 #include "System/Log.h"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <thread>
@@ -131,6 +134,46 @@ static void CheckSame(const TestStruct& Expected, const TestStruct& Actual, cons
 	CHECK_MSG(Expected.NestedArray.size() == Actual.NestedArray.size(), Context);
 	for (size_t i = 0; i < Expected.NestedArray.size() && i < Actual.NestedArray.size(); i++)
 		CheckSame(Expected.NestedArray[i], Actual.NestedArray[i], Context);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Texture cooking
+
+TEST_CASE(Core, CompressedMipEdges)
+{
+	// The last few levels of a long, narrow road marking are smaller than a BC block.
+	Image Source;
+	Source.AllocImage(8, 32, 1, 1, TextureFormat::RGB8, ImageType::Image2D);
+	std::fill_n(Source.Data, Source.GetFullSize(), 200);
+
+	Image Mips;
+	Image Cooked;
+	ImageMips::GenerateImageMips(Source, Mips, {});
+	REQUIRE_MSG(ImageCompression::CompressImage(Mips, Cooked, { TextureFormat::BC1 }), "BC1 compression failed");
+
+	for (u32 Level = 0; Level < Cooked.MipMaps; ++Level)
+	{
+		const ImageMip Mip = Cooked.GetMip(Level, 0);
+
+		for (u32 Y = 0; Y < Mip.Height; Y += 4)
+		{
+			for (u32 X = 0; X < Mip.Width; X += 4)
+			{
+				const u32 Block = (Y / 4) * ((Mip.Width + 3) / 4) + X / 4;
+				u8 Pixels[16][4];
+				rgbcx::unpack_bc1(Mip.Data + Block * 8, Pixels);
+
+				for (u32 Row = 0; Row < 4 && Y + Row < Mip.Height; ++Row)
+				{
+					for (u32 Column = 0; Column < 4 && X + Column < Mip.Width; ++Column)
+					{
+						const u8 Red = Pixels[Row * 4 + Column][0];
+						CHECK_MSG(Red >= 192 && Red <= 208, "constant colour changed in a compressed mip");
+					}
+				}
+			}
+		}
+	}
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
