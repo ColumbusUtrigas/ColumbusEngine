@@ -1613,3 +1613,113 @@ TEST_CASE(World, LevelWithUnknownThingTypeLoads)
 	std::error_code Ignored;
 	std::filesystem::remove(AbsPath, Ignored);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Collision layers and profiles
+
+namespace
+{
+
+	namespace L = ECollisionLayer;
+
+	// Puts the project's collision config back after a test changes it
+	struct HScopedCollisionConfig
+	{
+		std::vector<std::string>       GameLayers;
+		std::vector<HCollisionProfile> Profiles = GetCollisionProfiles();
+
+		HScopedCollisionConfig()
+		{
+			const std::vector<std::string>& Names = GetCollisionLayerNames();
+			GameLayers.assign(Names.begin() + ECollisionLayer::FirstGameBit, Names.end());
+		}
+		~HScopedCollisionConfig() { SetCollisionConfig(GameLayers, Profiles); }
+	};
+
+	Rigidbody* AddTestBox(EngineWorld& World, Vector3 Position, HCollisionFilterBits Filter)
+	{
+		Rigidbody* Body = new Rigidbody(new btBoxShape(btVector3(1.0f, 1.0f, 0.1f)));
+		Transform Trans;
+		Trans.Position = Position;
+		Body->SetTransform(Trans);
+		Body->SetMotionType(ECollisionMotionType::Static);
+		Body->SetCollisionFilter(Filter);
+		World.Physics.AddRigidbody(Body);
+		return Body;
+	}
+
+	void RemoveTestBox(EngineWorld& World, Rigidbody* Body)
+	{
+		World.Physics.RemoveRigidbody(Body);
+		delete Body->mRigidbody->getCollisionShape();
+		delete Body;
+	}
+
+}
+
+TEST_CASE(World, CollisionProfilesResolve)
+{
+	HScopedCollisionConfig Restore;
+	SetCollisionConfig({}, {});
+
+	const HCollisionFilter Auto;
+	CHECK_MSG(ResolveCollisionFilter(Auto, ECollisionMotionType::Static).Layers == (L::World | L::Sound | L::Visibility), "static geometry blocks sound and sight");
+	CHECK(ResolveCollisionFilter(Auto, ECollisionMotionType::Kinematic).Layers == (L::Kinematic | L::Sound | L::Visibility));
+	CHECK_MSG(ResolveCollisionFilter(Auto, ECollisionMotionType::Dynamic).Layers == L::Dynamic, "props don't");
+
+	// A project's own layers and profiles; its profiles replace the engine's of the same name
+	SetCollisionConfig({ "Water", "Projectile" }, {
+		{ "HeavyCrate",  L::Dynamic | L::Sound, L::All },
+		{ "PhysicsProp", L::Dynamic | L::Visibility, L::All },
+	});
+	CHECK(CollisionLayersFromNames({ "Water" }) == (1u << L::FirstGameBit));
+	CHECK(CollisionLayersFromNames({ "Projectile", "Sound" }) == ((1u << (L::FirstGameBit + 1)) | L::Sound));
+	CHECK(CollisionLayersToNames(L::World | (1u << L::FirstGameBit)) == std::vector<std::string>({ "World", "Water" }));
+	CHECK(CollisionLayersFromNames({ "All" }) == L::All);
+
+	HCollisionFilter Crate;
+	Crate.Profile = "HeavyCrate";
+	CHECK(ResolveCollisionFilter(Crate, ECollisionMotionType::Dynamic).Layers == (L::Dynamic | L::Sound));
+	CHECK_MSG(ResolveCollisionFilter(Auto, ECollisionMotionType::Dynamic).Layers == (L::Dynamic | L::Visibility), "Auto uses the project's PhysicsProp");
+
+	HCollisionFilter Missing;
+	Missing.Profile = "NoSuchProfile";
+	CHECK_MSG(ResolveCollisionFilter(Missing, ECollisionMotionType::Static).Layers == (L::World | L::Sound | L::Visibility), "an unknown profile is Auto");
+
+	HCollisionFilter Custom;
+	Custom.bCustom      = true;
+	Custom.Layers       = L::Sound;
+	Custom.CollidesWith = 0;
+	const HCollisionFilterBits Bits = ResolveCollisionFilter(Custom, ECollisionMotionType::Static);
+	CHECK(Bits.Layers == L::Sound && Bits.CollidesWith == 0);
+}
+
+TEST_CASE(World, RaysFindBodiesByTheirLayers)
+{
+	EngineWorld& World = GetTestWorld();
+	World.ClearWorld();
+
+	// Along -Z: a prop, a wall, then a sound blocker that collides with nothing
+	Rigidbody* Prop    = AddTestBox(World, Vector3(0, 0, -3), { L::Dynamic, L::All });
+	Rigidbody* Wall    = AddTestBox(World, Vector3(0, 0, -5), { L::World | L::Sound | L::Visibility, L::All & ~L::World });
+	Rigidbody* Blocker = AddTestBox(World, Vector3(0, 0, -7), { L::Sound, 0 });
+	Rigidbody* Picking = AddTestBox(World, Vector3(0, 0, -9), { L::EditorPicking, 0 });
+
+	const Vector3 From(0, 0, 0), To(0, 0, -10);
+	CHECK_MSG(World.CastRayClosestHit(From, To, ~0).HitBody == Prop->mRigidbody, "everything: the prop is nearest");
+	CHECK(World.CastRayClosestHit(From, To, L::World).HitBody == Wall->mRigidbody);
+	CHECK_MSG(World.CastRayClosestHit(From, To, L::Character).bHasIntersection == false, "nothing is a character");
+
+	std::vector<HWorldIntersectionResult> Hits;
+	World.CastRayAllHits(From, To, L::Sound, Hits);
+	REQUIRE(Hits.size() == 2);
+	CHECK(Hits[0].HitBody == Wall->mRigidbody && Hits[1].HitBody == Blocker->mRigidbody);
+	CHECK_MSG(Hits[0].IntersectionFraction < Hits[1].IntersectionFraction, "nearest first");
+	CHECK(fabsf(Hits[0].IntersectionPoint.Z + 4.9f) < 0.01f);
+
+	World.CastRayAllHits(From, To, L::EditorPicking, Hits);
+	CHECK_MSG(Hits.size() == 1 && Hits[0].HitBody == Picking->mRigidbody, "the editor asks for its picking bodies");
+
+	for (Rigidbody* Body : { Prop, Wall, Blocker, Picking })
+		RemoveTestBox(World, Body);
+}

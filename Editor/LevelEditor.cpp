@@ -1,4 +1,5 @@
 #include "Editor/LevelEditor.h"
+#include "Audio/SoundEmitter.h"
 #include "Editor/EditorPanels.h"
 #include "Editor/EditorViewport.h"
 #include "Editor/EditorUndo.h"
@@ -13,7 +14,6 @@
 #include "Graphics/DebugUI.h"
 #include "Graphics/RenderGraph.h"
 #include "Graphics/RenderPasses/RenderPasses.h"
-#include "Audio/AudioListener.h"
 
 #include "Input/Input.h"
 #include <SDL3/SDL.h>
@@ -1419,10 +1419,12 @@ namespace Columbus
 	///////////////////////////////////////////////////////////////////////////////////////////////////
 	// Placing dragged assets
 
-	// Levels are placed as prefab instances, meshes as mesh instances, particle emitters as particle systems.
+	// Levels are placed as prefab instances, meshes as mesh instances, particle emitters as particle
+	// systems, sound events as sound emitters.
 	static bool CanPlaceAsset(const Reflection::Struct* Type)
 	{
-		return Type == Reflection::FindStruct<HLevel>() || Type == Reflection::FindStruct<Mesh2>() || Type == Reflection::FindStruct<HParticleEmitterSettings>();
+		return Type == Reflection::FindStruct<HLevel>() || Type == Reflection::FindStruct<Mesh2>() || Type == Reflection::FindStruct<HParticleEmitterSettings>()
+			|| Type == Reflection::FindStruct<SoundEvent>();
 	}
 
 	// A new thing for the asset, named after it: attached to Parent at its origin, or at the top level
@@ -1455,6 +1457,12 @@ namespace Columbus
 				AParticleSystem* Particles = new AParticleSystem();
 				Particles->ParticleAsset = AssetRef<HParticleEmitterSettings>(Path);
 				Thing = Particles;
+			}
+			else if (Type == Reflection::FindStruct<SoundEvent>())
+			{
+				ASoundEmitter* Emitter = new ASoundEmitter();
+				Emitter->Event = AssetRef<SoundEvent>(Path);
+				Thing = Emitter;
 			}
 			else
 			{
@@ -2106,24 +2114,27 @@ namespace Columbus
 
 	static const char* GetThingTypeIcon(AThing* Thing)
 	{
-		if (Reflection::Cast<AVolume>(Thing))         return ICON_BOX;
+		if (Reflection::Cast<AReverbVolume>(Thing))   return ICON_VOLUME;
 		if (Reflection::Cast<AEffectVolume>(Thing))   return ICON_WAND;
+		if (Reflection::Cast<AVolume>(Thing))         return ICON_BOX;
 		if (Reflection::Cast<ALight>(Thing))          return ICON_LIGHTBULB;
 		if (Reflection::Cast<ADecal>(Thing))          return ICON_STICKER;
 		if (Reflection::Cast<AMeshInstance>(Thing))   return ICON_SHAPES;
 		if (Reflection::Cast<AParticleSystem>(Thing)) return ICON_SPARKLES;
+		if (Reflection::Cast<ASoundEmitter>(Thing))   return ICON_VOLUME;
 		if (Reflection::Cast<ALevelThing>(Thing))     return ICON_LAYERS;
 		return ICON_CIRCLE;
 	}
 
 	static ImVec4 GetThingTypeColour(AThing* Thing)
 	{
+		if (Reflection::Cast<AReverbVolume>(Thing))   return DebugUI::Srgb(0xF0876A);
 		if (Reflection::Cast<AVolume>(Thing))         return DebugUI::Srgb(0x5DB55F);
-		if (Reflection::Cast<AEffectVolume>(Thing))   return DebugUI::Srgb(0x5DB55F);
 		if (Reflection::Cast<ALight>(Thing))          return DebugUI::Srgb(0xE0A43A);
 		if (Reflection::Cast<ADecal>(Thing))          return DebugUI::Srgb(0xE57BB0);
 		if (Reflection::Cast<AMeshInstance>(Thing))   return DebugUI::Srgb(0x6CA8FF);
 		if (Reflection::Cast<AParticleSystem>(Thing)) return DebugUI::Srgb(0xB383F5);
+		if (Reflection::Cast<ASoundEmitter>(Thing))   return DebugUI::Srgb(0xF0876A);
 		if (Reflection::Cast<ALevelThing>(Thing))     return DebugUI::Srgb(0x4EC9B0);
 		return DebugUI::GetTheme().TextDim;
 	}
@@ -3211,6 +3222,40 @@ namespace Columbus
 		}
 	}
 
+	// A spatial event's distances: full volume inside the inner rings, silent outside the outer ones.
+	static void DrawSoundEmitterDebug(DebugRender& Debug, ASoundEmitter* Emitter)
+	{
+		const Vector3 Origin = Emitter->GetWorldTransform().Position;
+		const Vector4 Colour(0.94f, 0.53f, 0.42f, 0.9f);
+		Debug.AddSphere(Origin, 0.08f, Colour);
+
+		const SoundEvent* Event = Emitter->Event.Get();
+		if (Event == nullptr || !Event->Playback.bSpatial)
+			return;
+
+		// Three rings a radius, one in each axis plane (an arc is drawn in its frame's XY plane)
+		const auto AddRings = [&](float Radius, const Vector4& RingColour)
+		{
+			const float Thickness = Math::Max(0.02f, Radius * 0.004f);
+			const Vector3 Axes[3][2] = {
+				{ Vector3(1, 0, 0), Vector3(0, 1, 0) },
+				{ Vector3(1, 0, 0), Vector3(0, 0, 1) },
+				{ Vector3(0, 1, 0), Vector3(0, 0, 1) },
+			};
+			for (const auto& Plane : Axes)
+			{
+				Matrix Frame(1.0f);
+				Frame.SetColumn(0, Vector4(Plane[0], 0));
+				Frame.SetColumn(1, Vector4(Plane[1], 0));
+				Frame.SetColumn(2, Vector4(Vector3::Cross(Plane[0], Plane[1]), 0));
+				Frame.SetColumn(3, Vector4(Origin, 1));
+				Debug.AddArc(Frame, Radius, Thickness, 0.0f, Math::FPi * 2.0f, RingColour);
+			}
+		};
+		AddRings(Event->Playback.MinDistance, Colour);
+		AddRings(Event->Playback.MaxDistance, Vector4(Colour.XYZ(), 0.35f));
+	}
+
 	static void DrawVolumeDebug(DebugRender& Debug, AVolume* Volume)
 	{
 		const Matrix WorldMatrix = Volume->GetWorldTransform().GetMatrix();
@@ -3344,8 +3389,8 @@ namespace Columbus
 		}
 	}
 
-	// Projection from the viewport size of the last frame; the audio listener follows the camera.
-	// While playing, the game's view.
+	// Projection from the viewport size of the last frame (the audio listener follows the main
+	// view, see EngineWorld::EndFrame). While playing, the game's view.
 	static void UpdateLevelCamera(HLevelEditorState& Level, EngineWorld& World)
 	{
 		Level.ValidateSelectedThing(World);
@@ -3360,13 +3405,6 @@ namespace Columbus
 		const iVector2 ViewportSize = World.MainView.OutputSize;
 		camera.Perspective(60, ViewportSize.X / (float)ViewportSize.Y, 0.05f, 1000.0f);
 		camera.Update();
-
-		AudioListener Listener;
-		Listener.Position = camera.Pos;
-		Listener.Forward = camera.Direction();
-		Listener.Right = camera.Right();
-		Listener.Up = camera.Up();
-		World.Audio.MasterMixer.SetListener(Listener);
 	}
 
 	// Debug geometry and the world view, into the shell's main graph.
@@ -3747,6 +3785,7 @@ namespace Columbus
 		RegisterEditorDebugDrawer<AMeshInstance>("collision", DrawMeshCollisionDebug);
 		RegisterEditorDebugDrawer<AConstraint>("constraints", DrawConstraintDebug);
 		RegisterEditorDebugDrawer<AInvisibleWall>("invisible-walls", DrawInvisibleWallDebug);
+		RegisterEditorDebugDrawer<ASoundEmitter>("audio", DrawSoundEmitterDebug);
 	}
 
 }

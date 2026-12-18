@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Physics/CollisionLayers.h"
+
 #include <string>
 #include <vector>
 
@@ -33,6 +35,20 @@ namespace Columbus
 		std::vector<EngineProjectLevelEntry> Levels;
 		// Relative to Data: the game's input maps, merged in order. Empty: Input/Default.cinput when it exists.
 		std::vector<std::string> InputMaps;
+
+		// Collision (CollisionLayers.h): names of the project's layers, from ECollisionLayer::FirstGameBit
+		// on, and its profiles (replacing the engine's of the same name). In Project.json profiles name
+		// their layers: { "Name": "HeavyCrate", "Layers": ["Dynamic", "Sound"], "CollidesWith": ["All"] }
+		std::vector<std::string>       CollisionLayers;
+		std::vector<HCollisionProfile> CollisionProfiles;
+
+		// Audio occlusion's cost (AudioOcclusion): how often a playing sound is cast again, and how many
+		// sounds at most a frame besides those that start. Project.json "AudioOcclusion".
+		struct HAudioOcclusionSettings
+		{
+			float UpdateInterval    = 0.1f; // s
+			u32   MaxSoundsPerFrame = 32;
+		} AudioOcclusion;
 
 	public:
 		EngineWorld* World = nullptr;

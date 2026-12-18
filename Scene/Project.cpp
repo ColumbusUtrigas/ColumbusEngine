@@ -106,6 +106,45 @@ namespace Columbus
 				}
 			}
 
+			// Collision: layer names first, as profiles name their layers
+			if (json.contains("CollisionLayers") && json["CollisionLayers"].is_array())
+			{
+				for (const auto& Element : json["CollisionLayers"])
+					Project->CollisionLayers.push_back(Element.is_string() ? Element.get<std::string>() : std::string());
+			}
+			SetCollisionConfig(Project->CollisionLayers, {});
+
+			if (json.contains("CollisionProfiles") && json["CollisionProfiles"].is_array())
+			{
+				const auto ReadLayers = [](const nlohmann::json& Element, const char* Key)
+				{
+					std::vector<std::string> Names;
+					if (Element.contains(Key) && Element[Key].is_array())
+						for (const auto& Name : Element[Key])
+							if (Name.is_string())
+								Names.push_back(Name.get<std::string>());
+					return CollisionLayersFromNames(Names);
+				};
+
+				for (const auto& Element : json["CollisionProfiles"])
+				{
+					if (!Element.is_object() || !Element.contains("Name") || !Element["Name"].is_string())
+						continue;
+					HCollisionProfile& Profile = Project->CollisionProfiles.emplace_back();
+					Profile.Name         = Element["Name"].get<std::string>();
+					Profile.Layers       = ReadLayers(Element, "Layers");
+					Profile.CollidesWith = ReadLayers(Element, "CollidesWith");
+				}
+			}
+			SetCollisionConfig(Project->CollisionLayers, Project->CollisionProfiles);
+
+			if (json.contains("AudioOcclusion") && json["AudioOcclusion"].is_object())
+			{
+				const auto& Occlusion = json["AudioOcclusion"];
+				Project->AudioOcclusion.UpdateInterval    = Occlusion.value("UpdateInterval", Project->AudioOcclusion.UpdateInterval);
+				Project->AudioOcclusion.MaxSoundsPerFrame = Occlusion.value("MaxSoundsPerFrame", Project->AudioOcclusion.MaxSoundsPerFrame);
+			}
+
 			for (auto& Element : json["Levels"].array())
 			{
 				EngineProjectLevelEntry Level;
@@ -133,6 +172,20 @@ namespace Columbus
 			json["StartLevel"] = Project->StartLevel;
 		if (!Project->InputMaps.empty())
 			json["InputMaps"] = Project->InputMaps;
+		if (!Project->CollisionLayers.empty())
+			json["CollisionLayers"] = Project->CollisionLayers;
+		json["AudioOcclusion"] = {
+			{ "UpdateInterval",    Project->AudioOcclusion.UpdateInterval },
+			{ "MaxSoundsPerFrame", Project->AudioOcclusion.MaxSoundsPerFrame },
+		};
+		for (const HCollisionProfile& Profile : Project->CollisionProfiles)
+		{
+			nlohmann::json Element;
+			Element["Name"]         = Profile.Name;
+			Element["Layers"]       = CollisionLayersToNames(Profile.Layers);
+			Element["CollidesWith"] = CollisionLayersToNames(Profile.CollidesWith);
+			json["CollisionProfiles"].push_back(Element);
+		}
 
 		for (int i = 0; i < (int)Project->Levels.size(); i++)
 		{

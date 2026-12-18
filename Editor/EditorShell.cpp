@@ -1276,8 +1276,6 @@ namespace Columbus
 		if (Config.OnStartup)
 			Config.OnStartup(World);
 
-		World.Audio.Play();
-
 		auto renderGraph = RenderGraph(device, World.SceneGPU);
 		EditorUI::HWindowFrame WindowFrame;
 		WindowVulkan Window(instance, device);

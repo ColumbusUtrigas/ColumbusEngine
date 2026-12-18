@@ -103,6 +103,7 @@ endif()
 
 target_link_libraries(${TARGET} SDL3::SDL3) # public: games and the editor use its headers
 target_link_libraries(${TARGET} bc7enc)
+target_link_libraries(${TARGET} vorbis)
 target_link_libraries(${TARGET} CMP_Compressonator)
 target_link_libraries(${TARGET} nfd)
 target_link_libraries(${TARGET} imgui)
@@ -155,12 +156,15 @@ add_executable(EngineTests EXCLUDE_FROM_ALL
     Tests/RenderGraphTests.cpp
     Tests/EditorTests.cpp
     Tests/InputTests.cpp
+    Tests/AudioTests.cpp
+    Tests/AudioStreamTests.cpp
+    Tests/AsyncIOTests.cpp
 )
 target_link_libraries(EngineTests PRIVATE ColumbusEditor)
 target_include_engine_directories(EngineTests)
 set_target_properties(EngineTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES FOLDER "Engine/Tests")
 
-set(ENGINE_TEST_CPU_SUITES Core Rendering Editor Input)
+set(ENGINE_TEST_CPU_SUITES Core Rendering Editor Input Audio AsyncIO)
 set(ENGINE_TEST_GPU_SUITES World RenderGraph EditorWorld)
 foreach(Suite IN LISTS ENGINE_TEST_CPU_SUITES ENGINE_TEST_GPU_SUITES)
     add_test(NAME Engine.${Suite} COMMAND EngineTests --suite ${Suite} WORKING_DIRECTORY $<TARGET_FILE_DIR:EngineTests>)

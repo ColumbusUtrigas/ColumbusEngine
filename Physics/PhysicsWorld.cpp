@@ -41,6 +41,12 @@ namespace Columbus
 
 	void PhysicsWorld::AddRigidbody(Rigidbody* aRigidbody)
 	{
+		if (aRigidbody->HasCollisionFilter())
+		{
+			const HCollisionFilterBits Filter = aRigidbody->GetCollisionFilter();
+			mWorld->addRigidBody(aRigidbody->mRigidbody, int(Filter.Layers), int(Filter.CollidesWith));
+			return;
+		}
 		mWorld->addRigidBody(aRigidbody->mRigidbody);
 	}
 

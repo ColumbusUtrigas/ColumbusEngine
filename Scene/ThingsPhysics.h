@@ -25,6 +25,7 @@ public:
 	float Restitution = 0.0f;
 	float Friction = 0.5f;
 	float RollingFriction = 0.0f;
+	HCollisionFilter Collision = { .Profile = "InvisibleWall" }; // blocks movement, not sound or sight
 
 protected:
 	Rigidbody* PhysicsBody = nullptr;

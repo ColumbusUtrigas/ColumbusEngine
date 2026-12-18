@@ -52,6 +52,7 @@ namespace Columbus
 		SetLinearFactor(Settings.LinearFactor);
 		SetCCD(Settings.bEnableCCD, Settings.CCDMotionThreshold, Settings.CCDSweptSphereRadius);
 		SetMotionType(Settings.MotionType);
+		SetCollisionFilter(ResolveCollisionFilter(Settings.Collision, Settings.MotionType));
 	}
 
 	void Rigidbody::Activate()
@@ -671,5 +672,7 @@ CREFLECT_STRUCT_BEGIN(HCollisionSettings, "")
 	CREFLECT_STRUCT_FIELD(bool,    bEnableCCD, "")
 	CREFLECT_STRUCT_FIELD(float,   CCDMotionThreshold, "SliderMin(0) SliderMax(1)")
 	CREFLECT_STRUCT_FIELD(float,   CCDSweptSphereRadius, "SliderMin(0) SliderMax(0.5)")
+	CREFLECT_STRUCT_FIELD(HCollisionFilter, Collision, "")
+	CREFLECT_STRUCT_FIELD(float,   SoundTransmission, "Min(0) Max(1) SliderMin(0) SliderMax(1) Tooltip(Of a sound passing through it, how much gets through when it blocks sound (its collision has the Sound layer): 0 none, 1 all)")
 	CREFLECT_STRUCT_FIELD(HCollisionShapeDesc, Shape, "")
 CREFLECT_STRUCT_END()

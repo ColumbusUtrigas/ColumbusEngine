@@ -1,0 +1,224 @@
+#include "Core/AsyncIO.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+
+namespace Columbus
+{
+
+	AsyncIO& AsyncIO::Get()
+	{
+		static AsyncIO Instance;
+		return Instance;
+	}
+
+	AsyncIO::AsyncIO()
+	{
+		Thread = std::thread(&AsyncIO::Run, this);
+	}
+
+	AsyncIO::~AsyncIO()
+	{
+		{
+			std::lock_guard Lock(Mutex);
+			bQuit = true;
+			for (auto& Queue : Queues)
+				Queue.clear();
+		}
+		WorkReady.notify_all();
+		if (Thread.joinable())
+			Thread.join();
+	}
+
+	HIORequest AsyncIO::Request(const std::string& Path, EIOPriority Priority, u64 Offset, u64 Size)
+	{
+		auto State = std::make_shared<HRequestState>();
+		State->Path   = Path;
+		State->Offset = Offset;
+		State->Size   = Size;
+
+		{
+			std::lock_guard Lock(Mutex);
+			State->Id = NextId++;
+			Requests[State->Id] = State;
+			Queues[(int)Priority].push_back(State);
+		}
+		WorkReady.notify_one();
+		return HIORequest{ State->Id };
+	}
+
+	EIOStatus AsyncIO::GetStatus(HIORequest Request) const
+	{
+		std::lock_guard Lock(Mutex);
+		auto It = Requests.find(Request.Id);
+		return It != Requests.end() ? It->second->Status : EIOStatus::None;
+	}
+
+	std::string AsyncIO::GetError(HIORequest Request) const
+	{
+		std::lock_guard Lock(Mutex);
+		auto It = Requests.find(Request.Id);
+		return It != Requests.end() ? It->second->Error : std::string();
+	}
+
+	bool AsyncIO::TakeBytes(HIORequest Request, std::vector<u8>& Out)
+	{
+		std::lock_guard Lock(Mutex);
+		auto It = Requests.find(Request.Id);
+		if (It == Requests.end() || It->second->Status != EIOStatus::Done)
+			return false;
+
+		Out = std::move(It->second->Bytes);
+		Requests.erase(It);
+		return true;
+	}
+
+	void AsyncIO::Cancel(HIORequest Request)
+	{
+		std::lock_guard Lock(Mutex);
+		auto It = Requests.find(Request.Id);
+		if (It == Requests.end())
+			return;
+
+		// A queued request stays in its queue, marked; the thread skips it
+		It->second->bCancelled = true;
+		Requests.erase(It);
+		WorkDone.notify_all();
+	}
+
+	void AsyncIO::Wait(HIORequest Request)
+	{
+		std::unique_lock Lock(Mutex);
+		WorkDone.wait(Lock, [&]
+		{
+			auto It = Requests.find(Request.Id);
+			return It == Requests.end() || (It->second->Status != EIOStatus::Pending && It->second->Status != EIOStatus::Reading);
+		});
+	}
+
+	void AsyncIO::SetPaused(bool bInPaused)
+	{
+		{
+			std::lock_guard Lock(Mutex);
+			bPaused = bInPaused;
+		}
+		WorkReady.notify_one();
+	}
+
+	u64 AsyncIO::GetCompletionIndex(HIORequest Request) const
+	{
+		std::lock_guard Lock(Mutex);
+		auto It = Requests.find(Request.Id);
+		return It != Requests.end() ? It->second->CompletionIndex : 0;
+	}
+
+	void AsyncIO::Run()
+	{
+		std::unique_lock Lock(Mutex);
+		while (true)
+		{
+			// The first live request of the most urgent queue
+			std::shared_ptr<HRequestState> Next;
+			WorkReady.wait(Lock, [&]
+			{
+				if (bQuit)
+					return true;
+				if (bPaused)
+					return false;
+				for (auto& Queue : Queues)
+				{
+					while (!Queue.empty() && Queue.front()->bCancelled)
+						Queue.pop_front();
+					if (!Queue.empty())
+						return true;
+				}
+				return false;
+			});
+			if (bQuit)
+				return;
+
+			for (auto& Queue : Queues)
+			{
+				if (!Queue.empty())
+				{
+					Next = std::move(Queue.front());
+					Queue.pop_front();
+					break;
+				}
+			}
+
+			Next->Status = EIOStatus::Reading;
+			const std::string Path   = Next->Path;
+			const u64         Offset = Next->Offset;
+			const u64         Size   = Next->Size;
+
+			// Read without the lock: new requests and polling go on meanwhile
+			Lock.unlock();
+			std::vector<u8> Bytes;
+			std::string     Error;
+			const bool      bRead = Read(Path, Offset, Size, Bytes, Error);
+			Lock.lock();
+
+			if (!Next->bCancelled)
+			{
+				Next->Status          = bRead ? EIOStatus::Done : EIOStatus::Failed;
+				Next->Bytes           = std::move(Bytes);
+				Next->Error           = std::move(Error);
+				Next->CompletionIndex = ++Completed;
+			}
+			WorkDone.notify_all();
+		}
+	}
+
+	bool AsyncIO::Read(const std::string& Path, u64 Offset, u64 RequestedSize, std::vector<u8>& OutBytes, std::string& OutError)
+	{
+		std::FILE* File = nullptr;
+#ifdef _WIN32
+		// Asset paths are narrow (the ANSI code page), as DataStream opens them
+		fopen_s(&File, Path.c_str(), "rb");
+#else
+		File = std::fopen(Path.c_str(), "rb");
+#endif
+		if (File == nullptr)
+		{
+			OutError = "Couldn't open " + Path;
+			return false;
+		}
+
+#ifdef _WIN32
+		_fseeki64(File, 0, SEEK_END);
+		const u64 FileSize = (u64)_ftelli64(File);
+#else
+		fseeko(File, 0, SEEK_END);
+		const u64 FileSize = (u64)ftello(File);
+#endif
+
+		if (Offset > FileSize)
+		{
+			std::fclose(File);
+			OutError = "Reading past the end of " + Path;
+			return false;
+		}
+
+		const u64 Size = std::min(RequestedSize, FileSize - Offset);
+#ifdef _WIN32
+		_fseeki64(File, (long long)Offset, SEEK_SET);
+#else
+		fseeko(File, (off_t)Offset, SEEK_SET);
+#endif
+
+		OutBytes.resize(Size);
+		const size_t Read = Size > 0 ? std::fread(OutBytes.data(), 1, Size, File) : 0;
+		std::fclose(File);
+
+		if (Read != Size)
+		{
+			OutBytes.clear();
+			OutError = "Couldn't read " + Path;
+			return false;
+		}
+		return true;
+	}
+
+}

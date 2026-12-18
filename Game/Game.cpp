@@ -39,13 +39,6 @@ namespace Columbus
 
 		World.MainView.CameraPrev = World.MainView.CameraCur;
 		World.MainView.CameraCur = Cam;
-
-		AudioListener Listener;
-		Listener.Position = Cam.Pos;
-		Listener.Forward = Cam.Direction();
-		Listener.Right = Cam.Right();
-		Listener.Up = Cam.Up();
-		World.Audio.MasterMixer.SetListener(Listener);
 	}
 
 	HGameStart GetGameStartFromCommandLine()
@@ -113,11 +106,42 @@ namespace Columbus
 		{
 			if (ImGui::Begin("Audio"))
 			{
-				float Speed = World.Audio.MasterMixer.GetSpeed();
-				ImGui::SliderFloat("Speed", &Speed, 0.1f, 1.0f);
-				World.Audio.MasterMixer.SetSpeed(Speed);
+				ImGui::Text("%u sounds playing", World.Audio.GetPlayingCount());
 
-				ImGui::SliderFloat("Low Pass Freq", &World.Audio.MasterMixer.LowPass.Frequency, 0.1f, 1.0f);
+				// Occlusion of each spatial sound: Direct (what comes straight), Reverb (what it sends)
+				const auto& Occluded = World.AudioOcclusionPass.GetDebugSounds();
+				if (!Occluded.empty() && ImGui::TreeNode("Occlusion", "Occlusion (%u)", (u32)Occluded.size()))
+				{
+					for (size_t i = 0; i < Occluded.size(); i++)
+					{
+						ImGui::PushID((int)i);
+						const auto& Sound = Occluded[i];
+						const float Distance = (Sound.Position - World.Audio.GetListener().Position).Length();
+						ImGui::Text("%5.1f m   direct %.2f   reverb %.2f", Distance, Sound.Direct, Sound.Reverb);
+						ImGui::PopID();
+					}
+					ImGui::TreePop();
+				}
+
+				for (int Bus = 0; Bus < (int)EAudioBus::Count; Bus++)
+				{
+					ImGui::PushID(Bus);
+
+					const EAudioBus AudioBus = (EAudioBus)Bus;
+					float Volume  = World.Audio.GetBusVolume(AudioBus);
+					float LowPass = World.Audio.GetBusLowPass(AudioBus);
+					bool  bPaused = World.Audio.IsBusPaused(AudioBus);
+
+					ImGui::SeparatorText(GetAudioBusName(AudioBus));
+					if (ImGui::SliderFloat("Volume", &Volume, 0.0f, 1.0f))
+						World.Audio.SetBusVolume(AudioBus, Volume);
+					if (ImGui::SliderFloat("Low-pass Hz", &LowPass, 0.0f, 20000.0f, "%.0f", ImGuiSliderFlags_Logarithmic))
+						World.Audio.SetBusLowPass(AudioBus, LowPass);
+					if (ImGui::Checkbox("Paused", &bPaused))
+						World.Audio.SetBusPaused(AudioBus, bPaused);
+
+					ImGui::PopID();
+				}
 			}
 			ImGui::End();
 
@@ -166,8 +190,6 @@ namespace Columbus
 
 			std::unique_ptr<Game> TheGame = Config.CreateGame(World, Host);
 			TheGame->Start(GetGameStartFromCommandLine());
-
-			World.Audio.Play();
 
 			Timer FrameTimer;
 			FrameTimer.Reset();

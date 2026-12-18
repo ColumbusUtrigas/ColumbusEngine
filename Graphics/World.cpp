@@ -3,6 +3,7 @@
 #include <Math/Quaternion.h>
 #include <Animation/AnimationAsset.h>
 #include <Animation/AnimPreview.h>
+#include <Audio/SoundEmitter.h>
 #include <Core/Serialisation.h>
 #include <Scene/Project.h>
 #include <Scene/TextureAsset.h>
@@ -24,6 +25,8 @@
 #include <utility>
 
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Textures", "SceneMemory", MemoryCounter_SceneTextures);
+IMPLEMENT_COUNTING_PROFILING_COUNTER("Ray casts", "Physics", CountCounter_Physics_RayCasts, true);
+IMPLEMENT_COUNTING_PROFILING_COUNTER("Ray hits", "Physics", CountCounter_Physics_RayHits, true);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Meshes", "SceneMemory", MemoryCounter_SceneMeshes);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("BLAS", "SceneMemory", MemoryCounter_SceneBLAS);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("TLAS", "SceneMemory", MemoryCounter_SceneTLAS);
@@ -67,10 +70,16 @@ namespace Columbus
 		Reflection::EnforceTypeLinkage<AAnimPreview>();
 	}
 
+	static void EnforceAudioThingTypesLinkage()
+	{
+		Reflection::EnforceTypeLinkage<ASoundEmitter>();
+	}
+
 	EngineWorld::EngineWorld(SPtr<DeviceVulkan> InDevice, bool EnableAudioPlayback) : Assets(AssetSystem::Get()), Audio(EnableAudioPlayback), Device(InDevice)
 	{
 		EnforcePhysicsThingTypesLinkage();
 		EnforceAnimationThingTypesLinkage();
+		EnforceAudioThingTypesLinkage();
 
 		Physics.SetGravity(Vector3(0, -9.81f, 0));
 
@@ -78,23 +87,7 @@ namespace Columbus
 		{
 			RegisterAnimationAssetLoaders(Assets);
 
-			Assets.AssetLoaderFunctions[Reflection::FindStruct<Sound>()] = [this](const char* Path, void*) -> void*
-			{
-				Sound* Snd = new Sound();
-				if (!Snd->Load(Path))
-				{
-					delete Snd;
-					return nullptr;
-				}
-				return Snd;
-			};
-			Assets.AssetUnloaderFunctions[Reflection::FindStruct<Sound>()] = [this](void* Snd)
-			{
-				Sound* SoundAsset = static_cast<Sound*>(Snd);
-				Audio.MasterMixer.RemoveSourcesUsingSound(SoundAsset);
-				delete SoundAsset;
-			};
-			Assets.AssetExtensions[Reflection::FindStruct<Sound>()] = "wav,ogg,mp3";
+			RegisterAudioAssetLoaders(Assets, Audio);
 
 			Assets.AssetLoaderFunctions[Reflection::FindStruct<Texture2>()] = [this](const char* Path, void* Previous) -> void*
 			{
@@ -600,7 +593,7 @@ namespace Columbus
 			SceneGPU->ResetHistory = true;
 		}
 
-		Audio.Clear();
+		Audio.StopAll();
 
 		while (AllThings.Size() > 0)
 		{
@@ -707,11 +700,7 @@ namespace Columbus
 		for (AThing* Thing : Level->Things)
 		{
 			Thing->OnCreate();
-
-			if (AEffectVolume* Volume = Reflection::Cast<AEffectVolume>(Thing))
-			{
-				EffectVolumes.push_back(Volume);
-			}
+			TrackVolume(Thing);
 		}
 
 		// Once all are created: updating a thing updates the things below it, which may come later in the level.
@@ -1269,13 +1258,53 @@ namespace Columbus
 		return CastRayClosestHit(Ray.Origin, Ray.Origin + Ray.Direction*Distance, CollisionMask);
 	}
 
+	// Ray callbacks that find bodies by their layers only. Bullet's own test also asks the body's
+	// mask to take the ray, so a body that blocks queries without colliding wouldn't be found.
+	struct HLayerClosestRayCallback : public btCollisionWorld::ClosestRayResultCallback
+	{
+		u32 Layers;
+		HLayerClosestRayCallback(const btVector3& From, const btVector3& To, u32 InLayers) : ClosestRayResultCallback(From, To), Layers(InLayers) {}
+		bool needsCollision(btBroadphaseProxy* Proxy) const override { return (u32(Proxy->m_collisionFilterGroup) & Layers) != 0; }
+	};
+
+	struct HLayerAllBodiesRayCallback : public btCollisionWorld::RayResultCallback
+	{
+		struct HHit
+		{
+			const btCollisionObject* Body;
+			float     Fraction;
+			btVector3 Normal;
+		};
+
+		u32 Layers;
+		std::vector<HHit> Hits; // the nearest per body
+
+		explicit HLayerAllBodiesRayCallback(u32 InLayers) : Layers(InLayers) {}
+		bool needsCollision(btBroadphaseProxy* Proxy) const override { return (u32(Proxy->m_collisionFilterGroup) & Layers) != 0; }
+
+		btScalar addSingleResult(btCollisionWorld::LocalRayResult& RayResult, bool bNormalInWorldSpace) override
+		{
+			const btCollisionObject* Body = RayResult.m_collisionObject;
+			const btVector3 Normal = bNormalInWorldSpace ? RayResult.m_hitNormalLocal : Body->getWorldTransform().getBasis() * RayResult.m_hitNormalLocal;
+			auto It = std::find_if(Hits.begin(), Hits.end(), [Body](const HHit& Hit) { return Hit.Body == Body; });
+			if (It == Hits.end())
+				Hits.push_back({ Body, (float)RayResult.m_hitFraction, Normal });
+			else if (RayResult.m_hitFraction < It->Fraction)
+				*It = { Body, (float)RayResult.m_hitFraction, Normal };
+
+			m_collisionObject = Body;
+			return m_closestHitFraction; // keep going: every hit
+		}
+	};
+
 	HWorldIntersectionResult EngineWorld::CastRayClosestHit(const Vector3& From, const Vector3& To, int CollisionMask)
 	{
 		const auto btFrom = btVector3(From.X, From.Y, From.Z);
 		const auto btTo = btVector3(To.X, To.Y, To.Z);
-		btCollisionWorld::ClosestRayResultCallback Callback(btFrom, btTo);
-		Callback.m_collisionFilterMask = CollisionMask;
+		HLayerClosestRayCallback Callback(btFrom, btTo, u32(CollisionMask));
 		Physics.mWorld->rayTest(btFrom, btTo, Callback);
+		AddProfilingCount(CountCounter_Physics_RayCasts, 1);
+		AddProfilingCount(CountCounter_Physics_RayHits, Callback.hasHit() ? 1 : 0);
 
 		const auto btN = Callback.m_hitNormalWorld;
 		const auto btP = Callback.m_hitPointWorld;
@@ -1285,9 +1314,34 @@ namespace Columbus
 		Result.IntersectionFraction = Callback.m_closestHitFraction;
 		Result.IntersectionPoint  = Vector3(btP.x(), btP.y(), btP.z());
 		Result.IntersectionNormal = Vector3(btN.x(), btN.y(), btN.z());
+		Result.HitBody  = Callback.m_collisionObject;
 		Result.HitThing = Callback.m_collisionObject ? (AThing*)Callback.m_collisionObject->getUserPointer() : nullptr;
 
 		return Result;
+	}
+
+	void EngineWorld::CastRayAllHits(const Vector3& From, const Vector3& To, u32 CollisionMask, std::vector<HWorldIntersectionResult>& OutHits)
+	{
+		OutHits.clear();
+
+		const auto btFrom = btVector3(From.X, From.Y, From.Z);
+		const auto btTo = btVector3(To.X, To.Y, To.Z);
+		HLayerAllBodiesRayCallback Callback(CollisionMask);
+		Physics.mWorld->rayTest(btFrom, btTo, Callback);
+
+		AddProfilingCount(CountCounter_Physics_RayCasts, 1);
+		AddProfilingCount(CountCounter_Physics_RayHits, Callback.Hits.size());
+		std::sort(Callback.Hits.begin(), Callback.Hits.end(), [](const auto& A, const auto& B) { return A.Fraction < B.Fraction; });
+		for (const auto& Hit : Callback.Hits)
+		{
+			HWorldIntersectionResult& Result = OutHits.emplace_back();
+			Result.bHasIntersection     = true;
+			Result.IntersectionFraction = Hit.Fraction;
+			Result.IntersectionPoint    = From + (To - From) * Hit.Fraction;
+			Result.IntersectionNormal   = Vector3(Hit.Normal.x(), Hit.Normal.y(), Hit.Normal.z());
+			Result.HitBody              = Hit.Body;
+			Result.HitThing             = (AThing*)Hit.Body->getUserPointer();
+		}
 	}
 
 	HWorldIntersectionResult EngineWorld::CastCameraRayClosestHit(const Vector2& NormalisedScreenCoordinates, float MaxDistance, int CollisionMask)
@@ -1326,11 +1380,7 @@ namespace Columbus
 		{
 			Thing->OnCreate();
 			Thing->OnUpdateRenderState();
-
-			if (AEffectVolume* Volume = Reflection::Cast<AEffectVolume>(Thing))
-			{
-				EffectVolumes.push_back(Volume);
-			}
+			TrackVolume(Thing);
 		}
 
 		return Id;
@@ -1359,10 +1409,7 @@ namespace Columbus
 			DeleteThing(Thing->Children[0]->StableId);
 		}
 
-		if (AEffectVolume* Volume = Reflection::Cast<AEffectVolume>(Thing))
-		{
-			EffectVolumes.erase(std::remove(EffectVolumes.begin(), EffectVolumes.end(), Volume));
-		}
+		UntrackVolume(Thing);
 
 		delete Thing;
 	}
@@ -1393,6 +1440,7 @@ namespace Columbus
 	void EngineWorld::Update(float DeltaTime)
 	{
 		GlobalTime += DeltaTime;
+		FrameDeltaTime = DeltaTime;
 
 		for (size_t i = 0; i < AllThings.Size(); i++)
 		{
@@ -1408,6 +1456,62 @@ namespace Columbus
 		UpdateTransforms();
 
 		UpdateViewEffects();
+	}
+
+	void EngineWorld::TrackVolume(AThing* Thing)
+	{
+		if (AEffectVolume* Volume = Reflection::Cast<AEffectVolume>(Thing))
+			EffectVolumes.push_back(Volume);
+		if (AReverbVolume* Volume = Reflection::Cast<AReverbVolume>(Thing))
+			ReverbVolumes.push_back(Volume);
+	}
+
+	void EngineWorld::UntrackVolume(AThing* Thing)
+	{
+		std::erase(EffectVolumes, Thing);
+		std::erase(ReverbVolumes, Thing);
+	}
+
+	// The reverb volumes blended at Point: no reverb, then each in order of priority over what is
+	// below it, by how far into it the point is.
+	HAudioReverbSettings EngineWorld::ComputeListenerReverb(const Vector3& Point)
+	{
+		std::stable_sort(ReverbVolumes.begin(), ReverbVolumes.end(), [](const AReverbVolume* A, const AReverbVolume* B) { return A->Priority < B->Priority; });
+
+		HAudioReverbSettings Reverb = {};
+		Reverb.Level = 0.0f;
+		bool bFirst = true;
+		for (AReverbVolume* Volume : ReverbVolumes)
+		{
+			const float Factor = Volume->ComputeBlendFactor(Point);
+			if (Factor <= 0.0f)
+				continue;
+
+			// Into nothing, only the level blends: the room's character is the first volume's
+			if (bFirst)
+			{
+				const float Level = Volume->Reverb.Level * Factor;
+				Reverb = Volume->Reverb;
+				Reverb.Level = Level;
+				bFirst = false;
+				continue;
+			}
+			Reverb.BlendWith(Volume->Reverb, Factor);
+		}
+		return Reverb;
+	}
+
+	const AReverbVolume* EngineWorld::FindReverbVolumeAt(const Vector3& Point, bool bBoundedOnly) const
+	{
+		const AReverbVolume* Found = nullptr;
+		for (const AReverbVolume* Volume : ReverbVolumes)
+		{
+			if (Volume->bInfiniteExtent && bBoundedOnly)
+				continue;
+			if ((Volume->bInfiniteExtent || Volume->ContainsPoint(Point)) && (Found == nullptr || Volume->Priority > Found->Priority))
+				Found = Volume;
+		}
+		return Found;
 	}
 
 	void EngineWorld::UpdateViewEffects()
@@ -1472,6 +1576,18 @@ namespace Columbus
 
 	void EngineWorld::EndFrame()
 	{
+		// Assets loading in the background whose files are in (AssetRef::LoadAsync)
+		Assets.Update();
+
+		HAudioListener Listener;
+		Listener.Position = MainView.CameraCur.Pos;
+		Listener.Forward  = MainView.CameraCur.Direction();
+		Listener.Up       = MainView.CameraCur.Up();
+		Audio.SetListener(Listener);
+		Audio.SetReverb(ComputeListenerReverb(Listener.Position));
+		AudioOcclusionPass.Update(*this, Listener.Position, FrameDeltaTime);
+		Audio.Update(FrameDeltaTime);
+		FrameDeltaTime = 0.0f; // a frame without an Update (paused, editing) moves nothing
 	}
 
 	void EngineWorld::FreeResources()
@@ -1717,11 +1833,17 @@ namespace Columbus
 
 	float AEffectVolume::ComputeBlendFactor(const Vector3& Point) const
 	{
+		return ComputeBoxBlendFactor(Point, bInfiniteExtent, BlendRadius);
+	}
+
+	float AVolume::ComputeBoxBlendFactor(const Vector3& Point, bool bInfiniteExtent, float BlendRadius) const
+	{
 		if (bInfiniteExtent)
 			return 1.0f;
 
-		Vector3 Center = TransGlobal.Position;
-		Vector3 HalfSize = TransGlobal.Scale * 0.5f;
+		const Transform& WorldTransform = const_cast<AVolume*>(this)->GetWorldTransform();
+		Vector3 Center = WorldTransform.Position;
+		Vector3 HalfSize = WorldTransform.Scale * 0.5f;
 		Box B(Center - HalfSize, Center + HalfSize);
 
 		// hard edge
@@ -2143,6 +2265,14 @@ namespace Columbus
 			EditorRigidbody->SetTransform(GetWorldTransform());
 			EditorRigidbody->SetMotionType(ECollisionMotionType::Static);
 			EditorRigidbody->mRigidbody->setUserPointer(this);
+
+			// In a game world a mesh without a collision shape collides as this trimesh, by its
+			// profile; in the editor it is only for picking
+			HCollisionFilterBits Filter;
+			if (World->WorldType == EWorldType::Game)
+				Filter = ResolveCollisionFilter(Mesh->DefaultCollisionSettings.Collision, ECollisionMotionType::Static);
+			Filter.Layers |= ECollisionLayer::EditorPicking;
+			EditorRigidbody->SetCollisionFilter(Filter);
 
 			World->Physics.AddRigidbody(EditorRigidbody);
 		}
@@ -2585,9 +2715,6 @@ CREFLECT_ENUM_BEGIN(MaterialShadingMode, "")
 	CREFLECT_ENUM_FIELD(MaterialShadingMode::Masked, 3)
 CREFLECT_ENUM_END()
 
-CREFLECT_STRUCT_BEGIN(Sound, "")
-CREFLECT_STRUCT_END()
-
 CREFLECT_STRUCT_BEGIN(HLevel, "")
 	CREFLECT_STRUCT_FIELD_ASSETREF(HLevelLightingData, LightingData, "")
 	CREFLECT_STRUCT_FIELD(HLightmapSettings, Lightmaps, "")
@@ -2631,6 +2758,15 @@ CREFLECT_STRUCT_BEGIN(AEffectVolume, "")
 	CREFLECT_STRUCT_FIELD(float, BlendWeight, "")
 	CREFLECT_STRUCT_FIELD(float, BlendRadius, "")
 	CREFLECT_STRUCT_FIELD(HEffectsSettings, EffectsSettings, "")
+CREFLECT_STRUCT_END()
+
+CREFLECT_DEFINE_VIRTUAL(AReverbVolume);
+CREFLECT_STRUCT_BEGIN(AReverbVolume, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD(bool,  bInfiniteExtent, "Tooltip(Everywhere: a default for the level, such as outdoors, under the volumes of higher priority)")
+	CREFLECT_STRUCT_FIELD(float, Priority,        "Tooltip(Higher blends over lower: a room inside a hall is higher)")
+	CREFLECT_STRUCT_FIELD(float, BlendRadius,     "Min(0) Units(m) Tooltip(Fades in over this distance outside the box)")
+	CREFLECT_STRUCT_FIELD(HAudioReverbSettings, Reverb, "")
 CREFLECT_STRUCT_END()
 
 CREFLECT_DEFINE_VIRTUAL(AIrradianceVolume);

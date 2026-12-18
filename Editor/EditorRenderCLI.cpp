@@ -566,7 +566,7 @@ namespace
 			CLI_CHECK(Add(0, GetProfilerCategoryListCPU(), GetProfilerCategoryCPU, [](auto* C) { return Json(C->Time); }));
 			CLI_CHECK(Add(1, GetProfilerCategoryListGPU(), GetProfilerCategoryGPU, [&](auto* C) { auto It = GPU.find(C->Id); return It == GPU.end() ? Json(nullptr) : Json(It->second); }));
 			CLI_CHECK(Add(2, GetProfilerCategoryListMemory(), GetProfilerCategoryMemory, [](auto* C) { return Json(C->Memory); }));
-			CLI_CHECK(Add(3, GetProfilerCategoryListCounting(), GetProfilerCategoryCounting, [](auto* C) { return Json(C->Count); }));
+			CLI_CHECK(Add(3, GetProfilerCategoryListCounting(), GetProfilerCategoryCounting, [](auto* C) { return Json(C->Count.load()); }));
 			const u64 Usage = Device.GetUsedDeviceLocalMemoryBytes();
 			Wall.push_back(WallMs); DeviceMemory.push_back(double(Usage));
 			if (KeepFrames) { Frame["device_local_memory_bytes"] = Usage; Frames.push_back(std::move(Frame)); }

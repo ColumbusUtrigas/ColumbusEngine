@@ -2,6 +2,7 @@
 
 #include <Core/Types.h>
 #include <Core/Timer.h>
+#include <atomic>
 #include <span>
 
 // Pastes after expanding, so COLUMBUS_UNIQUE_NAME(Marker) is Marker123 rather than Marker__LINE__.
@@ -13,7 +14,10 @@
 namespace Columbus
 {
 
-	// to be used with a macro, should be statically initialised
+	// to be used with a macro, should be statically initialised.
+	// A threaded one (IMPLEMENT_THREAD_CPU_PROFILING_COUNTER) is for threads other than the main one,
+	// which don't run in its frames: each measurement replaces the last (Latest, atomic), and each
+	// frame shows the latest there is.
 	struct ProfileCounterCPU
 	{
 		int Id;
@@ -21,8 +25,10 @@ namespace Columbus
 		double LastTime;
 		const char* Text;
 		const char* Category;
+		const bool bThreaded;
+		std::atomic<double> Latest = 0.0;
 
-		ProfileCounterCPU(const char* Text, const char* Category);
+		ProfileCounterCPU(const char* Text, const char* Category, bool bThreaded = false);
 	};
 
 	// to be used with a macro, should be statically initialised
@@ -51,10 +57,11 @@ namespace Columbus
 	};
 
 	// to be used with a macro, should be statically initialised
+	// Atomic: any thread can count
 	struct ProfileCounterCounting
 	{
 		int Id;
-		u64 Count;
+		std::atomic<u64> Count;
 
 		const char* Text;
 		const char* Category;
@@ -74,6 +81,7 @@ namespace Columbus
  
 	#define DECLARE_CPU_PROFILING_COUNTER(counter) extern Columbus::ProfileCounterCPU counter;
 	#define IMPLEMENT_CPU_PROFILING_COUNTER(text, category, counter) Columbus::ProfileCounterCPU counter (text, category);
+	#define IMPLEMENT_THREAD_CPU_PROFILING_COUNTER(text, category, counter) Columbus::ProfileCounterCPU counter (text, category, true);
 
 	#define DECLARE_MEMORY_PROFILING_COUNTER(counter) extern Columbus::ProfileCounterMemory counter;
 	#define IMPLEMENT_MEMORY_PROFILING_COUNTER(text, category, counter) Columbus::ProfileCounterMemory counter (text, category);
@@ -94,6 +102,9 @@ namespace Columbus
 	void AddProfilingCount(ProfileCounterCounting& Counter, u64 Count);
 	void RemoveProfilingCount(ProfileCounterCounting& Counter, u64 Count);
 	void SetProfilingCount(ProfileCounterCounting& Counter, u64 Count);
+
+	// Times a threaded counter's measurement, from its thread
+	void SetProfilingTime(ProfileCounterCPU& Counter, double Milliseconds);
 
 	// call it once per frame
  	void ResetProfiling();

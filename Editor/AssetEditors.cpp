@@ -5,6 +5,7 @@
 #include "Common/Image/Image.h"
 #include "Core/Serialisation.h"
 #include "Editor/CommonUI.h"
+#include "Editor/EditorPanels.h"
 #include "Graphics/UIIcons.h"
 #include "Graphics/DebugUI.h"
 #include "Graphics/GPUResources.h"
@@ -12,6 +13,7 @@
 #include "Scene/MeshAsset.h"
 #include "Scene/Project.h"
 #include "Scene/TextureAsset.h"
+#include "System/Log.h"
 
 #include "Lib/nativefiledialog/src/include/nfd.h"
 
@@ -20,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <memory>
 #include <unordered_map>
 
@@ -3038,6 +3041,815 @@ namespace Columbus
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Audio editor
+
+	// New events are registered under "Audio.__EditorNewEvent<N>" until saved.
+	static constexpr const char* AudioEditorTransientPrefix = "Audio.__EditorNewEvent";
+	static constexpr u32         AudioWaveformMaxColumns    = 4096;
+
+	static ImVec4 GetAudioEditorColour()
+	{
+		return DebugUI::Srgb(0xF0876A);
+	}
+
+	static bool IsTransientAudioEditorPath(const std::string& Path)
+	{
+		return Path.starts_with(AudioEditorTransientPrefix);
+	}
+
+	// One preview plays at a time, whichever document started it.
+	struct HAudioEditorPreview
+	{
+		HAudioEditorState* Owner = nullptr;
+		HSoundHandle       Handle;
+		const Sound*       Clip = nullptr;
+		HSoundPlayback     Started;       // the event's playback when it started: volume and pitch follow edits
+		double             LastTime = 0.0; // where it was last frame: did it end, or was it stopped?
+	};
+	static HAudioEditorPreview GAudioPreview;
+
+	// The sound a document shows and plays: its own, or the event's clip picked last (or chosen to show).
+	static const Sound* GetShownSound(const HAudioEditorState& AudioState)
+	{
+		if (const SoundEvent* Event = AudioState.CurrentEvent.Get())
+		{
+			if (AudioState.ShownClip >= 0 && AudioState.ShownClip < (int)Event->Clips.size())
+			{
+				if (const Sound* Clip = Event->Clips[AudioState.ShownClip].Clip.Get())
+					return Clip;
+			}
+			return Event->GetFirstSound();
+		}
+		return AudioState.CurrentSound.Get();
+	}
+
+	static bool IsAudioPreviewPlaying(const HAudioEditorState& AudioState, EngineWorld& World)
+	{
+		return GAudioPreview.Owner == &AudioState && World.Audio.IsPlaying(GAudioPreview.Handle);
+	}
+
+	static void StopAudioPreview(EngineWorld& World)
+	{
+		World.Audio.Stop(GAudioPreview.Handle, 0.01f);
+		GAudioPreview = {};
+	}
+
+	static int CountPlayableClips(const SoundEvent& Event)
+	{
+		int Count = 0;
+		for (const HSoundEventClip& Entry : Event.Clips)
+			Count += Entry.Clip.IsValid() && Entry.Clip->IsValid() ? 1 : 0;
+		return Count;
+	}
+
+	// bTrigger: an event plays as the game plays it (a pick, its variation, limits), where the
+	// listener is, from the start unless it has a single clip. Otherwise the shown sound plays on
+	// from the playhead: sounds, and events after seeking.
+	static void StartAudioPreview(HAudioEditorState& AudioState, EngineWorld& World, bool bTrigger)
+	{
+		StopAudioPreview(World);
+
+		const SoundEvent* Event = AudioState.CurrentEvent.Get();
+		if (Event != nullptr && bTrigger)
+		{
+			if (CountPlayableClips(*Event) != 1)
+				AudioState.Cursor = 0.0f;
+
+			HSoundPlay Play;
+			Play.Position  = World.Audio.GetListener().Position;
+			Play.StartTime = AudioState.Cursor;
+			GAudioPreview.Handle = World.Audio.Play(AudioState.CurrentEvent, Play);
+			if (!World.Audio.IsPlaying(GAudioPreview.Handle))
+				return; // nothing to pick, or refused by its limit or cooldown
+
+			AudioState.ShownClip  = Event->Runtime.LastPick;
+			GAudioPreview.Owner   = &AudioState;
+			GAudioPreview.Clip    = World.Audio.GetSound(GAudioPreview.Handle);
+			GAudioPreview.Started = Event->Playback;
+			GAudioPreview.LastTime = AudioState.Cursor;
+			return;
+		}
+
+		const Sound* Clip = GetShownSound(AudioState);
+		if (Clip == nullptr || !Clip->IsValid())
+			return;
+
+		if (AudioState.Cursor >= (float)Clip->GetDuration() - 0.001f)
+			AudioState.Cursor = 0.0f;
+
+		HSoundPlay Play;
+		Play.StartTime = AudioState.Cursor;
+
+		HSoundPlayback Playback;
+		if (Event != nullptr)
+		{
+			// The clip shown, as the event plays it, without variation
+			const auto Entry = std::find_if(Event->Clips.begin(), Event->Clips.end(), [Clip](const HSoundEventClip& Entry) { return Entry.Clip.Get() == Clip; });
+			if (Entry == Event->Clips.end())
+				return;
+
+			Playback = Event->Playback;
+			Playback.bSpatial = false;
+			GAudioPreview.Handle = World.Audio.Play(Entry->Clip, Playback, Play);
+		}
+		else
+		{
+			Playback.Bus   = EAudioBus::UI;
+			Playback.bLoop = AudioState.bLoopPreview;
+			GAudioPreview.Handle = World.Audio.Play(AudioState.CurrentSound, Playback, Play);
+		}
+
+		GAudioPreview.Owner    = &AudioState;
+		GAudioPreview.Clip     = Clip;
+		GAudioPreview.Started  = Playback;
+		GAudioPreview.LastTime = AudioState.Cursor;
+	}
+
+	// Every frame: the playhead follows the preview, which follows the event's volume and pitch and
+	// the listener. A looped event preview plays the event again when it ends, a new pick each time.
+	static void UpdateAudioPreview(EngineWorld& World)
+	{
+		HAudioEditorState* Owner = GAudioPreview.Owner;
+		if (Owner == nullptr)
+			return;
+
+		// Ended, stopped by the world (Play In Editor clears it), or its sound changed
+		if (!World.Audio.IsPlaying(GAudioPreview.Handle) || GetShownSound(*Owner) != GAudioPreview.Clip)
+		{
+			const bool bEnded = World.Audio.GetSound(GAudioPreview.Handle) == nullptr && GAudioPreview.Clip != nullptr
+				&& GAudioPreview.LastTime + 0.1 >= GAudioPreview.Clip->GetDuration();
+			StopAudioPreview(World);
+			if (!Owner->bScrubbing && !Owner->bResumeAfterScrub)
+				Owner->Cursor = 0.0f;
+			if (bEnded && Owner->bLoopPreview && Owner->CurrentEvent.IsValid())
+				StartAudioPreview(*Owner, World, true);
+			return;
+		}
+
+		GAudioPreview.LastTime = World.Audio.GetPlaybackTime(GAudioPreview.Handle);
+		if (!Owner->bScrubbing)
+			Owner->Cursor = (float)GAudioPreview.LastTime;
+
+		if (const SoundEvent* Event = Owner->CurrentEvent.Get())
+		{
+			World.Audio.SetVolume(GAudioPreview.Handle, Event->Playback.Volume / Math::Max(GAudioPreview.Started.Volume, 0.0001f));
+			World.Audio.SetPitch(GAudioPreview.Handle, Event->Playback.Pitch / Math::Max(GAudioPreview.Started.Pitch, 0.01f));
+			World.Audio.SetPosition(GAudioPreview.Handle, World.Audio.GetListener().Position);
+		}
+	}
+
+	// Min and max of each column of frames, per channel, built again when the shown sound changes.
+	static void UpdateAudioWaveform(HAudioEditorState& AudioState)
+	{
+		const Sound* Clip = GetShownSound(AudioState);
+		if (Clip == AudioState.WaveformOf)
+			return;
+
+		AudioState.WaveformOf = Clip;
+		for (int Channel = 0; Channel < 2; Channel++)
+		{
+			AudioState.WaveformMin[Channel].clear();
+			AudioState.WaveformMax[Channel].clear();
+		}
+		if (Clip == nullptr || !Clip->IsValid())
+			return;
+
+		// Decoded for the picture, once: an encoded sound keeps no samples
+		std::vector<i16> Decoded;
+		if (Clip->IsEncoded() && !DecodeSoundToPCM(*Clip, Decoded))
+			return;
+
+		const u64  FrameCount = Clip->GetFrameCount();
+		const u32  Channels   = Clip->Channels;
+		const u32  Columns    = (u32)std::min<u64>(FrameCount, AudioWaveformMaxColumns);
+		const i16* Samples    = Clip->IsEncoded() ? Decoded.data() : Clip->GetSamples();
+		if (Clip->IsEncoded() && Decoded.size() < FrameCount * Channels)
+			return;
+
+		for (u32 Channel = 0; Channel < Channels; Channel++)
+		{
+			AudioState.WaveformMin[Channel].resize(Columns);
+			AudioState.WaveformMax[Channel].resize(Columns);
+		}
+
+		for (u32 Column = 0; Column < Columns; Column++)
+		{
+			const u64 Begin = Column * FrameCount / Columns;
+			const u64 End   = std::max(Begin + 1, (Column + 1) * FrameCount / Columns);
+			for (u32 Channel = 0; Channel < Channels; Channel++)
+			{
+				i16 Min = INT16_MAX, Max = INT16_MIN;
+				for (u64 Frame = Begin; Frame < End; Frame++)
+				{
+					const i16 Value = Samples[Frame * Channels + Channel];
+					Min = std::min(Min, Value);
+					Max = std::max(Max, Value);
+				}
+				AudioState.WaveformMin[Channel][Column] = Min / 32768.0f;
+				AudioState.WaveformMax[Channel][Column] = Max / 32768.0f;
+			}
+		}
+	}
+
+	// 1:05.250, or 5.250 under a minute
+	static std::string FormatAudioTime(double Seconds)
+	{
+		char Text[32];
+		const int Minutes = (int)(Seconds / 60.0);
+		if (Minutes > 0)
+			snprintf(Text, sizeof(Text), "%d:%06.3f", Minutes, Seconds - Minutes * 60.0);
+		else
+			snprintf(Text, sizeof(Text), "%.3f", Seconds);
+		return Text;
+	}
+
+	bool OpenAudioAsset(HAudioEditorState& AudioState, const std::string& RelativePath)
+	{
+		AudioState.CurrentSound = {};
+		AudioState.CurrentEvent = {};
+		AudioState.WaveformOf   = nullptr;
+		AudioState.Cursor       = 0.0f;
+
+		std::string Extension = std::filesystem::path(RelativePath).extension().string();
+		std::transform(Extension.begin(), Extension.end(), Extension.begin(), [](unsigned char Character) { return (char)tolower(Character); });
+
+		if (Extension == ".csnd")
+		{
+			AudioState.CurrentEvent.Path = RelativePath;
+			AudioState.CurrentEvent.Resolve();
+			return AudioState.CurrentEvent.IsValid();
+		}
+
+		// A .cas may be any asset: only a sound's opens here
+		const std::string AbsolutePath = (std::filesystem::path(GCurrentProject->DataPath) / RelativePath).string();
+		if (Extension == ".cas" && GetAssetTypeFromPath(AbsolutePath) != Reflection::FindStruct<Sound>())
+			return false;
+
+		AudioState.CurrentSound.Path = RelativePath;
+		AudioState.CurrentSound.Resolve();
+		return AudioState.CurrentSound.IsValid();
+	}
+
+	static bool CreateTransientSoundEvent(HAudioEditorState& AudioState)
+	{
+		AudioState.CurrentSound = {};
+		AudioState.WaveformOf   = nullptr;
+		AudioState.Cursor       = 0.0f;
+
+		static int NextTransientIndex = 1;
+		const std::string TransientPath = AudioEditorTransientPrefix + std::to_string(NextTransientIndex++);
+		AudioState.CurrentEvent = AssetSystem::Get().RegisterAssetRef(new SoundEvent(), TransientPath);
+		return AudioState.CurrentEvent.IsValid();
+	}
+
+	void DestroyAudioEditor(HAudioEditorState& AudioState, EngineWorld& World)
+	{
+		if (GAudioPreview.Owner == &AudioState)
+			StopAudioPreview(World);
+
+		AudioState.CurrentSound = {};
+		AudioState.CurrentEvent = {};
+		AudioState.WaveformOf   = nullptr;
+	}
+
+	// Opens a sound or event in its own document (or its tab, when already open).
+	static void OpenAudioDocument(const HDocumentHost<HAudioEditorState>& Host, const std::string& RelativePath)
+	{
+		if (Host.Find(RelativePath) != nullptr)
+			return;
+
+		HAudioEditorState& Document = Host.Create();
+		if (!OpenAudioAsset(Document, RelativePath))
+		{
+			Log::Error("Couldn't open %s as a sound or sound event", RelativePath.c_str());
+			Host.Close(Document);
+		}
+	}
+
+	static void DrawAudioToolbar(EngineWorld& World, HAudioEditorState& AudioState, const HDocumentHost<HAudioEditorState>& Host)
+	{
+		const std::filesystem::path DefaultPath = std::filesystem::path(GCurrentProject->DataPath) / "Audio";
+
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 6.0f));
+		if (ImGui::Button(ICON_PLUS " New Event"))
+		{
+			HAudioEditorState& Document = Host.Create();
+			if (!CreateTransientSoundEvent(Document))
+				Host.Close(Document);
+		}
+		ImGui::SameLine();
+		if (ImGui::Button(ICON_FOLDER_OPEN " Open"))
+		{
+			char* Path = nullptr;
+			if (NFD_OpenDialog("csnd,cas,wav,ogg,mp3", DefaultPath.string().c_str(), &Path) == NFD_OKAY)
+			{
+				OpenAudioDocument(Host, AssetSystem::Get().MakePathRelativeToBakedFolder(Path));
+				free(Path);
+			}
+		}
+		ImGui::SameLine();
+		if (ImGui::Button(ICON_IMPORT " Import"))
+		{
+			char* Path = nullptr;
+			const std::filesystem::path SourceDefaultPath = std::filesystem::path(GCurrentProject->BasePath) / "DataSrc";
+			if (NFD_OpenDialog("wav,ogg,mp3", SourceDefaultPath.string().c_str(), &Path) == NFD_OKAY)
+			{
+				const std::string SourcePath = Path;
+				free(Path);
+
+				// Mirrors DataSrc in Data; from elsewhere into Data/Audio
+				std::filesystem::path ImportPath = AssetSystem::Get().IsPathInSourceFolder(SourcePath)
+					? std::filesystem::path(GCurrentProject->DataPath) / AssetSystem::Get().MakePathRelativeToSourceFolder(SourcePath)
+					: DefaultPath / std::filesystem::path(SourcePath).filename();
+				ImportPath.replace_extension(".cas");
+
+				std::unique_ptr<Sound> Imported(ImportSoundFromSource(SourcePath.c_str()));
+				std::error_code Error;
+				std::filesystem::create_directories(ImportPath.parent_path(), Error);
+				if (Imported != nullptr && SaveSoundAsset(*Imported, ImportPath.string().c_str()))
+				{
+					const std::string RelativePath = AssetSystem::Get().MakePathRelativeToBakedFolder(ImportPath.string());
+					AssetSystem::Get().ReloadAsset(RelativePath); // when a sound there is loaded already
+					OpenAudioDocument(Host, RelativePath);
+				}
+			}
+		}
+		ImGui::SameLine();
+
+		// Events save as JSON; sounds save their settings, and only as a .cas: a sound file in
+		// Data has nowhere to keep them.
+		SoundEvent* Event = AudioState.CurrentEvent.Get();
+		Sound*      Clip  = AudioState.CurrentSound.Get();
+		const bool  bCookedSound = Clip != nullptr && AudioState.CurrentSound.Path.ends_with(".cas");
+		ImGui::BeginDisabled(Event == nullptr && !bCookedSound);
+		if (ImGui::Button(ICON_SAVE " Save"))
+		{
+			if (Event != nullptr)
+			{
+				std::string RelativePath = IsTransientAudioEditorPath(AudioState.CurrentEvent.Path) ? std::string() : AudioState.CurrentEvent.Path;
+				if (RelativePath.empty())
+				{
+					std::error_code Error;
+					std::filesystem::create_directories(DefaultPath, Error);
+					char* Path = nullptr;
+					if (NFD_SaveDialog("csnd", DefaultPath.string().c_str(), &Path) == NFD_OKAY)
+					{
+						std::string AbsolutePath = Path;
+						free(Path);
+						if (!AbsolutePath.ends_with(".csnd"))
+							AbsolutePath += ".csnd";
+						RelativePath = AssetSystem::Get().MakePathRelativeToBakedFolder(AbsolutePath);
+					}
+				}
+
+				if (!RelativePath.empty())
+				{
+					const std::filesystem::path AbsolutePath = std::filesystem::path(GCurrentProject->DataPath) / RelativePath;
+					const bool bWasTransient = IsTransientAudioEditorPath(AudioState.CurrentEvent.Path);
+					if (SaveSoundEventAsset(*Event, AbsolutePath.string().c_str()) && bWasTransient)
+					{
+						if (GAudioPreview.Owner == &AudioState)
+							StopAudioPreview(World);
+						OpenAudioAsset(AudioState, RelativePath);
+					}
+				}
+			}
+			else if (bCookedSound)
+			{
+				// Loaded again after: where its data is in the file may have moved
+				StopAudioPreview(World);
+				const std::filesystem::path AbsolutePath = std::filesystem::path(GCurrentProject->DataPath) / AudioState.CurrentSound.Path;
+				if (SaveSoundAsset(*Clip, AbsolutePath.string().c_str()))
+					AssetSystem::Get().ReloadAsset(AudioState.CurrentSound.Path);
+				else
+					Log::Error("Couldn't save sound %s", AbsolutePath.string().c_str());
+			}
+		}
+		ImGui::EndDisabled();
+		if (Clip != nullptr && !bCookedSound && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+			ImGui::SetTooltip("A sound file in Data plays as it is and has nowhere to keep settings.\nImport it from DataSrc into a .cas to change them.");
+		ImGui::PopStyleVar();
+	}
+
+	// The waveform, channel above channel, with a time ruler and the playhead. Click or drag to
+	// move the playhead; a playing preview carries on from where it is let go.
+	static void DrawAudioWaveform(EngineWorld& World, HAudioEditorState& AudioState)
+	{
+		const Sound* Clip = GetShownSound(AudioState);
+		if (Clip == nullptr || !Clip->IsValid() || AudioState.WaveformMin[0].empty())
+		{
+			Editor::EmptyState(AudioState.CurrentEvent.IsValid() ? "The event has no sounds" : "Open or import a sound",
+				AudioState.CurrentEvent.IsValid() ? "Drop sounds here, or add clips in the properties." : "to see its waveform.");
+			return;
+		}
+
+		const DebugUI::HTheme& Theme = DebugUI::GetTheme();
+		const double Duration = Clip->GetDuration();
+
+		const ImVec2 Origin = ImGui::GetCursorScreenPos();
+		const ImVec2 Size   = ImGui::GetContentRegionAvail();
+		if (Size.x < 8.0f || Size.y < 8.0f)
+			return;
+
+		ImGui::InvisibleButton("##Waveform", Size);
+		const bool bHovered = ImGui::IsItemHovered();
+		const bool bActive  = ImGui::IsItemActive();
+
+		const float Padding = 12.0f;
+		const float RulerHeight = ImGui::GetFontSize() + 8.0f;
+		const float Left  = Origin.x + Padding;
+		const float Width = Math::Max(1.0f, Size.x - Padding * 2.0f);
+		const float Top   = Origin.y + RulerHeight;
+		const float LanesHeight = Math::Max(1.0f, Size.y - RulerHeight - Padding);
+		const auto TimeToX = [&](double Time) { return Left + (float)(Time / Duration) * Width; };
+		const auto XToTime = [&](float X) { return std::clamp((double)(X - Left) / Width, 0.0, 1.0) * Duration; };
+
+		// Scrubbing: the preview stops while dragging and resumes from the release
+		if (bActive)
+		{
+			if (!AudioState.bScrubbing)
+			{
+				AudioState.bScrubbing = true;
+				AudioState.bResumeAfterScrub = IsAudioPreviewPlaying(AudioState, World);
+				if (AudioState.bResumeAfterScrub)
+					StopAudioPreview(World);
+			}
+			AudioState.Cursor = (float)XToTime(ImGui::GetIO().MousePos.x);
+		}
+		else if (AudioState.bScrubbing)
+		{
+			AudioState.bScrubbing = false;
+			if (AudioState.bResumeAfterScrub)
+				StartAudioPreview(AudioState, World, false);
+			AudioState.bResumeAfterScrub = false;
+		}
+
+		ImDrawList* DrawList = ImGui::GetWindowDrawList();
+		const ImU32 RulerText  = ImGui::ColorConvertFloat4ToU32(Theme.TextFaint);
+		const ImU32 RulerTick  = ImGui::ColorConvertFloat4ToU32(Theme.Border);
+		const ImVec4 Colour    = GetAudioEditorColour();
+		const ImU32 Played     = ImGui::ColorConvertFloat4ToU32(Colour);
+		const ImU32 Unplayed   = ImGui::ColorConvertFloat4ToU32(ImVec4(Colour.x, Colour.y, Colour.z, 0.55f));
+
+		// Ruler: a tick about every 80 pixels, at a round time
+		static const double Steps[] = { 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600 };
+		double Step = Steps[std::size(Steps) - 1];
+		for (double Candidate : Steps)
+		{
+			if (Candidate / Duration * Width >= 80.0f)
+			{
+				Step = Candidate;
+				break;
+			}
+		}
+		const int Decimals = Step < 0.01 ? 3 : (Step < 0.1 ? 2 : (Step < 1.0 ? 1 : 0));
+		for (double Time = 0.0; Time <= Duration + Step * 0.001; Time += Step)
+		{
+			const float X = TimeToX(Time);
+			DrawList->AddLine(ImVec2(X, Top - 5.0f), ImVec2(X, Top + LanesHeight), RulerTick, 1.0f);
+			char Label[32];
+			snprintf(Label, sizeof(Label), "%.*f s", Decimals, Time);
+			if (X + 3.0f + ImGui::CalcTextSize(Label).x <= Origin.x + Size.x) // the last may not fit
+				DrawList->AddText(ImVec2(X + 3.0f, Origin.y + 3.0f), RulerText, Label);
+		}
+
+		// Lanes: one per channel, each column's min to max
+		const u32   Channels   = Clip->Channels;
+		const float LaneHeight = LanesHeight / Channels;
+		const u32   Columns    = (u32)AudioState.WaveformMin[0].size();
+		const float CursorX    = TimeToX(AudioState.Cursor);
+		for (u32 Channel = 0; Channel < Channels; Channel++)
+		{
+			const float LaneTop = Top + LaneHeight * Channel;
+			const float Centre  = LaneTop + LaneHeight * 0.5f;
+			const float Half    = LaneHeight * 0.45f;
+			DrawList->AddLine(ImVec2(Left, Centre), ImVec2(Left + Width, Centre), RulerTick, 1.0f);
+
+			const std::vector<float>& Mins = AudioState.WaveformMin[Channel];
+			const std::vector<float>& Maxs = AudioState.WaveformMax[Channel];
+			const int Pixels = (int)Width;
+			for (int Pixel = 0; Pixel < Pixels; Pixel++)
+			{
+				const u32 Begin = (u32)((u64)Pixel * Columns / Pixels);
+				const u32 End   = std::max(Begin + 1, (u32)((u64)(Pixel + 1) * Columns / Pixels));
+				float Min = 1.0f, Max = -1.0f;
+				for (u32 Column = Begin; Column < End && Column < Columns; Column++)
+				{
+					Min = std::min(Min, Mins[Column]);
+					Max = std::max(Max, Maxs[Column]);
+				}
+				if (Max < Min)
+					continue;
+
+				const float X = Left + Pixel + 0.5f;
+				// At least a pixel tall, so silence still reads as a line
+				const float Y0 = Centre - Max * Half;
+				const float Y1 = Math::Max(Centre - Min * Half, Y0 + 1.0f);
+				DrawList->AddLine(ImVec2(X, Y0), ImVec2(X, Y1), X <= CursorX ? Played : Unplayed, 1.0f);
+			}
+
+			if (Channels > 1)
+				DrawList->AddText(ImVec2(Left + 4.0f, LaneTop + 4.0f), RulerText, Channel == 0 ? "L" : "R");
+		}
+
+		// Hovered time, then the playhead over everything
+		if (bHovered && !bActive)
+		{
+			const float X = std::clamp(ImGui::GetIO().MousePos.x, Left, Left + Width);
+			DrawList->AddLine(ImVec2(X, Top), ImVec2(X, Top + LanesHeight), ImGui::ColorConvertFloat4ToU32(Theme.TextFaint), 1.0f);
+			ImGui::SetTooltip("%s s", FormatAudioTime(XToTime(X)).c_str());
+		}
+		DrawList->AddLine(ImVec2(CursorX, Top - 5.0f), ImVec2(CursorX, Top + LanesHeight), DebugUI::SrgbU32(0xFF5C46), 2.0f);
+		DrawList->AddTriangleFilled(ImVec2(CursorX - 5.0f, Top - 9.0f), ImVec2(CursorX + 5.0f, Top - 9.0f), ImVec2(CursorX, Top - 3.0f), DebugUI::SrgbU32(0xFF5C46));
+	}
+
+	static void DrawAudioTransport(EngineWorld& World, HAudioEditorState& AudioState)
+	{
+		const Sound* Clip     = GetShownSound(AudioState);
+		const bool   bPlaying = IsAudioPreviewPlaying(AudioState, World);
+		const double Duration = Clip != nullptr ? Clip->GetDuration() : 0.0;
+
+		ImGui::BeginDisabled(Clip == nullptr || !Clip->IsValid());
+		if (Editor::IconButton("##AudioToStart", ICON_SKIP_BACK, "Back to the start"))
+		{
+			AudioState.Cursor = 0.0f;
+			if (bPlaying)
+				StartAudioPreview(AudioState, World, false);
+		}
+		ImGui::SameLine();
+		if (Editor::IconButton("##AudioPlay", bPlaying ? ICON_PAUSE : ICON_PLAY, bPlaying ? "Pause (Space)" : "Play (Space)", bPlaying))
+		{
+			if (bPlaying)
+				StopAudioPreview(World); // the playhead stays where it was
+			else
+				StartAudioPreview(AudioState, World, true);
+		}
+		ImGui::SameLine();
+		if (Editor::IconButton("##AudioStop", ICON_SQUARE, "Stop"))
+		{
+			if (bPlaying)
+				StopAudioPreview(World);
+			AudioState.Cursor = 0.0f;
+		}
+		ImGui::SameLine();
+		const SoundEvent* Event = AudioState.CurrentEvent.Get();
+		const char* LoopTooltip = Event == nullptr ? "Loop the preview"
+			: (Event->Playback.bLoop ? "The event loops" : "Play the event again when it ends, a new pick each time");
+		if (Editor::IconButton("##AudioLoop", ICON_REFRESH, LoopTooltip, AudioState.bLoopPreview || (Event != nullptr && Event->Playback.bLoop)))
+		{
+			AudioState.bLoopPreview = !AudioState.bLoopPreview;
+			if (bPlaying && Event == nullptr) // a sound loops in its voice; an event is played again by the editor
+				StartAudioPreview(AudioState, World, false);
+		}
+		ImGui::EndDisabled();
+
+		ImGui::SameLine();
+		Editor::ToolbarDivider();
+		ImGui::SameLine();
+		ImGui::AlignTextToFramePadding();
+		ImGui::PushFont(DebugUI::GetFont(DebugUI::EFont::Mono), 0.0f);
+		ImGui::TextUnformatted(FormatAudioTime(AudioState.Cursor).c_str());
+		ImGui::SameLine();
+		Editor::TextFaint("/ %s s", FormatAudioTime(Duration).c_str());
+		ImGui::PopFont();
+
+		if (Event != nullptr)
+		{
+			ImGui::SameLine();
+			Editor::ToolbarDivider();
+			ImGui::SameLine();
+			ImGui::AlignTextToFramePadding();
+			Editor::TextFaint("Plays on %s%s", GetAudioBusName(Event->Playback.Bus), Event->Playback.bSpatial ? ", spatial (previewed where the camera is)" : "");
+		}
+
+		// Space plays and pauses while the workspace has focus and no text field does
+		if (Clip != nullptr && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Space, false))
+		{
+			if (bPlaying)
+				StopAudioPreview(World);
+			else
+				StartAudioPreview(AudioState, World, true);
+		}
+	}
+
+	// Fields set the path of a reference only: load what each clip names now.
+	static void ResolveSoundEventClips(SoundEvent& Event)
+	{
+		for (HSoundEventClip& Entry : Event.Clips)
+		{
+			const std::string Loaded = Entry.Clip.Record != nullptr ? Entry.Clip.Record->Path : std::string();
+			if (Entry.Clip.Path == Loaded)
+				continue;
+
+			AssetRef<Sound> Clip(Entry.Clip.Path);
+			if (!Clip.Path.empty())
+				Clip.Resolve();
+			Entry.Clip = std::move(Clip);
+		}
+	}
+
+	static void DrawAudioBytes(const char* Label, double Bytes, const char* Note)
+	{
+		if (Bytes >= 1024.0 * 1024.0)
+			Editor::PropertyText(Label, "%.2f MB%s", Bytes / (1024.0 * 1024.0), Note);
+		else
+			Editor::PropertyText(Label, "%.1f KB%s", Bytes / 1024.0, Note);
+	}
+
+	static void DrawSoundInfo(const Sound& Clip)
+	{
+		static const char* Formats[] = { "PCM", "ADPCM", "Vorbis" };
+		static const char* Modes[]   = { "Decompressed on load", "Compressed in memory", "Streamed" };
+
+		Editor::PropertyText("Sample Rate", "%u Hz", Clip.SampleRate);
+		Editor::PropertyText("Channels", "%s", Clip.Channels == 1 ? "Mono" : "Stereo");
+		Editor::PropertyText("Duration", "%s s", FormatAudioTime(Clip.GetDuration()).c_str());
+		Editor::PropertyText("Frames", "%llu", (unsigned long long)Clip.GetFrameCount());
+
+		const bool bCooked = !Clip.FilePath.empty() && Clip.FilePath.ends_with(".cas");
+		if (bCooked)
+		{
+			Editor::PropertyText("Format", "%s, %s", Formats[(int)Clip.Format], Modes[(int)Clip.ImportSettings.LoadMode]);
+			DrawAudioBytes("Stored", (double)Clip.Data.GetStoredSize(), "");
+		}
+		DrawAudioBytes("In Memory", (double)Clip.GetLoadedSize(), Clip.IsStreamed() ? " (read from disk as it plays)" : "");
+		if (!Clip.SourcePath.empty())
+			Editor::PropertyText("Source", "%s", Clip.SourcePath.c_str());
+		if (bCooked && Clip.Source.GetStoredSize() > 0)
+			DrawAudioBytes("Source Kept", (double)Clip.Source.GetStoredSize(), " (for importing again; not cooked)");
+	}
+
+	static void DrawAudioProperties(EngineWorld& World, HAudioEditorState& AudioState, const HDocumentHost<HAudioEditorState>& Host)
+	{
+		if (SoundEvent* Event = AudioState.CurrentEvent.Get())
+		{
+			const bool bUnsaved = IsTransientAudioEditorPath(AudioState.CurrentEvent.Path);
+			Editor::AssetHeader(ICON_VOLUME, GetAudioEditorColour(), bUnsaved ? std::string() : AudioState.CurrentEvent.Path, "Unsaved sound event");
+
+			if (ImGui::BeginChild("AudioPropertiesPanel", ImVec2(0.0f, 0.0f), false))
+			{
+				Editor::SectionTitle("Event");
+				if (Editor::Reflection_EditStructContents((char*)Event, Reflection::FindStruct<SoundEvent>()))
+					ResolveSoundEventClips(*Event);
+
+				// The clip the waveform shows: picked by the last play, or chosen here
+				Editor::SectionTitle("Sound");
+				if (Event->Clips.empty())
+				{
+					Editor::TextFaint("No clips: add some above, or drop sounds on the waveform.");
+				}
+				else
+				{
+					const int Shown = Math::Clamp(AudioState.ShownClip, 0, (int)Event->Clips.size() - 1);
+					const auto ClipName = [&](int Index)
+					{
+						const std::string& Path = Event->Clips[Index].Clip.Path;
+						return std::to_string(Index) + ": " + (Path.empty() ? std::string("(none)") : std::filesystem::path(Path).filename().string());
+					};
+					Editor::PropertyLabel("Showing", "The clip the waveform shows. Playing the event shows the clip it picks.");
+					ImGui::SetNextItemWidth(-1.0f);
+					if (ImGui::BeginCombo("##ShownClip", ClipName(Shown).c_str()))
+					{
+						for (int Index = 0; Index < (int)Event->Clips.size(); Index++)
+						{
+							ImGui::PushID(Index);
+							if (ImGui::Selectable(ClipName(Index).c_str(), Index == Shown))
+								AudioState.ShownClip = Index;
+							ImGui::PopID();
+						}
+						ImGui::EndCombo();
+					}
+
+					const HSoundEventClip& Entry = Event->Clips[Shown];
+					if (const Sound* Clip = Entry.Clip.Get())
+					{
+						DrawSoundInfo(*Clip);
+						ImGui::Spacing();
+						if (ImGui::Button(ICON_EXTERNAL " Open Sound"))
+							OpenAudioDocument(Host, Entry.Clip.Path);
+					}
+					else
+						Editor::TextFaint("%s", Entry.Clip.Path.empty() ? "No sound picked for this clip." : "The sound couldn't be loaded.");
+				}
+			}
+			ImGui::EndChild();
+			return;
+		}
+
+		Sound* Clip = AudioState.CurrentSound.Get();
+		if (Clip == nullptr)
+		{
+			Editor::EmptyState("No sound loaded", "Open or import one from the toolbar, or from Assets.");
+			return;
+		}
+
+		Editor::AssetHeader(ICON_MUSIC, GetAudioEditorColour(), AudioState.CurrentSound.Path, "Unsaved sound");
+		if (ImGui::BeginChild("AudioPropertiesPanel", ImVec2(0.0f, 0.0f), false))
+		{
+			Editor::SectionTitle("Sound");
+			DrawSoundInfo(*Clip);
+
+			Editor::SectionTitle("Settings");
+			const bool bCooked = AudioState.CurrentSound.Path.ends_with(".cas");
+			ImGui::BeginDisabled(!bCooked);
+			Editor::Reflection_EditStructContents((char*)&Clip->Settings, Reflection::FindStruct<SoundSettings>());
+			ImGui::EndDisabled();
+			if (!bCooked)
+				Editor::TextFaint("A sound file plays as it is: import it into a .cas for settings.");
+
+			// Import settings: edited aside, applied by importing again from the source it keeps
+			if (bCooked)
+			{
+				Editor::SectionTitle("Import");
+				if (AudioState.PendingImportOf != Clip)
+				{
+					AudioState.PendingImportOf = Clip;
+					AudioState.PendingImport   = Clip->ImportSettings;
+				}
+				Editor::Reflection_EditStructContents((char*)&AudioState.PendingImport, Reflection::FindStruct<SoundImportSettings>());
+
+				const SoundImportSettings& Was = Clip->ImportSettings;
+				const SoundImportSettings& Now = AudioState.PendingImport;
+				const bool bChanged = Was.Format != Now.Format || Was.Quality != Now.Quality || Was.LoadMode != Now.LoadMode || Was.MaxSampleRate != Now.MaxSampleRate || Was.bForceMono != Now.bForceMono;
+
+				ImGui::Spacing();
+				if (ImGui::Button(bChanged ? ICON_REFRESH " Apply" : ICON_REFRESH " Reimport", bChanged))
+				{
+					StopAudioPreview(World);
+					const std::string RelativePath = AudioState.CurrentSound.Path;
+					const std::filesystem::path AbsolutePath = std::filesystem::path(GCurrentProject->DataPath) / RelativePath;
+					std::unique_ptr<Sound> Imported(ReimportSound(*Clip, Now));
+					if (Imported != nullptr && SaveSoundAsset(*Imported, AbsolutePath.string().c_str()))
+						AssetSystem::Get().ReloadAsset(RelativePath); // Clip is gone after this
+					else
+						Log::Error("Couldn't import %s again", RelativePath.c_str());
+				}
+				else if (bChanged)
+				{
+					ImGui::SameLine();
+					if (ImGui::Button("Revert"))
+						AudioState.PendingImport = Clip->ImportSettings;
+					Editor::TextFaint("Applying imports the sound again from its source.");
+				}
+			}
+		}
+		ImGui::EndChild();
+	}
+
+	void DrawAudioWorkspace(EngineWorld& World, HAudioEditorState& AudioState, const HDocumentHost<HAudioEditorState>& Host)
+	{
+		DrawAudioToolbar(World, AudioState, Host);
+		UpdateAudioWaveform(AudioState);
+
+		ImGui::Spacing();
+		const ImGuiStyle& Style = ImGui::GetStyle();
+		const ImVec2 WorkspaceSize = ImGui::GetContentRegionAvail();
+		const float TransportHeight = ImGui::GetFrameHeight() + Style.WindowPadding.y * 2.0f;
+		const float TopHeight = Math::Max(160.0f, WorkspaceSize.y - TransportHeight - Style.ItemSpacing.y);
+
+		if (ImGui::BeginChild("AudioWorkspaceTop", ImVec2(0.0f, TopHeight), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+		{
+			if (ImGui::BeginTable("AudioWorkspaceLayout", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerV, ImGui::GetContentRegionAvail()))
+			{
+				ImGui::TableSetupColumn("AudioWaveformColumn", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+				ImGui::TableSetupColumn("AudioPropertiesColumn", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+				ImGui::TableNextRow();
+
+				ImGui::TableSetColumnIndex(0);
+				if (BeginPreviewPanel("AudioWaveformPanel"))
+					DrawAudioWaveform(World, AudioState);
+				ImGui::EndChild();
+
+				// Sounds dropped on an event's waveform become its clips
+				SoundEvent* Event = AudioState.CurrentEvent.Get();
+				if (const Editor::HAssetDragPayload* Dragged = Editor::GetDraggedAsset();
+					Event != nullptr && Dragged != nullptr && Dragged->Type == Reflection::FindStruct<Sound>() && ImGui::BeginDragDropTarget())
+				{
+					if (const Editor::HAssetDragPayload* Dropped = Editor::AcceptAssetDrop())
+					{
+						HSoundEventClip Entry;
+						Entry.Clip.Path = Dropped->Path;
+						Entry.Clip.Resolve();
+						Event->Clips.push_back(std::move(Entry));
+						AudioState.ShownClip = (int)Event->Clips.size() - 1;
+					}
+					ImGui::EndDragDropTarget();
+				}
+
+				ImGui::TableSetColumnIndex(1);
+				DrawAudioProperties(World, AudioState, Host);
+
+				ImGui::EndTable();
+			}
+		}
+		ImGui::EndChild();
+
+		if (ImGui::BeginChild("AudioTransportPanel", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+			DrawAudioTransport(World, AudioState);
+		ImGui::EndChild();
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Documents
 
 	// The open documents of one asset workspace, shown as tabs. Only the active document holds the
@@ -3052,6 +3864,7 @@ namespace Columbus
 		const char* Icon         = "";
 		const char* UntitledName = "Untitled";
 
+		std::function<const char*(const TState&)> GetIcon;         // optional: an icon per document, instead of Icon
 		std::function<std::string(const TState&)>  GetPath;         // relative asset path; empty when not saved
 		std::function<void(TState&)>               ReleasePreview;  // editors with a preview: removes the document's scene content
 		std::function<void(TState&, EngineWorld&)> DestroyDocument; // frees the document's asset
@@ -3194,7 +4007,8 @@ namespace Columbus
 					const HDocument& Document = Documents[Index];
 					const std::string Path = GetPath(*Document.State);
 					const std::string Name = Path.empty() ? std::string(UntitledName) : std::filesystem::path(Path).stem().string();
-					const std::string Label = std::string(Icon) + " " + Name + "###Document" + std::to_string(Document.Id);
+					const char* DocumentIcon = GetIcon ? GetIcon(*Document.State) : Icon;
+					const std::string Label = std::string(DocumentIcon) + " " + Name + "###Document" + std::to_string(Document.Id);
 
 					// ImGui keeps its own selection: follow ours when it was changed by opening or closing.
 					const ImGuiTabItemFlags Flags = (Document.Id == ShownId && ShownId != LastShownId) ? ImGuiTabItemFlags_SetSelected : 0;
@@ -3302,9 +4116,36 @@ namespace Columbus
 
 	void RegisterAssetEditorWorkspaces()
 	{
+		auto AudioDocs = std::make_shared<TAssetDocuments<HAudioEditorState>>();
+		AudioDocs->Icon         = ICON_VOLUME;
+		AudioDocs->UntitledName = "New Sound Event";
+		AudioDocs->GetIcon      = [](const HAudioEditorState& State) { return State.CurrentEvent.Path.empty() ? ICON_MUSIC : ICON_VOLUME; };
+		AudioDocs->GetPath      = [](const HAudioEditorState& State)
+		{
+			if (!State.CurrentEvent.Path.empty())
+				return IsTransientAudioEditorPath(State.CurrentEvent.Path) ? std::string() : State.CurrentEvent.Path;
+			return State.CurrentSound.Path;
+		};
+		AudioDocs->DestroyDocument = [](HAudioEditorState& State, EngineWorld& World) { DestroyAudioEditor(State, World); };
 		HEditorWorkspace Audio;
-		Audio.Label = ICON_VOLUME " Audio";
-		Audio.Draw  = [](HEditorState&, EngineWorld&) { Editor::EmptyState("Audio editing is not built yet", "Audio events will be edited here."); };
+		Audio.Label      = ICON_VOLUME " Audio";
+		Audio.AssetTypes = { Reflection::FindStruct<Sound>(), Reflection::FindStruct<SoundEvent>() };
+		Audio.OpenAsset  = [AudioDocs](HEditorState&, EngineWorld& World, const std::string& Path)
+		{
+			return AudioDocs->OpenAsset(World, Path, [&](HAudioEditorState& State) { return OpenAudioAsset(State, Path); });
+		};
+		// No preview renderer: requests can be applied in the UI pass. The preview's playhead
+		// follows while other workspaces are shown.
+		Audio.UpdateAlways = [AudioDocs](HEditorState&, EngineWorld& World)
+		{
+			AudioDocs->ApplyRequests(World);
+			UpdateAudioPreview(World);
+		};
+		Audio.Draw = [AudioDocs](HEditorState&, EngineWorld& World)
+		{
+			DrawDocumentWorkspace(*AudioDocs, [&](HAudioEditorState& State, const auto& Host) { DrawAudioWorkspace(World, State, Host); });
+		};
+		Audio.Destroy = [AudioDocs](HEditorState&, EngineWorld& World) { AudioDocs->DestroyAll(World); };
 		RegisterEditorWorkspace(std::move(Audio));
 
 		auto TextureDocs = std::make_shared<TAssetDocuments<HTextureEditorState>>();

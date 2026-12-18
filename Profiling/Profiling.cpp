@@ -48,7 +48,7 @@ namespace Columbus
 		return Map[Category];
 	}
 
-	ProfileCounterCPU::ProfileCounterCPU(const char* Text, const char* Category) : Text(Text), Category(Category)
+	ProfileCounterCPU::ProfileCounterCPU(const char* Text, const char* Category, bool bThreaded) : Text(Text), Category(Category), bThreaded(bThreaded)
 	{
 		Time = 0;
 		LastTime = 0;
@@ -94,13 +94,23 @@ namespace Columbus
 
 	ProfileMarkerScopedCPU::~ProfileMarkerScopedCPU()
 	{
-		Marker.Time += Prof.Elapsed() * 1000;
+		const double Milliseconds = Prof.Elapsed() * 1000;
+		if (Marker.bThreaded)
+			Marker.Latest.store(Milliseconds, std::memory_order_relaxed);
+		else
+			Marker.Time += Milliseconds;
 	}
 
 	void ResetProfiling()
 	{
 		for (ProfileCounterCPU* Counter : GetCounterList<ProfileCounterCPU>())
 		{
+			if (Counter->bThreaded)
+			{
+				// the latest from its thread, for this frame and the last
+				Counter->LastTime = Counter->Time = Counter->Latest.load(std::memory_order_relaxed);
+				continue;
+			}
 			Counter->LastTime = Counter->Time;
 			Counter->Time = 0.0;
 		}
@@ -135,19 +145,27 @@ namespace Columbus
 		Counter.Memory = Bytes;
 	}
 
+	void SetProfilingTime(ProfileCounterCPU& Counter, double Milliseconds)
+	{
+		if (Counter.bThreaded)
+			Counter.Latest.store(Milliseconds, std::memory_order_relaxed);
+		else
+			Counter.Time = Milliseconds;
+	}
+
 	void AddProfilingCount(ProfileCounterCounting& Counter, u64 Count)
 	{
-		Counter.Count += Count;
+		Counter.Count.fetch_add(Count, std::memory_order_relaxed);
 	}
 
 	void RemoveProfilingCount(ProfileCounterCounting& Counter, u64 Count)
 	{
-		Counter.Count -= Count;
+		Counter.Count.fetch_sub(Count, std::memory_order_relaxed);
 	}
 
 	void SetProfilingCount(ProfileCounterCounting& Counter, u64 Count)
 	{
-		Counter.Count = Count;
+		Counter.Count.store(Count, std::memory_order_relaxed);
 	}
 
 	std::span<const char*> GetProfilerCategoryListCPU()

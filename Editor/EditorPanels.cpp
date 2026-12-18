@@ -9,6 +9,7 @@
 #include "Scene/AssetImport.h"
 #include "Scene/TextureAsset.h"
 #include "Animation/AnimationAsset.h"
+#include "Audio/AudioAssets.h"
 #include "Common/Image/Image.h"
 
 #include "Lib/imgui/imgui_internal.h"
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <unordered_set>
 
@@ -38,7 +40,8 @@ namespace Columbus
 		enum class EAssetSourceImportKind
 		{
 			Level,
-			Texture
+			Texture,
+			Sound
 		};
 
 		struct HAssetBrowserFormat
@@ -94,6 +97,16 @@ namespace Columbus
 			return Reflection::FindStruct<AnimClip>();
 		}
 
+		static const Reflection::Struct* GetSoundAssetStruct()
+		{
+			return Reflection::FindStruct<Sound>();
+		}
+
+		static const Reflection::Struct* GetSoundEventAssetStruct()
+		{
+			return Reflection::FindStruct<SoundEvent>();
+		}
+
 		static const HAssetBrowserFormat GAssetBrowserFormats[] =
 		{
 			{ ".clvl", EAssetSourceImportKind::Level,   GetLevelAssetStruct,    true,  true  },
@@ -107,6 +120,11 @@ namespace Columbus
 			{ ".cinput", EAssetSourceImportKind::Level, GetInputMapAssetStruct, true,  false },
 			{ ".cskel", EAssetSourceImportKind::Level,  GetSkeletonAssetStruct, true,  false },
 			{ ".canim", EAssetSourceImportKind::Level,  GetAnimClipAssetStruct, true,  false },
+			{ ".csnd", EAssetSourceImportKind::Level,   GetSoundEventAssetStruct, true, false },
+			// Sound files in Data play as they are; imported from DataSrc they become a .cas
+			{ ".wav",  EAssetSourceImportKind::Sound,   GetSoundAssetStruct,    true,  true  },
+			{ ".ogg",  EAssetSourceImportKind::Sound,   GetSoundAssetStruct,    true,  true  },
+			{ ".mp3",  EAssetSourceImportKind::Sound,   GetSoundAssetStruct,    true,  true  },
 			{ ".dds",  EAssetSourceImportKind::Texture, nullptr,                false, true  },
 			{ ".png",  EAssetSourceImportKind::Texture, nullptr,                false, true  },
 			{ ".jpg",  EAssetSourceImportKind::Texture, nullptr,                false, true  },
@@ -348,8 +366,8 @@ namespace Columbus
 	}
 
 	// Type filter chips of the asset browser
-	enum class EAssetFilter { All, Levels, Meshes, Textures, Materials, Particles, Animation, Count };
-	static const char* const GAssetFilterLabels[] = { "All", "Levels", "Meshes", "Textures", "Materials", "Particles", "Animation" };
+	enum class EAssetFilter { All, Levels, Meshes, Textures, Materials, Particles, Animation, Audio, Count };
+	static const char* const GAssetFilterLabels[] = { "All", "Levels", "Meshes", "Textures", "Materials", "Particles", "Animation", "Audio" };
 	static EAssetFilter s_AssetFilter = EAssetFilter::All;
 
 	static EAssetFilter GetAssetFilterGroup(const Reflection::Struct* Type)
@@ -360,6 +378,7 @@ namespace Columbus
 		if (Type == Reflection::FindStruct<Material>())                  return EAssetFilter::Materials;
 		if (Type == Reflection::FindStruct<HParticleEmitterSettings>())  return EAssetFilter::Particles;
 		if (Type == Reflection::FindStruct<Skeleton>() || Type == Reflection::FindStruct<AnimClip>()) return EAssetFilter::Animation;
+		if (Type == Reflection::FindStruct<Sound>() || Type == Reflection::FindStruct<SoundEvent>()) return EAssetFilter::Audio;
 		return EAssetFilter::Count;
 	}
 
@@ -373,6 +392,7 @@ namespace Columbus
 			case EAssetFilter::Materials: return DebugUI::Srgb(0xE0A43A);
 			case EAssetFilter::Particles: return DebugUI::Srgb(0xB383F5);
 			case EAssetFilter::Animation: return DebugUI::Srgb(0x5DB55F);
+			case EAssetFilter::Audio:     return DebugUI::Srgb(0xF0876A);
 			default:                      return DebugUI::GetTheme().TextDim;
 		}
 	}
@@ -766,6 +786,8 @@ namespace Columbus
 				if (Entry.AssetType == Reflection::FindStruct<AnimClip>()) return ICON_FILM;
 				if (Entry.AssetType == Reflection::FindStruct<Material>()) return ICON_PALETTE;
 				if (Entry.AssetType == Reflection::FindStruct<HParticleEmitterSettings>()) return ICON_SPARKLES;
+				if (Entry.AssetType == Reflection::FindStruct<Sound>()) return ICON_MUSIC;
+				if (Entry.AssetType == Reflection::FindStruct<SoundEvent>()) return ICON_VOLUME;
 				if (Entry.AssetType == Reflection::FindStruct<HLevel>()) return ICON_LAYERS;
 				return ICON_FILE;
 			};
@@ -783,6 +805,25 @@ namespace Columbus
 				if (Entry.bIsDirectory)
 					return;
 				SpawnLevelInstanceInFrontOfCamera(World, camera, Entry.FullPath);
+			};
+
+			// A new event beside the sound, playing it, opened in the Audio workspace
+			const auto CreateSoundEventFor = [&](const AssetEntry& Entry)
+			{
+				const std::filesystem::path SoundPath(Entry.FullPath);
+				std::filesystem::path EventPath = SoundPath.parent_path() / (SoundPath.stem().string() + ".csnd");
+				for (int Suffix = 2; std::filesystem::exists(EventPath); Suffix++)
+					EventPath = SoundPath.parent_path() / (SoundPath.stem().string() + "_" + std::to_string(Suffix) + ".csnd");
+
+				SoundEvent Event;
+				Event.Clips.emplace_back();
+				Event.Clips.back().Clip.Path = AssetSystem::Get().MakePathRelativeToBakedFolder(Entry.FullPath);
+				if (!SaveSoundEventAsset(Event, EventPath.string().c_str()))
+					return;
+
+				RefreshCurrentFolder();
+				ScanAllLevels(GCurrentProject->DataPath, s_CurrentEntriesFull);
+				OpenAssetInEditor(EditorState, World, AssetSystem::Get().MakePathRelativeToBakedFolder(EventPath.string()), Reflection::FindStruct<SoundEvent>());
 			};
 
 			const auto ImportAsset = [&]()
@@ -823,6 +864,13 @@ namespace Columbus
 							SaveTextureAssetToFile(*ImportedTexture, ImportPath.string().c_str());
 						}
 					}
+				}
+				else if (Format != nullptr && Format->ImportKind == EAssetSourceImportKind::Sound)
+				{
+					ImportPath.replace_extension(".cas");
+					std::unique_ptr<Sound> ImportedSound(ImportSoundFromSource(SourcePath.c_str()));
+					if (ImportedSound != nullptr)
+						SaveSoundAsset(*ImportedSound, ImportPath.string().c_str());
 				}
 				else if (Format != nullptr && Format->ImportKind == EAssetSourceImportKind::Level)
 				{
@@ -1044,6 +1092,10 @@ namespace Columbus
 							{
 								SpawnEntryAsset(E);
 							}
+							if (E.AssetType == Reflection::FindStruct<Sound>() && Editor::MenuItem(ICON_VOLUME, "Create Sound Event"))
+							{
+								CreateSoundEventFor(E);
+							}
 							if (Editor::MenuItem(ICON_SEARCH, "Reveal in Browser"))
 							{
 								RevealAssetInBrowser(EditorState, RelativePath);
@@ -1113,6 +1165,10 @@ namespace Columbus
 						if (E.AssetType == Reflection::FindStruct<HLevel>() && Editor::MenuItem(ICON_PLUS, "Place in Level"))
 						{
 							SpawnEntryAsset(E);
+						}
+						if (E.AssetType == Reflection::FindStruct<Sound>() && Editor::MenuItem(ICON_VOLUME, "Create Sound Event"))
+						{
+							CreateSoundEventFor(E);
 						}
 						if (Editor::MenuItem(ICON_SEARCH, "Reveal in Browser"))
 						{

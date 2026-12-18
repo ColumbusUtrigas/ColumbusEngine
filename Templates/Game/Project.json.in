@@ -1,4 +1,8 @@
 {
+    "AudioOcclusion": {
+        "MaxSoundsPerFrame": 32,
+        "UpdateInterval": 0.1
+    },
     "ProjectName": "@NAME@",
     "StartLevel": "Levels/Main.clvl",
     "Version": 0

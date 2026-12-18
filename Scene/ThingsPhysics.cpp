@@ -224,6 +224,7 @@ void AInvisibleWall::CreatePhysicsState()
 	PhysicsBody->SetFriction(Friction);
 	PhysicsBody->SetRollingFriction(RollingFriction);
 	PhysicsBody->SetTransform(GetWorldTransform());
+	PhysicsBody->SetCollisionFilter(ResolveCollisionFilter(Collision, ECollisionMotionType::Static));
 
 	World->Physics.AddRigidbody(PhysicsBody);
 	World->Physics.mWorld->updateSingleAabb(PhysicsBody->mRigidbody);
@@ -681,6 +682,7 @@ CREFLECT_STRUCT_BEGIN(AInvisibleWall, "")
 	CREFLECT_STRUCT_FIELD(float, Restitution, "SliderMin(0) SliderMax(2)")
 	CREFLECT_STRUCT_FIELD(float, Friction, "SliderMin(0) SliderMax(2)")
 	CREFLECT_STRUCT_FIELD(float, RollingFriction, "SliderMin(0) SliderMax(1)")
+	CREFLECT_STRUCT_FIELD(HCollisionFilter, Collision, "")
 CREFLECT_STRUCT_END()
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////

@@ -6,6 +6,7 @@
 #include "Lightmaps.h"
 #include "LightingBake.h"
 #include "Animation/AnimationRuntime.h"
+#include "Audio/AudioOcclusion.h"
 #include "Audio/AudioSystem.h"
 #include "Graphics/Core/View.h"
 #include "Graphics/Particles/ParticleEmitterCPU.h"
@@ -131,6 +132,10 @@ namespace Columbus
 		Vector4 DebugColour = Vector4(1, 0, 0, 0.3f);
 	public:
 		bool ContainsPoint(const Vector3& Point) const;
+
+	protected:
+		// 1 inside the box (or everywhere with bInfinite), fading to 0 at BlendRadius outside it.
+		float ComputeBoxBlendFactor(const Vector3& Point, bool bInfinite, float BlendRadius) const;
 	};
 
 	struct AEffectVolume : public AVolume
@@ -153,6 +158,30 @@ namespace Columbus
 		}
 
 		float ComputeBlendFactor(const Vector3& Point) const;
+	};
+
+	// The reverb of a place, for the listener inside it. Volumes blend in order of Priority (a room
+	// inside a hall: the room's is higher), each over its BlendRadius outside the box; outside
+	// them all there is no reverb, unless an infinite one sets a default (outdoors).
+	struct AReverbVolume : public AVolume
+	{
+		CREFLECT_BODY_STRUCT_VIRTUAL(AReverbVolume);
+		using Super = AVolume;
+
+	public:
+		bool  bInfiniteExtent = false;
+		float Priority        = 0.0f;
+		float BlendRadius     = 2.0f;
+
+		HAudioReverbSettings Reverb = { .Level = 0.3f, .Size = 0.5f, .Damping = 0.5f, .Width = 1.0f };
+
+	public:
+		AReverbVolume()
+		{
+			DebugColour = Vector4(0.95f, 0.55f, 0.25f, 0.25f);
+		}
+
+		float ComputeBlendFactor(const Vector3& Point) const { return ComputeBoxBlendFactor(Point, bInfiniteExtent, BlendRadius); }
 	};
 
 	struct AIrradianceVolume : public AVolume
@@ -392,6 +421,7 @@ namespace Columbus
 		float IntersectionFraction = 1.0f; // 0-1 along the distance of the cast
 
 		AThing* HitThing = nullptr;
+		const btCollisionObject* HitBody = nullptr; // tells apart bodies of one thing
 		Vector3 IntersectionPoint;
 		Vector3 IntersectionNormal;
 	};
@@ -412,6 +442,7 @@ namespace Columbus
 		AssetSystem& Assets;
 		LightingBakeSystem LightingBake; // lightmap layout and the lighting bake in progress
 		AudioSystem Audio;
+		AudioOcclusion AudioOcclusionPass; // muffles sounds behind what blocks sound, each frame (EndFrame)
 		PhysicsWorld Physics;
 		UISystem UI;
 
@@ -424,6 +455,11 @@ namespace Columbus
 
 	private:
 		std::vector<AEffectVolume*> EffectVolumes;
+		std::vector<AReverbVolume*> ReverbVolumes;
+
+		void TrackVolume(AThing* Thing);
+		void UntrackVolume(AThing* Thing);
+		HAudioReverbSettings ComputeListenerReverb(const Vector3& Point);
 
 	public:
 		EngineWorld(SPtr<DeviceVulkan> Device, bool EnableAudioPlayback = true);
@@ -514,8 +550,16 @@ namespace Columbus
 		// give the first found Thing of the type or nullptr if not found
 		AThing* FindThingByType(const Reflection::Struct* Type);
 
+		// Rays find the bodies in any of the layers of CollisionMask (ECollisionLayer, the body's
+		// Layers: what it is, not what it collides with).
+		// The room a point is in, for audio: the reverb volume of the highest priority whose box has it
+		// (bBoundedOnly: infinite ones left out). Null outside them all.
+		const AReverbVolume* FindReverbVolumeAt(const Vector3& Point, bool bBoundedOnly = false) const;
+
 		HWorldIntersectionResult CastRayClosestHit(const Geometry::Ray& Ray, float MaxDistance, int CollisionMask);
 		HWorldIntersectionResult CastRayClosestHit(const Vector3& From, const Vector3& To, int CollisionMask);
+		// Every body the ray passes into, nearest first: one hit per body, however many of its faces it crosses.
+		void CastRayAllHits(const Vector3& From, const Vector3& To, u32 CollisionMask, std::vector<HWorldIntersectionResult>& OutHits);
 
 		// will use MainView camera, screen coordinates must be in 0-1 range
 		HWorldIntersectionResult CastCameraRayClosestHit(const Vector2& NormalisedScreenCoordinates, float MaxDistance, int CollisionMask);
@@ -542,7 +586,8 @@ namespace Columbus
 		}
 
 	private:
-		float GlobalTime = 0.0f;
+		float GlobalTime     = 0.0f;
+		float FrameDeltaTime = 0.0f; // the last Update's, for audio
 	};
 
 }
@@ -552,6 +597,7 @@ CREFLECT_DECLARE_STRUCT(Columbus::HLevel, 3, "4112562B-4C50-47FD-B6F4-BAAC28FC4C
 CREFLECT_DECLARE_STRUCT_VIRTUAL(Columbus::AThing, 1, "1DE6D316-4F7F-4392-825A-63C77BFF8A85");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AVolume, Columbus::AThing, 1, "EA5F80A9-684B-4F60-95A9-DBE4949B6268");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AEffectVolume, Columbus::AVolume, 1, "1204F071-0B6D-451C-8497-57D78CCD1EF5");
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AReverbVolume, Columbus::AVolume, 1, "6572EFED-2E3D-430C-A061-B887DA0940A6");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AIrradianceVolume, Columbus::AVolume, 1, "09B487F0-89E2-4A75-9B1D-B3F5BC05B2DB");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AReflectionCaptureBox, Columbus::AVolume, 1, "703A6FA3-BB8C-4EAE-A6F9-A6F20C3B445F");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ALight, Columbus::AThing, 1, "51A293E0-F98F-47E0-948F-A1D839611B6F");

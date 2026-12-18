@@ -5,6 +5,7 @@
 #include "Core/Serialisation.h"
 #include "Core/Asset.h"
 #include "Scene/TextureAsset.h"
+#include "Audio/AudioAssets.h"
 #include "Scene/AssetImport.h"
 #include "Scene/AssetIndex.h"
 #include "Scene/LightmapUVs.h"
@@ -39,7 +40,7 @@ namespace
 	using Json = nlohmann::ordered_json;
 	constexpr size_t ArrayPreviewCount = 4;
 
-	enum class CliCommand { Inspect, Reflection, ImportTexture, EditTexture, ImportGltf, EditMesh, GenerateLightmapUVs, Assets };
+	enum class CliCommand { Inspect, Reflection, ImportTexture, ImportSound, EditTexture, ImportGltf, EditMesh, GenerateLightmapUVs, Assets };
 
 	struct CliOptions
 	{
@@ -62,6 +63,7 @@ namespace
 			"       TestGameEditor.exe --cli reflection [type-name-or-guid]\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli import-texture <source> [output.cas]\n"
 			"                         [--set Name=Value ...]\n"
+			"       TestGameEditor.exe [--project=<directory>] --cli import-sound <source> [output.cas]\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli edit-texture <asset.cas>\n"
 			"                         --set Name=Value [--set Name=Value ...]\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli edit-mesh <asset.cas>\n"
@@ -102,6 +104,9 @@ namespace
 			"Use --cli reflection Columbus::TextureImportSettings for available properties\n"
 			"and enum values. Enum names may be qualified or short; MaxSize=0 keeps full size.\n"
 			"Import progress goes to stderr; stdout contains an inspection of the saved asset.\n"
+			"\nimport-sound decodes a .wav (PCM, float or MS ADPCM), .ogg or .mp3 into a Sound\n"
+			"asset: 16-bit samples at the source's rate and channels (stereo at most). Sources\n"
+			"and outputs follow import-texture; stdout contains an inspection of the saved asset.\n"
 			"\nedit-texture changes the same settings on an existing Texture2 .cas asset.\n"
 			"Paths follow inspect. It recooks from embedded source pixels, without needing\n"
 			"the original image, and preserves settings not mentioned in --set. AddressMode\n"
@@ -215,6 +220,17 @@ namespace
 			Options.Asset = Positional[1];
 			if (Positional.size() == 3) Options.Output = Positional[2];
 		}
+		else if (!Positional.empty() && Positional[0] == "import-sound")
+		{
+			if (Positional.size() < 2 || Positional.size() > 3 || Positional[1].empty() ||
+				(Positional.size() == 3 && Positional[2].empty()) || Options.Full)
+			{
+				return CLI::Invalid("Expected: --cli import-sound <source> [output.cas]");
+			}
+			Options.Command = CliCommand::ImportSound;
+			Options.Asset = Positional[1];
+			if (Positional.size() == 3) Options.Output = Positional[2];
+		}
 		else if (!Positional.empty() && Positional[0] == "import-gltf")
 		{
 			if (Positional.size() != 3 || Positional[1].empty() || Positional[2].empty() || Options.Full)
@@ -269,7 +285,7 @@ namespace
 		{
 			if (Positional.size() != 2 || Positional[0] != "inspect" || Positional[1].empty())
 			{
-				return CLI::Invalid("Expected a CLI command: inspect, reflection, import-texture, edit-texture, import-gltf, edit-mesh, generate-lightmap-uvs or assets.");
+				return CLI::Invalid("Expected a CLI command: inspect, reflection, import-texture, import-sound, edit-texture, import-gltf, edit-mesh, generate-lightmap-uvs or assets.");
 			}
 			Options.Asset = Positional[1];
 		}
@@ -459,7 +475,13 @@ namespace
 		case FieldType::Float: return *reinterpret_cast<const float*>(Data);
 		case FieldType::String: return *reinterpret_cast<const std::string*>(Data);
 		case FieldType::Blob:
-			return Json{{"kind", "blob"}, {"bytes", reinterpret_cast<const Blob*>(Data)->Size()}};
+		{
+			const Blob& Value = *reinterpret_cast<const Blob*>(Data);
+			Json Out{{"kind", "blob"}, {"bytes", Value.GetStoredSize()}};
+			if (Value.IsInFile())
+				Out["in_file"] = true; // deferred: left in the file until asked for
+			return Out;
+		}
 		case FieldType::Enum:
 		{
 			const int Value = *reinterpret_cast<const int*>(Data);
@@ -1096,9 +1118,18 @@ namespace
 		};
 	}
 
-	CLI::Result<Json> ImportTexture(const CliOptions& Options)
+	struct HImportPaths
 	{
-		CLI_TRY(Settings, ParseTextureSettings(Options));
+		std::filesystem::path SourceRoot;
+		std::filesystem::path DataRoot;
+		std::filesystem::path SourcePath;
+		std::filesystem::path OutputPath;
+	};
+
+	// Source under DataSrc and a new .cas output under Data, for single-asset imports. The default
+	// output mirrors the source path with a .cas extension. Kind names the asset in errors.
+	CLI::Result<HImportPaths> ResolveSingleAssetImport(const CliOptions& Options, const char* SourceKind, const char* OutputKind)
+	{
 		std::filesystem::path ProjectPath = Options.Project;
 		if (ProjectPath.empty()) { CLI_TRY(Current, CLI::FS::CurrentPath()); ProjectPath = std::move(Current); }
 		CLI_TRY(Project, CLI::FS::Canonical(ProjectPath));
@@ -1107,13 +1138,15 @@ namespace
 		{
 			return CLI::Failed("Project directory does not exist: " + Project.string());
 		}
+
+		HImportPaths Paths;
 		CLI_TRY(SourceRoot, CLI::FS::Canonical(Project / "DataSrc"));
 		CLI_TRY(DataRoot, CLI::FS::Canonical(Project / "Data"));
 		CLI_TRY(SourcePath, ResolveImportPath(Options.Asset, SourceRoot));
 		CLI_TRY(SourceExists, CLI::FS::IsRegularFile(SourcePath));
 		if (!SourceExists)
 		{
-			return CLI::Failed("Source image does not exist: " + SourcePath.string());
+			return CLI::Failed(std::string("Source ") + SourceKind + " does not exist: " + SourcePath.string());
 		}
 		std::filesystem::path OutputPath;
 		if (Options.Output.empty())
@@ -1132,13 +1165,26 @@ namespace
 		std::transform(Extension.begin(), Extension.end(), Extension.begin(), [](unsigned char C) { return (char)std::tolower(C); });
 		if (Extension != ".cas" || !OutputInside)
 		{
-			return CLI::Failed("Texture output must be a .cas file inside the project's Data directory.");
+			return CLI::Failed(std::string(OutputKind) + " output must be a .cas file inside the project's Data directory.");
 		}
 		CLI_TRY(OutputExists, CLI::FS::Exists(OutputPath));
 		if (OutputExists)
 		{
 			return CLI::Failed("Output already exists; refusing to overwrite: " + OutputPath.string());
 		}
+
+		Paths.SourceRoot = std::move(SourceRoot);
+		Paths.DataRoot   = std::move(DataRoot);
+		Paths.SourcePath = std::move(SourcePath);
+		Paths.OutputPath = std::move(OutputPath);
+		return Paths;
+	}
+
+	CLI::Result<Json> ImportTexture(const CliOptions& Options)
+	{
+		CLI_TRY(Settings, ParseTextureSettings(Options));
+		CLI_TRY(Paths, ResolveSingleAssetImport(Options, "image", "Texture"));
+		const auto& [SourceRoot, DataRoot, SourcePath, OutputPath] = Paths;
 
 		AssetSystem::Get().SourceDataPath = SourceRoot.generic_string();
 		AssetSystem::Get().DataPath = DataRoot.generic_string();
@@ -1173,6 +1219,30 @@ namespace
 		CLI_CHECK(SaveNewAsset(*Texture, OutputPath));
 		CLI_TRY(Result, InspectAsset(OutputPath, false));
 		std::fprintf(stderr, "[import-texture] Saved and verified.\n");
+		return Result;
+	}
+
+	CLI::Result<Json> ImportSound(const CliOptions& Options)
+	{
+		CLI_TRY(Paths, ResolveSingleAssetImport(Options, "sound", "Sound"));
+
+		AssetSystem::Get().SourceDataPath = Paths.SourceRoot.generic_string();
+		AssetSystem::Get().DataPath = Paths.DataRoot.generic_string();
+		std::fprintf(stderr, "[import-sound] Decoding %s\n", Paths.SourcePath.string().c_str());
+		std::unique_ptr<Sound> Asset(ImportSoundFromSource(Paths.SourcePath.generic_string().c_str()));
+		if (!Asset)
+		{
+			return CLI::Failed("Could not decode source sound: " + Paths.SourcePath.string());
+		}
+
+		static const char* Formats[] = { "PCM", "ADPCM", "Vorbis" };
+		static const char* Modes[]   = { "decompressed on load", "compressed in memory", "streamed" };
+		std::fprintf(stderr, "[import-sound] %u Hz, %u channels, %.2f s, %s %s. Saving %s\n",
+			Asset->SampleRate, Asset->Channels, Asset->GetDuration(), Formats[(int)Asset->Format], Modes[(int)Asset->ImportSettings.LoadMode], Paths.OutputPath.string().c_str());
+		CLI_CHECK(CLI::FS::CreateDirectories(Paths.OutputPath.parent_path()));
+		CLI_CHECK(SaveNewAsset(*Asset, Paths.OutputPath));
+		CLI_TRY(Result, InspectAsset(Paths.OutputPath, false));
+		std::fprintf(stderr, "[import-sound] Saved and verified.\n");
 		return Result;
 	}
 
@@ -1367,6 +1437,7 @@ std::optional<int> Columbus::RunEditorCLI(int argc, char** argv, const std::stri
 		case CliCommand::Inspect: return InspectAsset(Path, Options.Full);
 		case CliCommand::Reflection: return DumpReflection(Options.TypeSelector);
 		case CliCommand::ImportTexture: return ImportTexture(Options);
+		case CliCommand::ImportSound: return ImportSound(Options);
 		case CliCommand::EditTexture: return EditTexture(Options, Path);
 		case CliCommand::EditMesh: return EditMesh(Options, Path);
 		case CliCommand::ImportGltf: return ImportGltf(Options);

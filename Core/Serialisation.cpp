@@ -115,6 +115,8 @@ namespace
 		case Reflection::FieldType::Blob:
 		{
 			Columbus::Blob& Blob = *(Columbus::Blob*)FieldData;
+			// A deferred blob still in its file must be loaded before it is written, or it is lost
+			REFLECTION_BINARY_ENSURE(!Blob.IsInFile());
 			unsigned int ByteCount = (unsigned int)Blob.Size();
 			REFLECTION_BINARY_ENSURE(Stream.Write(ByteCount));
 
@@ -222,6 +224,19 @@ namespace
 			unsigned int ByteCount = 0;
 			REFLECTION_BINARY_ENSURE(Stream.Read(ByteCount));
 
+			if (Blob.bDeferred)
+			{
+				// Left in the file: where it is
+				Blob.Bytes.clear();
+				Blob.FileOffset = Stream.Tell();
+				Blob.FileSize   = ByteCount;
+				REFLECTION_BINARY_ENSURE(Blob.FileOffset + ByteCount <= Stream.GetSize());
+				Stream.SeekSet(Blob.FileOffset + ByteCount);
+				return true;
+			}
+
+			Blob.FileOffset = 0;
+			Blob.FileSize   = 0;
 			Blob.Bytes.resize(ByteCount);
 			if (ByteCount > 0)
 			{

@@ -2,6 +2,7 @@
 
 #include "Core/Reflection.h"
 #include "Core/Assert.h"
+#include "Core/AsyncIO.h"
 
 #include <string>
 #include <string_view>
@@ -18,6 +19,12 @@
 // AssetSystem provides a central hub for resolving references and holding resources
 // AssetSystem should not be used directly as much as possible, use AssetRef instead
 // By default, AssetSystem will treat any asset as a serialised struct, but you can register custom loaders and unloaders for specific types (like textures and sounds)
+//
+// Loading in the background: AssetRef::LoadAsync reads the file on the IO thread (AsyncIO) and returns
+// at once; the asset is made on the main thread by AssetSystem::Update once the bytes are in, after
+// which Get() returns it and the record's subscribers are told. Types with a loader from memory
+// (AssetMemoryLoaderFunctions; reflected JSON structs have one built in) are made from those bytes;
+// the others are loaded from their path in Update. Resolve on an asset still loading waits for it.
 
 namespace Columbus
 {
@@ -36,6 +43,10 @@ namespace Columbus
 		const Reflection::Struct* Type = nullptr;
 		void* Asset = nullptr;
 		int RefCount = 0;
+
+		// Loading in the background (AssetRef::LoadAsync): Asset is null until Update makes it
+		bool       bLoading = false;
+		HIORequest LoadRequest; // the read of its file; none for types loaded from their path
 
 		std::vector<AssetRecord*> Dependencies;
 		std::vector<AssetRecord*> Dependents;
@@ -151,6 +162,17 @@ namespace Columbus
 			AssetSystem::Get().UnloadRef(*this);
 		}
 
+		// Starts loading in the background, if not loaded yet: Get() is null until it is loaded.
+		void LoadAsync(EIOPriority Priority = EIOPriority::Load)
+		{
+			AssetSystem::Get().LoadRefAsync(*this, Priority);
+		}
+
+		bool IsLoading() const
+		{
+			return Record != nullptr && Record->bLoading;
+		}
+
 		void Subscribe(void* Owner, std::function<void(T* Asset)> Callback)
 		{
 			AssetSystem::Get().Subscribe(*this, Owner, [Callback = std::move(Callback)](void* Asset)
@@ -236,15 +258,21 @@ namespace Columbus
 			UnloadRef(reinterpret_cast<AssetRef<void>&>(Ref));
 		}
 
-		void UnloadRef(AssetRef<void>& Ref)
-		{
-			if (Ref.Record != nullptr)
-			{
-				UnloadAssetRaw(Ref.Record->Asset);
-			}
+		void UnloadRef(AssetRef<void>& Ref);
 
-			Ref.Record = nullptr;
+		template <typename T>
+		void LoadRefAsync(AssetRef<T>& Ref, EIOPriority Priority)
+		{
+			LoadRefAsync(reinterpret_cast<AssetRef<void>&>(Ref), Reflection::FindStruct<T>(), Priority);
 		}
+
+		void LoadRefAsync(AssetRef<void>& Ref, const Reflection::Struct* Type, EIOPriority Priority);
+
+		// Once a frame on the main thread: makes the assets whose files have been read.
+		void Update();
+
+		// Assets loading in the background
+		u32 GetLoadingCount() const { return (u32)Loading.size(); }
 
 		template <typename T>
 		T* LoadAssetRaw(const std::string& Path)
@@ -317,10 +345,13 @@ namespace Columbus
 		// a loader can hand over what should keep its identity (e.g. GPU slots) on success.
 		using AssetLoaderFn = std::function<void* (const char* Path, void* Previous)>;
 		using AssetUnloaderFn = std::function<void(void* Asset)>;
+		// Makes an asset from its file's bytes, read in the background. Path names it, for messages.
+		using AssetMemoryLoaderFn = std::function<void* (const char* Path, const u8* Data, u64 Size)>;
 
 		std::unordered_map<const Reflection::Struct*, const char*>     AssetExtensions; // for asset picker
 		std::unordered_map<const Reflection::Struct*, AssetLoaderFn>   AssetLoaderFunctions;
 		std::unordered_map<const Reflection::Struct*, AssetUnloaderFn> AssetUnloaderFunctions;
+		std::unordered_map<const Reflection::Struct*, AssetMemoryLoaderFn> AssetMemoryLoaderFunctions;
 
 		std::string SourceDataPath; // path to the source data folder, used for relative paths
 		std::string DataPath; // baked data path
@@ -329,6 +360,12 @@ namespace Columbus
 		// DATA
 		std::unordered_map<std::string, std::unique_ptr<AssetRecord>> LoadedAssets;
 		std::unordered_map<void*, AssetRecord*> RecordByAsset; // reverse lookup for asset record by pointer
+		std::vector<AssetRecord*> Loading; // records loading in the background, in the order asked for
+
+	private:
+		void* LoadAssetObject(const std::string& Path, const Reflection::Struct* Type, void* Previous);
+		// Makes a loading record's asset: waits for its read with bWait, else false while it isn't in.
+		bool FinishLoad(AssetRecord* Record, bool bWait);
 	};
 
 	// Keeps every asset loaded at its creation loaded until it is destroyed, so that what is unloaded

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Core/Reflection.h>
+#include <Physics/CollisionLayers.h>
 #include <Scene/Transform.h>
 #include <Math/Vector3.h>
 #include <vector>
@@ -61,6 +62,11 @@ namespace Columbus
 		bool    bEnableCCD      = false;
 		float   CCDMotionThreshold = 0.05f;
 		float   CCDSweptSphereRadius = 0.02f;
+
+		// What it is, what it collides with, which queries find it (CollisionLayers.h)
+		HCollisionFilter Collision;
+		// Of a sound passing through it, how much gets through (if it blocks sound): 0 none, 1 all
+		float SoundTransmission = 0.6f;
 
 		HCollisionShapeDesc Shape;
 	};

@@ -18,6 +18,7 @@
 #include <Lib/nativefiledialog/src/include/nfd.h>
 
 #include <cfloat>
+#include <climits>
 #include <cstdarg>
 #include <cctype>
 #include <cmath>
@@ -77,14 +78,62 @@ namespace Columbus::Editor
 		bool IsHDR = false;
 		bool UseChannelColours = false;
 		bool IsGradient = false;
+
+		// Min(x) Max(x): the value is kept within them (drags and sliders)
+		bool HasMin = false;
+		bool HasMax = false;
+		float Min = 0.0f;
+		float Max = 0.0f;
+		std::string Units;   // Units(dB): shown after the value
+		std::string Tooltip; // Tooltip(text): on the label; the text cannot hold ')'
 	};
 
-	static FieldUIMetadata ParseFieldMetadata(const char* Meta)
+	// The text inside Name(...) in Meta, where Name starts a word ("Min(" is not found in "SliderMin(").
+	static bool FindFieldMetadataArgument(const std::string& Meta, const char* Name, std::string& OutArgument)
+	{
+		const size_t NameLength = strlen(Name);
+		for (size_t At = Meta.find(Name); At != std::string::npos; At = Meta.find(Name, At + 1))
+		{
+			if (At > 0 && isalpha((unsigned char)Meta[At - 1]))
+				continue;
+			const size_t Begin = At + NameLength;
+			const size_t End = Meta.find(')', Begin);
+			if (End == std::string::npos)
+				return false;
+			OutArgument = Meta.substr(Begin, End - Begin);
+			return true;
+		}
+		return false;
+	}
+
+	static FieldUIMetadata ParseFieldMetadata(const char* InMeta)
 	{
 		FieldUIMetadata Result;
 
-		if (!Meta)
+		if (!InMeta)
 			return Result;
+
+		// The tooltip's text is not read for flags
+		std::string MetaText = InMeta;
+		if (FindFieldMetadataArgument(MetaText, "Tooltip(", Result.Tooltip))
+		{
+			const size_t At = MetaText.find("Tooltip(");
+			MetaText.erase(At, MetaText.find(')', At) - At + 1);
+		}
+		const char* Meta = MetaText.c_str();
+
+		std::string Argument;
+		if (FindFieldMetadataArgument(MetaText, "Min(", Argument))
+		{
+			Result.HasMin = true;
+			Result.Min = (float)atof(Argument.c_str());
+		}
+		if (FindFieldMetadataArgument(MetaText, "Max(", Argument))
+		{
+			Result.HasMax = true;
+			Result.Max = (float)atof(Argument.c_str());
+		}
+		FindFieldMetadataArgument(MetaText, "Units(", Result.Units);
 
 		// Parse slider limits
 		const char* SliderMin = strstr(Meta, "SliderMin(");
@@ -1060,6 +1109,128 @@ namespace Columbus::Editor
 		return Changed;
 	}
 
+	// The named layers in a mask; one with most set as "All except ..." (unnamed bits left out)
+	static std::string JoinCollisionLayerNames(u32 Layers)
+	{
+		if (Layers == 0)
+			return "None";
+		if (Layers == ECollisionLayer::All)
+			return "All";
+
+		const std::vector<std::string>& Names = GetCollisionLayerNames();
+		const bool bExcept = __popcnt(Layers) > 16;
+		std::string Text;
+		for (u32 Bit = 0; Bit < 32; Bit++)
+		{
+			const bool bSet = (Layers & (1u << Bit)) != 0;
+			if (bSet != bExcept && Bit < Names.size() && !Names[Bit].empty())
+				Text += (Text.empty() ? "" : ", ") + Names[Bit];
+		}
+		return bExcept ? (Text.empty() ? std::string("All") : "All except " + Text) : (Text.empty() ? std::string("Unnamed layers") : Text);
+	}
+
+	// Layer bits as a dropdown of the project's named layers, ticked
+	static bool EditCollisionLayerBits(const char* Label, const char* Tooltip, u32& Bits)
+	{
+		bool bChanged = false;
+		ImGui::PushID(Label);
+		PropertyLabel(Label, Tooltip);
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		if (ImGui::BeginCombo("##Bits", JoinCollisionLayerNames(Bits).c_str()))
+		{
+			const std::vector<std::string>& Names = GetCollisionLayerNames();
+			for (u32 Bit = 0; Bit < 32; Bit++)
+			{
+				const u32 Flag = 1u << Bit;
+				if (Names[Bit].empty() || Flag == ECollisionLayer::EditorPicking)
+					continue;
+				ImGui::PushID((int)Bit);
+				bool bSet = (Bits & Flag) != 0;
+				if (ImGui::Checkbox(Names[Bit].c_str(), &bSet))
+				{
+					Bits = bSet ? (Bits | Flag) : (Bits & ~Flag);
+					bChanged = true;
+				}
+				ImGui::PopID();
+			}
+			ImGui::EndCombo();
+		}
+		ImGui::PopID();
+		return bChanged;
+	}
+
+	// A collision profile picked by name from the project's, or the body's own layers
+	bool ImGui_EditCollisionFilter(char* Object, const Reflection::Field& Field, int Depth)
+	{
+		HCollisionFilter& Filter = *reinterpret_cast<HCollisionFilter*>(Object);
+		bool bChanged = false;
+
+		ImGui::PushID("CollisionFilter");
+		PropertyLabel(GetDisplayName(Field.Name), "A collision profile from the project: what the body is, what it collides with and which queries find it (Sound blocks sound). Auto picks by motion type: WorldStatic, WorldKinematic or PhysicsProp.");
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		const std::string Preview = Filter.bCustom ? std::string("Custom") : (Filter.Profile.empty() ? std::string("Auto") : Filter.Profile);
+		if (ImGui::BeginCombo("##Profile", Preview.c_str(), ImGuiComboFlags_HeightLargest))
+		{
+			const auto Item = [&](const char* Name, bool bSelected, const HCollisionProfile* Profile)
+			{
+				const bool bClicked = ImGui::Selectable(Name, bSelected);
+				if (Profile != nullptr && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+					ImGui::SetTooltip("Is: %s\nCollides with: %s", JoinCollisionLayerNames(Profile->Layers).c_str(), JoinCollisionLayerNames(Profile->CollidesWith).c_str());
+				return bClicked;
+			};
+
+			if (Item("Auto", !Filter.bCustom && (Filter.Profile.empty() || Filter.Profile == "Auto"), nullptr))
+			{
+				Filter.bCustom = false;
+				Filter.Profile = "Auto";
+				bChanged = true;
+			}
+			const std::vector<HCollisionProfile>& Profiles = GetCollisionProfiles();
+			for (size_t i = 0; i < Profiles.size(); i++)
+			{
+				ImGui::PushID((int)i);
+				if (Item(Profiles[i].Name.c_str(), !Filter.bCustom && Filter.Profile == Profiles[i].Name, &Profiles[i]))
+				{
+					Filter.bCustom = false;
+					Filter.Profile = Profiles[i].Name;
+					bChanged = true;
+				}
+				ImGui::PopID();
+			}
+			ImGui::Separator();
+			if (Item("Custom (pick layers)", Filter.bCustom, nullptr) && !Filter.bCustom)
+			{
+				// Starting from the profile it had
+				const HCollisionProfile* Was = FindCollisionProfile(Filter.Profile);
+				if (Was == nullptr)
+					Was = FindCollisionProfile("WorldStatic");
+				if (Was != nullptr)
+				{
+					Filter.Layers       = Was->Layers;
+					Filter.CollidesWith = Was->CollidesWith;
+				}
+				Filter.bCustom = true;
+				bChanged = true;
+			}
+			ImGui::EndCombo();
+		}
+
+		if (Filter.bCustom)
+		{
+			ImGui::Indent();
+			bChanged |= EditCollisionLayerBits("Layers", "What it is, and the queries that find it", Filter.Layers);
+			bChanged |= EditCollisionLayerBits("Collides With", "The layers it physically collides with", Filter.CollidesWith);
+			ImGui::Unindent();
+		}
+		else if (!Filter.Profile.empty() && Filter.Profile != "Auto" && FindCollisionProfile(Filter.Profile) == nullptr)
+		{
+			TextFaint("No profile %s in the project: Auto is used", Filter.Profile.c_str());
+		}
+		ImGui::PopID();
+		return bChanged;
+	}
+
+	CREFLECT_STRUCT_CUSTOM_UI(HCollisionFilter, ImGui_EditCollisionFilter);
 	CREFLECT_STRUCT_CUSTOM_UI(Vector2, ImGui_EditVector2);
 	CREFLECT_STRUCT_CUSTOM_UI(Vector3, ImGui_EditVector3);
 	CREFLECT_STRUCT_CUSTOM_UI(Vector4, ImGui_EditVector4);
@@ -2009,7 +2180,7 @@ namespace Columbus::Editor
 		switch (Field.Type)
 		{
 		case Reflection::FieldType::Bool:
-			PropertyLabel(GetDisplayName(Field.Name));
+			PropertyLabel(GetDisplayName(Field.Name), Metadata.Tooltip.empty() ? nullptr : Metadata.Tooltip.c_str());
 			if (Metadata.NoEdit)
 			{
 				bool bValue = *(bool*)FieldData;
@@ -2020,36 +2191,68 @@ namespace Columbus::Editor
 			}
 			return ImGui::Checkbox("##value", (bool*)FieldData);
 		case Reflection::FieldType::Int:
-			PropertyLabel(GetDisplayName(Field.Name));
+		{
+			PropertyLabel(GetDisplayName(Field.Name), Metadata.Tooltip.empty() ? nullptr : Metadata.Tooltip.c_str());
+			int* Value = (int*)FieldData;
+			const std::string Format = Metadata.Units.empty() ? std::string("%d") : "%d " + Metadata.Units;
 			if (Metadata.NoEdit)
 			{
-				ImGui::Text("%i", *(int*)FieldData);
+				ImGui::Text(Format.c_str(), *Value);
 				return false;
 			}
+
+			const int Min = Metadata.HasMin ? (int)Metadata.Min : 0;
+			const int Max = Metadata.HasMax ? (int)Metadata.Max : 0;
+			const auto Clamp = [&]()
+			{
+				const int Before = *Value;
+				if (Metadata.HasMin && *Value < Min) *Value = Min;
+				if (Metadata.HasMax && *Value > Max) *Value = Max;
+				return *Value != Before;
+			};
 			if (Metadata.CommitOnEnter)
 			{
-				ImGui::InputInt("##value", (int*)FieldData, 1, 100, ImGuiInputTextFlags_EnterReturnsTrue);
-				return ImGui::IsItemDeactivatedAfterEdit();
+				ImGui::InputInt("##value", Value, 1, 100, ImGuiInputTextFlags_EnterReturnsTrue);
+				const bool bClamped = Clamp();
+				return ImGui::IsItemDeactivatedAfterEdit() || bClamped;
 			}
-			return ImGui::DragInt("##value", (int*)FieldData, 1.0f);
+			// DragInt takes no bound on one side only: the other is the type's
+			const bool bChanged = ImGui::DragInt("##value", Value, 1.0f, Metadata.HasMin ? Min : INT_MIN, Metadata.HasMax ? Max : INT_MAX, Format.c_str(), ImGuiSliderFlags_AlwaysClamp);
+			return Clamp() || bChanged;
+		}
 		case Reflection::FieldType::Float:
 		{
-			PropertyLabel(GetDisplayName(Field.Name));
+			PropertyLabel(GetDisplayName(Field.Name), Metadata.Tooltip.empty() ? nullptr : Metadata.Tooltip.c_str());
+			float* Value = (float*)FieldData;
+			const std::string Format = Metadata.Units.empty() ? std::string("%.3f") : "%.3f " + Metadata.Units;
 			if (Metadata.NoEdit)
 			{
-				ImGui::Text("%.3f", *(float*)FieldData);
+				ImGui::Text(Format.c_str(), *Value);
 				return false;
 			}
 
-			if (Metadata.HasSliderLimits)
-				return ImGui::SliderFloat("##value", (float*)FieldData, Metadata.SliderMin, Metadata.SliderMax);
+			const auto Clamp = [&]()
+			{
+				const float Before = *Value;
+				if (Metadata.HasMin && *Value < Metadata.Min) *Value = Metadata.Min;
+				if (Metadata.HasMax && *Value > Metadata.Max) *Value = Metadata.Max;
+				return *Value != Before;
+			};
 
-			return ImGui::DragFloat("##value", (float*)FieldData, 0.01f, 0.0f, 0.0f, "%.3f");
+			bool bChanged;
+			if (Metadata.HasSliderLimits)
+				bChanged = ImGui::SliderFloat("##value", Value, Metadata.SliderMin, Metadata.SliderMax, Format.c_str());
+			else if (Metadata.HasMin || Metadata.HasMax)
+				bChanged = ImGui::DragFloat("##value", Value, 0.01f, Metadata.HasMin ? Metadata.Min : -FLT_MAX, Metadata.HasMax ? Metadata.Max : FLT_MAX, Format.c_str(), ImGuiSliderFlags_AlwaysClamp);
+			else
+				bChanged = ImGui::DragFloat("##value", Value, 0.01f, 0.0f, 0.0f, Format.c_str());
+			// Typed values (Ctrl+click) can pass a slider's range: Min and Max hold anyway
+			return Clamp() || bChanged;
 		}
 		case Reflection::FieldType::String:
 		{
 			std::string* Value = (std::string*)FieldData;
-			PropertyLabel(GetDisplayName(Field.Name));
+			PropertyLabel(GetDisplayName(Field.Name), Metadata.Tooltip.empty() ? nullptr : Metadata.Tooltip.c_str());
 			if (strstr(Field.Meta, "Picker"))
 			{
 				ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x);
@@ -2080,7 +2283,7 @@ namespace Columbus::Editor
 			Blob* DataBlob = reinterpret_cast<Blob*>(FieldData);
 			double HumanisedSize = 0.0;
 			const char* Units = HumanizeBytes(DataBlob->Size(), HumanisedSize);
-			PropertyLabel(GetDisplayName(Field.Name));
+			PropertyLabel(GetDisplayName(Field.Name), Metadata.Tooltip.empty() ? nullptr : Metadata.Tooltip.c_str());
 			ImGui::Text("%.2f %s", HumanisedSize, Units);
 			ImGui::SameLine();
 			TextFaint("%llu bytes", (unsigned long long)DataBlob->Size());
@@ -2203,7 +2406,7 @@ namespace Columbus::Editor
 			const Reflection::EnumField* EnumField = Enum->FindFieldByValue(EnumValue);
 			int Idx = EnumField->Index;
 
-			PropertyLabel(GetDisplayName(Field.Name));
+			PropertyLabel(GetDisplayName(Field.Name), Metadata.Tooltip.empty() ? nullptr : Metadata.Tooltip.c_str());
 			bool Result = ImGui::Combo("##value", &Idx, [](void* data, int idx) -> const char*
 				{
 					return GetEnumValueDisplayName(((Reflection::Enum*)data)->Fields[idx].Name);
@@ -2270,7 +2473,7 @@ namespace Columbus::Editor
 			const ImGuiStyle& Style = ImGui::GetStyle();
 			const float SquareButtonSize = ImGui::GetFrameHeight();
 			const float ButtonsWidth = SquareButtonSize * 4.0f + Style.ItemInnerSpacing.x * 3.0f;
-			PropertyLabel(GetDisplayName(Field.Name));
+			PropertyLabel(GetDisplayName(Field.Name), Metadata.Tooltip.empty() ? nullptr : Metadata.Tooltip.c_str());
 
 			// The thumbnail, larger on hover, for types that have them
 			const bool bThumbnail = AssetThumbnails != nullptr && HasAssetThumbnailType(AssetType);
@@ -2449,7 +2652,7 @@ namespace Columbus::Editor
 				currentIdx += 1;
 
 			bool changed = false;
-			PropertyLabel(GetDisplayName(Field.Name));
+			PropertyLabel(GetDisplayName(Field.Name), Metadata.Tooltip.empty() ? nullptr : Metadata.Tooltip.c_str());
 			if (ImGui::Combo("##value", &currentIdx,
 				[](void* data, int idx) -> const char* {
 					auto& names = *static_cast<std::vector<std::string>*>(data);

@@ -30,12 +30,22 @@ namespace Columbus
 		float CCDSweptSphereRadius = 0.02f;
 
 		Transform Trans;
+
+		// Bullet's group and mask when added to a world; Bullet's defaults until set
+		HCollisionFilterBits Filter;
+		bool bHasFilter = false;
 	public:
 		btRigidBody* mRigidbody;
 	public:
 		Rigidbody(btCollisionShape* InShape);
 
+		// Its settings, its collision filter included (before it is added to a world)
 		void SetCollisionSettings(const HCollisionSettings& Settings);
+
+		// Before it is added to a world; kept when it is removed and added again
+		void SetCollisionFilter(HCollisionFilterBits InFilter) { Filter = InFilter; bHasFilter = true; }
+		bool HasCollisionFilter() const { return bHasFilter; }
+		HCollisionFilterBits GetCollisionFilter() const { return Filter; }
 
 		virtual void Activate();
 		virtual void ApplyCentralForce(Vector3 Force);

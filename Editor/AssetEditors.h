@@ -210,6 +210,37 @@ namespace Columbus
 	void DestroyParticleEditor(HParticleEditorState& ParticleState);
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Audio editor
+
+	// A sound, or a sound event and its clips. The waveform shows the sound (an event's clip picked
+	// last); the transport previews it through World.Audio, an event as the game plays it.
+	struct HAudioEditorState
+	{
+		AssetRef<Sound>      CurrentSound; // an open sound; empty when an event is open
+		AssetRef<SoundEvent> CurrentEvent; // an open event; transient until saved when new
+
+		// Waveform: the min and max of each column of frames, per channel, of WaveformOf
+		const Sound*       WaveformOf = nullptr;
+		std::vector<float> WaveformMin[2];
+		std::vector<float> WaveformMax[2];
+
+		// Preview
+		int   ShownClip    = 0;    // an event's clip the waveform shows: picked by the last play, or chosen
+		float Cursor       = 0.0f; // seconds into the sound: where playing starts, the playhead while playing
+		bool  bLoopPreview = false;
+		bool  bScrubbing   = false;
+		bool  bResumeAfterScrub = false;
+
+		// An open .cas sound's import settings as edited, applied by importing it again
+		const Sound*        PendingImportOf = nullptr;
+		SoundImportSettings PendingImport;
+	};
+
+	bool OpenAudioAsset(HAudioEditorState& AudioState, const std::string& RelativePath);
+	void DrawAudioWorkspace(EngineWorld& World, HAudioEditorState& AudioState, const HDocumentHost<HAudioEditorState>& Host);
+	void DestroyAudioEditor(HAudioEditorState& AudioState, EngineWorld& World);
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Workspaces
 
 	// Audio, Textures, Meshes, Materials, Particles and Animation workspaces, each owning its documents.

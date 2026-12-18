@@ -8,6 +8,7 @@
 # - nfd
 # - bullet
 # - sqlite3
+# - vorbis
 
 ########## SPIRV-REFLECT ############
 file(GLOB SPIRV_REFLECT_SRC
@@ -110,6 +111,22 @@ if(LINUX)
 	target_link_libraries(sqlite3 pthread)
 endif()
 set_target_properties(sqlite3 PROPERTIES FOLDER "Lib")
+
+########## VORBIS ENCODER ##########
+# libogg and libvorbis (BSD, xiph.org), for encoding sounds at import (Audio/SoundImport.cpp).
+# Decoding is stb_vorbis. The game links nothing of it: only import code references it.
+file(GLOB VORBIS_SRC
+	Vorbis/ogg/src/*.c
+	Vorbis/vorbis/lib/*.c
+)
+add_library(vorbis STATIC ${VORBIS_SRC})
+target_include_directories(vorbis PUBLIC Vorbis/ogg/include Vorbis/vorbis/include)
+target_include_directories(vorbis PRIVATE Vorbis/vorbis/lib)
+if(MSVC)
+	target_compile_options(vorbis PRIVATE /W0)
+	target_compile_definitions(vorbis PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+set_target_properties(vorbis PROPERTIES FOLDER "Lib")
 
 ########## BC7ENC ##########
 file(GLOB BC7ENC_SRC

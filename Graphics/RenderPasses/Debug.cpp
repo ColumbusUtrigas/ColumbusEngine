@@ -744,7 +744,7 @@ namespace Columbus
 					for (auto counter : category)
 					{
 						ImGui::TableNextColumn(); ImGui::TextDisabled("%s", counter->Text);
-						ImGui::TableNextColumn(); ImGui::Text("%lu", counter->Count);
+						ImGui::TableNextColumn(); ImGui::Text("%llu", (unsigned long long)counter->Count.load());
 					}
 					ImGui::EndTable();
 				}
