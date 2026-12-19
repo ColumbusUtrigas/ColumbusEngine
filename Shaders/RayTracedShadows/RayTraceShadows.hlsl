@@ -145,7 +145,7 @@ float TraceLightShadow(GPULight Light, float3 Origin, float RayBias, uint RngSta
 	// any-hit entirely; alpha-masked instances are FORCE_NO_OPAQUE and filtered in AnyHit.
 	Payload ShadowPayload;
 	ShadowPayload.Visibility = 0.0;
-	TraceRay(AccelerationStructure, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0xFF, 0, 0, 0, Ray, ShadowPayload);
+	TraceRay(AccelerationStructure, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, RT_INSTANCE_MASK_SHADOW_CASTER, 0, 0, 0, Ray, ShadowPayload);
 	return ShadowPayload.Visibility;
 }
 

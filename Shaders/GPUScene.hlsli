@@ -102,6 +102,10 @@ struct GPULight
 #define GPULIGHT_FLAG_BAKE_BAKED       16 // direct and indirect lighting are baked into lightmaps
 #define GPULIGHT_FLAG_CONTACT_SHADOW   32 // screen space contact shadows, see ContactShadows.cpp
 
+// Ray tracing instance masks, see AccelerationStructureInstance::Mask. Shadow rays trace only this
+// bit, which meshes with CastShadows off lack; every other ray traces all instances.
+#define RT_INSTANCE_MASK_SHADOW_CASTER 0x01
+
 float3x3 AreaLightBasis(GPULight Light)
 {
 	float3x3 Basis = ComputeTangentsFromVector(normalize(Light.Direction.xyz));

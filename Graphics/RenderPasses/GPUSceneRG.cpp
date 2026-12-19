@@ -504,6 +504,7 @@ namespace Columbus
 					Instance.Transform = Mesh.Transform;
 
 					Instance.AlphaTested = Context.Scene->GetShadingMode(Mesh) == MaterialShadingMode::Masked;
+					Instance.Mask        = Mesh.CastShadows ? 0xFF : u8(0xFF & ~RTInstanceMaskShadowCaster);
 				}
 
 				Context.Device->UpdateAccelerationStructureBuffer(Context.Scene->TLAS, Context.CommandBuffer, (u32)Context.Scene->Meshes.Size());

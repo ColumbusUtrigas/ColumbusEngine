@@ -29,7 +29,13 @@ namespace Columbus
 		// Non-opaque for rays without RAY_FLAG_FORCE_OPAQUE, so their any-hit shader can reject
 		// cut-out texels. Every other instance is forced opaque and never invokes any-hit.
 		bool AlphaTested = false;
+
+		// Ray masks select instances whose mask shares a bit with them; shadow rays use
+		// RT_INSTANCE_MASK_SHADOW_CASTER (GPUScene.hlsli), which instances that cast no shadow lack.
+		u8 Mask = 0xFF;
 	};
+
+	static constexpr u8 RTInstanceMaskShadowCaster = 0x01; // mirrored in GPUScene.hlsli
 
 	struct AccelerationStructureDesc
 	{

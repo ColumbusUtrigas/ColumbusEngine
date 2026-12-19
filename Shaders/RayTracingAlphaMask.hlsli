@@ -11,7 +11,7 @@ bool PayloadRejectsAlphaMaskedHit(PAYLOAD_TYPE Payload)
 	return Payload.ShadingMode == MATERIAL_SHADING_MASKED && Payload.Alpha < Payload.AlphaCutoff;
 }
 
-void TraceClosestHitSkippingAlphaMask(const in RaytracingAccelerationStructure AS, inout PAYLOAD_TYPE Payload, float3 Origin, float3 Direction, float MaxDist, uint RayFlags, bool UseAlphaMask)
+void TraceClosestHitSkippingAlphaMask(const in RaytracingAccelerationStructure AS, inout PAYLOAD_TYPE Payload, float3 Origin, float3 Direction, float MaxDist, uint RayFlags, bool UseAlphaMask, uint InstanceMask = 0xFF)
 {
 	float travelled = 0.0f;
 	float3 rayOrigin = Origin;
@@ -25,7 +25,7 @@ void TraceClosestHitSkippingAlphaMask(const in RaytracingAccelerationStructure A
 		Ray.Direction = Direction;
 		Ray.TMax = MaxDist - travelled;
 
-		TraceRay(AS, RayFlags, ~0, 0, 0, 0, Ray, Payload);
+		TraceRay(AS, RayFlags, InstanceMask, 0, 0, 0, Ray, Payload);
 
 		if (Payload.HitDistance <= 0.0f || !UseAlphaMask || !PayloadRejectsAlphaMaskedHit(Payload))
 		{
@@ -51,6 +51,6 @@ void TraceClosestHitSkippingAlphaMask(const in RaytracingAccelerationStructure A
 float TraceShadowRayWithAlphaMask(const in RaytracingAccelerationStructure AS, float3 Origin, float3 Direction, float MaxDist, uint RayFlags, bool UseAlphaMask)
 {
 	PAYLOAD_TYPE payload;
-	TraceClosestHitSkippingAlphaMask(AS, payload, Origin, Direction, MaxDist, RayFlags, UseAlphaMask);
+	TraceClosestHitSkippingAlphaMask(AS, payload, Origin, Direction, MaxDist, RayFlags, UseAlphaMask, RT_INSTANCE_MASK_SHADOW_CASTER);
 	return payload.HitDistance > 0 ? 0.0f : 1.0f;
 }

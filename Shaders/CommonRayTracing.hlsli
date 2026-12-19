@@ -63,7 +63,7 @@ float TraceShadowRayWithFlags(const in RaytracingAccelerationStructure AS, float
 	Ray.TMin = 0;
 	Ray.Direction = Direction;
 	Ray.TMax = MaxDist;
-	TraceRay(AS, RayFlags | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, ~0, 0, 0, 0, Ray, payload);
+	TraceRay(AS, RayFlags | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, RT_INSTANCE_MASK_SHADOW_CASTER, 0, 0, 0, Ray, payload);
 	
 	return payload.HitDistance > 0 ? 0.0f : 1.0f;
 }

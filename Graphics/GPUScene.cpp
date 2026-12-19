@@ -441,7 +441,7 @@ namespace Columbus
 		}
 
 		const MaterialShadingMode Mode = Scene.GetShadingMode(*Mesh);
-		return Mode != MaterialShadingMode::Transparent && Mode != MaterialShadingMode::Refractive;
+		return Mesh->CastShadows && Mode != MaterialShadingMode::Transparent && Mode != MaterialShadingMode::Refractive;
 	}
 
 	static bool HasLocalShadow(const GPULight& Light)
@@ -564,6 +564,7 @@ namespace Columbus
 			Mesh.Transform = State.Transform;
 			Mesh.PrevTransform = State.Transform;
 			Mesh.MaterialId = State.Materials[PrimitiveIndex];
+			Mesh.CastShadows = State.CastShadows;
 
 			std::string DebugName;
 			if (!MeshAsset.SourcePath.empty())
@@ -691,11 +692,13 @@ namespace Columbus
 			const auto MaterialId = State.Materials[PrimitiveIndex];
 			const bool TransformChanged = memcmp(&Mesh->Transform, &State.Transform, sizeof(Matrix)) != 0;
 			const bool MaterialChanged  = Mesh->MaterialId.index != MaterialId.index || Mesh->MaterialId.generation != MaterialId.generation;
+			const bool ShadowsChanged   = Mesh->CastShadows != State.CastShadows;
 
-			Mesh->Transform  = State.Transform;
-			Mesh->MaterialId = MaterialId;
+			Mesh->Transform   = State.Transform;
+			Mesh->MaterialId  = MaterialId;
+			Mesh->CastShadows = State.CastShadows;
 
-			if (TransformChanged || MaterialChanged || SkinChanged || MorphChanged)
+			if (TransformChanged || MaterialChanged || ShadowsChanged || SkinChanged || MorphChanged)
 			{
 				UpdateShadowCaster(Instance->Primitives[PrimitiveIndex]);
 			}

@@ -78,7 +78,7 @@ float TraceShadow(float3 samplePos, float3 toLightDir, float maxDistance, GPULig
 	payload.HitT = -1.0;
 
 	TraceRay(AccelerationStructure, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
-		~0, 0, 0, 0, ray, payload);
+		RT_INSTANCE_MASK_SHADOW_CASTER, 0, 0, 0, ray, payload);
 
 	return payload.HitT > 0.0 ? 0.0 : 1.0;
 }

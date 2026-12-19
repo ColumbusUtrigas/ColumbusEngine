@@ -2240,6 +2240,7 @@ namespace Columbus
 			.Materials = MaterialIds,
 			.SkinMatrices = SkinMatrices,
 			.MorphWeights = MorphWeights,
+			.CastShadows = ResolveCastShadows(),
 		});
 		if (LightmapAtlas >= 0)
 		{
@@ -2302,6 +2303,7 @@ namespace Columbus
 			.Materials = MaterialIds,
 			.SkinMatrices = SkinMatrices,
 			.MorphWeights = MorphWeights,
+			.CastShadows = ResolveCastShadows(),
 		});
 
 		if (EditorRigidbody)
@@ -2696,6 +2698,7 @@ CREFLECT_STRUCT_BEGIN(Mesh2, "")
 	CREFLECT_STRUCT_FIELD(HCollisionSettings, DefaultCollisionSettings, "")
 	CREFLECT_STRUCT_FIELD(Box, BoundingBox, "Hidden")
 	CREFLECT_STRUCT_FIELD(float, LightmapScale, "")
+	CREFLECT_STRUCT_FIELD(bool, CastShadows, "")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshSocket, Sockets, "")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshMorph, Morphs, "Noedit")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshPrimitive, Primitives, "Hidden NoArrayResize")
@@ -2761,6 +2764,12 @@ CREFLECT_ENUM_BEGIN(LightType, "")
 	CREFLECT_ENUM_FIELD(LightType::Rectangle, 3)
 	CREFLECT_ENUM_FIELD(LightType::Disc, 4)
 	CREFLECT_ENUM_FIELD(LightType::Line, 5)
+CREFLECT_ENUM_END()
+
+CREFLECT_ENUM_BEGIN(EShadowCastingOverride, "")
+	CREFLECT_ENUM_FIELD(EShadowCastingOverride::UseMesh, 0)
+	CREFLECT_ENUM_FIELD(EShadowCastingOverride::On, 1)
+	CREFLECT_ENUM_FIELD(EShadowCastingOverride::Off, 2)
 CREFLECT_ENUM_END()
 
 CREFLECT_ENUM_BEGIN(ELightBakeMode, "")
@@ -2877,6 +2886,7 @@ CREFLECT_STRUCT_BEGIN(AMeshInstance, "")
 	CREFLECT_STRUCT_FIELD_ASSETREF(Mesh2, Mesh, "");
 	CREFLECT_STRUCT_FIELD(bool, Lightmapped, "")
 	CREFLECT_STRUCT_FIELD(float, LightmapScale, "")
+	CREFLECT_STRUCT_FIELD(EShadowCastingOverride, ShadowCasting, "")
 CREFLECT_STRUCT_END()
 
 CREFLECT_DEFINE_VIRTUAL(ALevelThing);

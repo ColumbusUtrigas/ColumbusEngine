@@ -304,6 +304,13 @@ namespace Columbus
 		virtual void OnUpdateRenderState() override;
 	};
 
+	enum class EShadowCastingOverride : u32
+	{
+		UseMesh = 0, // Mesh2::CastShadows
+		On      = 1,
+		Off     = 2,
+	};
+
 	struct AMeshInstance : public AThing
 	{
 		CREFLECT_BODY_STRUCT_VIRTUAL(AMesh);
@@ -335,8 +342,17 @@ namespace Columbus
 		// Texel density multiplier on top of the level's texels per metre and the mesh's scale.
 		float LightmapScale = 1.0f;
 
+		// Overrides the mesh's CastShadows: into raster shadow maps and onto ray traced shadow rays.
+		// Screen space contact shadows and lightmap bakes ignore it; the mesh stays visible to other rays.
+		EShadowCastingOverride ShadowCasting = EShadowCastingOverride::UseMesh;
+
 	public:
 		HStableMeshInstanceId GetMeshInstanceHandle() const { return MeshInstance; }
+
+		bool ResolveCastShadows() const
+		{
+			return ShadowCasting == EShadowCastingOverride::UseMesh ? Mesh.Get()->CastShadows : ShadowCasting == EShadowCastingOverride::On;
+		}
 
 		// Atlas -1 removes the lightmap.
 		void SetLightmapPlacement(int Atlas, int AtlasSize, const Vector4& ScaleOffset);
@@ -597,6 +613,7 @@ namespace Columbus
 
 }
 
+CREFLECT_DECLARE_ENUM(Columbus::EShadowCastingOverride, "D378DB52-CAC1-46CE-9EFD-D54E9D887546");
 CREFLECT_DECLARE_STRUCT(Columbus::HLevel, 3, "4112562B-4C50-47FD-B6F4-BAAC28FC4CE7");
 
 CREFLECT_DECLARE_STRUCT_VIRTUAL(Columbus::AThing, 1, "1DE6D316-4F7F-4392-825A-63C77BFF8A85");

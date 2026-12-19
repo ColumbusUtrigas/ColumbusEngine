@@ -611,7 +611,7 @@ namespace Columbus
 			const bool IsTransparent = Mode == MaterialShadingMode::Transparent;
 			const bool IsRefractive  = Mode == MaterialShadingMode::Refractive;
 
-			if (!HasGeometry || IsTransparent || IsRefractive)
+			if (!Mesh.CastShadows || !HasGeometry || IsTransparent || IsRefractive)
 			{
 				continue;
 			}

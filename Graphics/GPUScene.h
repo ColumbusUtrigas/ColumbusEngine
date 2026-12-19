@@ -77,6 +77,7 @@ namespace Columbus
 		int LightmapId = -1;
 		int LightmapAtlasSize = 0;
 		Vector4 LightmapScaleOffset = Vector4(0.0f); // atlas UV = UV2 * xy + zw
+		bool CastShadows        = true; // into shadow maps and shadow rays, see AMeshInstance::CastShadows
 		bool MotionHistoryValid = false;
 		bool UploadedThisFrame  = false;
 	};
@@ -88,6 +89,7 @@ namespace Columbus
 		std::span<const HGPUMaterial> Materials;
 		std::span<const Matrix> SkinMatrices;
 		std::span<const float> MorphWeights;
+		bool CastShadows = true;
 	};
 
 	// Shader-visible packed primitive record uploaded into GPUScene.MeshesBuffer.

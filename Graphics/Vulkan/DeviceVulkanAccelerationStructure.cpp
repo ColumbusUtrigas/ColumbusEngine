@@ -75,7 +75,7 @@ namespace Columbus
 
 			instances[i].transform = transformMatrix;
 			instances[i].instanceCustomIndex = i; // TODO
-			instances[i].mask = 0xFF; // TODO
+			instances[i].mask = Desc.Instances[i].Mask;
 			instances[i].instanceShaderBindingTableRecordOffset = 0;
 			instances[i].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
 				(Desc.Instances[i].AlphaTested ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);

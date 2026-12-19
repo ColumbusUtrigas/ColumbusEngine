@@ -110,6 +110,10 @@ namespace Columbus
 		// level's texels per metre. Instances multiply it by their own scale.
 		float LightmapScale = 1.0f;
 
+		// Default for this mesh's instances: casts into raster shadow maps and onto ray traced
+		// shadow rays. Instances can override it, see AMeshInstance::ShadowCasting.
+		bool CastShadows = true;
+
 		std::vector<MeshSocket> Sockets;
 		std::vector<MeshMorph> Morphs;
 		std::vector<MeshPrimitive> Primitives;
