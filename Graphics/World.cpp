@@ -75,11 +75,17 @@ namespace Columbus
 		Reflection::EnforceTypeLinkage<ASoundEmitter>();
 	}
 
+	static void EnforceFoliageThingTypesLinkage()
+	{
+		Reflection::EnforceTypeLinkage<AFoliageVolume>();
+	}
+
 	EngineWorld::EngineWorld(SPtr<DeviceVulkan> InDevice, bool EnableAudioPlayback) : Assets(AssetSystem::Get()), Audio(EnableAudioPlayback), Device(InDevice)
 	{
 		EnforcePhysicsThingTypesLinkage();
 		EnforceAnimationThingTypesLinkage();
 		EnforceAudioThingTypesLinkage();
+		EnforceFoliageThingTypesLinkage();
 
 		Physics.SetGravity(Vector3(0, -9.81f, 0));
 
@@ -88,6 +94,7 @@ namespace Columbus
 			RegisterAnimationAssetLoaders(Assets);
 
 			RegisterAudioAssetLoaders(Assets, Audio);
+			RegisterFoliageAssetLoaders(Assets);
 
 			Assets.AssetLoaderFunctions[Reflection::FindStruct<Texture2>()] = [this](const char* Path, void* Previous) -> void*
 			{
@@ -601,6 +608,7 @@ namespace Columbus
 		}
 
 		LightingBake.Reset(*this);
+		FoliageCapture.Reset(*this);
 
 	}
 
@@ -2699,6 +2707,7 @@ CREFLECT_STRUCT_BEGIN(Mesh2, "")
 	CREFLECT_STRUCT_FIELD(Box, BoundingBox, "Hidden")
 	CREFLECT_STRUCT_FIELD(float, LightmapScale, "")
 	CREFLECT_STRUCT_FIELD(bool, CastShadows, "")
+	CREFLECT_STRUCT_FIELD(bool, FoliageGround, "Tooltip(Foliage volumes place on it: their ground capture sees only these meshes)")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshSocket, Sockets, "")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshMorph, Morphs, "Noedit")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshPrimitive, Primitives, "Hidden NoArrayResize")

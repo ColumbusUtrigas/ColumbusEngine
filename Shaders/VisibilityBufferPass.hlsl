@@ -3,6 +3,8 @@
 // Visibility buffer raster pass: depth and (instance, triangle) ids, see VisibilityBuffer.hlsli.
 // Meshes are drawn indexed: SV_VertexID is the vertex index.
 // OVERDRAW_STATS is a debug replay of the same draws that counts shading work per pixel instead.
+// FOLIAGE draws procedural foliage instanced: ObjectId is the prototype, instances start at InstanceBase
+// (see Graphics/Foliage.h).
 
 #include "GPUScene.hlsli"
 #include "Common.hlsli"
@@ -15,6 +17,7 @@
 struct _Params
 {
     uint ObjectId;
+    uint InstanceBase; // FOLIAGE
 } Parameters;
 
 #if OVERDRAW_STATS
@@ -34,17 +37,25 @@ struct VS_TO_PS
 {
     float4 Pos : SV_POSITION;
     nointerpolation uint ObjectId : COLOR2; // push constants are vertex-stage only
+#if FOLIAGE
+    nointerpolation uint Instance : COLOR3;
+#endif
 #if ALPHA_MASKED
     float2 Uv1 : TEXCOORD0;
     nointerpolation uint MaterialId : COLOR0;
 #endif
 };
 
-VS_TO_PS VSMain(uint VertexId : SV_VertexID)
+VS_TO_PS VSMain(uint VertexId : SV_VertexID, uint InstanceId : SV_InstanceID)
 {
     VS_TO_PS Out;
 
+#if FOLIAGE
+    Out.Instance = Parameters.InstanceBase + InstanceId;
+    const GPUSceneMeshCompact Mesh = GPUScene::LoadFoliageMesh(Parameters.ObjectId, Out.Instance);
+#else
     const GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[Parameters.ObjectId];
+#endif
     const float4 Position = mul(Mesh.Transform, float4(GPUScene::FetchVertexPositionFromMesh(Mesh, VertexId), 1));
 
     Out.Pos      = mul(GPUScene::GPUSceneScene[0].CameraCur.ViewProjectionMatrix, Position) * float4(1, -1, 1, 1);
@@ -111,7 +122,11 @@ uint2 PSMain(VS_TO_PS In, uint PrimitiveId : SV_PrimitiveID) : SV_Target0
     clip(SampleAlphaCoverage(In));
 #endif
 
+#if FOLIAGE
+    return EncodeVisBufferFoliage(In.Instance, In.ObjectId, PrimitiveId);
+#else
     return EncodeVisBuffer(In.ObjectId, PrimitiveId);
+#endif
 }
 
 #endif

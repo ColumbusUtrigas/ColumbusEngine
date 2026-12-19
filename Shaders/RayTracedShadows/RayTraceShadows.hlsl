@@ -171,7 +171,7 @@ bool IsTransmissivePixel(uint2 Pixel)
 		return false;
 	}
 
-	const int MaterialId = GPUScene::GPUSceneMeshes[Ids.x - 1].MaterialId;
+	const int MaterialId = GPUScene::LoadVisBufferMaterialId(Ids);
 	return MaterialId >= 0 && (GPUScene::GPUSceneMaterials[MaterialId].Flags & GPUMATERIAL_FLAG_TRANSMISSION) != 0;
 }
 

@@ -20,6 +20,18 @@ namespace Columbus
 
 	struct DeferredRenderContext;
 	void UploadGPUSceneRG(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext = nullptr);
+
+	// Procedural foliage, see Graphics/Foliage.h. PrepareFoliageFrame runs in UploadGPUSceneRG: it picks
+	// this frame's layers, reserves their instance slices and uploads the volumes and prototypes into
+	// Graph.Scene->FoliageFrame. RenderFoliage adds the generate and finalize passes; the visibility
+	// buffer pass then draws Graph.Scene->FoliageFrame.Draws from Args.
+	struct FoliageFrameRG
+	{
+		RenderGraphBufferRef Args      = -1; // VkDrawIndexedIndirectCommand per draw; -1 without foliage
+		RenderGraphBufferRef Instances = -1;
+	};
+	void PrepareFoliageFrame(RenderGraph& Graph, const RenderView& View);
+	FoliageFrameRG RenderFoliage(RenderGraph& Graph, const RenderView& View);
 	void PrepareDeferredView(RenderView& View);
 
 	RenderGraphTextureRef TonemapPass(RenderGraph& Graph, const RenderView& View, RenderGraphTextureRef SceneTexture);

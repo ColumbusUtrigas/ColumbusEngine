@@ -277,9 +277,16 @@ namespace Columbus
 			PrepareShadows(Graph, View, DeferredContext->Shadows);
 		}
 
+		PrepareFoliageFrame(Graph, View);
+
 		// Scene
 		{
 			GPUSceneCompact Compact = Graph.Scene->CreateCompact(View);
+			if (!Graph.Scene->FoliageFrame.Draws.empty())
+			{
+				Compact.FoliageInstances  = Graph.Scene->FoliageInstancesBuffer->GetDeviceAddress();
+				Compact.FoliagePrototypes = Graph.Scene->FoliagePrototypesBuffer->GetDeviceAddress();
+			}
 			Graph.Device->UploadRing.UploadBuffer(&Compact, sizeof(Compact), 0, Graph.Scene->SceneBuffer);
 		}
 

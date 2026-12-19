@@ -204,15 +204,16 @@ static void TestRasterCoverageShaders(const std::filesystem::path& shaderDirecto
 	// Visibility buffer: the only geometry pass. Opaque must not discard (early depth stays on);
 	// every pixel stage writes one uint2 id target, except the overdraw replay which writes none.
 	const auto VisBuffer = load("VisibilityBufferPass.csd");
-	REQUIRE_MSG(VisBuffer.PermutationAxes.size() == 2 && VisBuffer.PermutationAxes[0].Name == "ALPHA_MASKED" &&
+	REQUIRE_MSG(VisBuffer.PermutationAxes.size() == 3 && VisBuffer.PermutationAxes[0].Name == "ALPHA_MASKED" &&
 	            VisBuffer.PermutationAxes[0].MinValue == 0 && VisBuffer.PermutationAxes[0].MaxValue == 1 &&
 	            VisBuffer.PermutationAxes[1].Name == "OVERDRAW_STATS" && VisBuffer.PermutationAxes[1].MinValue == 0 && VisBuffer.PermutationAxes[1].MaxValue == 1 &&
-	            VisBuffer.Permutations.size() == 4,
-	    "The visibility buffer requires opaque/masked variants with an optional overdraw replay");
+	            VisBuffer.PermutationAxes[2].Name == "FOLIAGE" && VisBuffer.PermutationAxes[2].MinValue == 0 && VisBuffer.PermutationAxes[2].MaxValue == 1 &&
+	            VisBuffer.Permutations.size() == 8,
+	    "The visibility buffer requires opaque/masked mesh and foliage variants with optional overdraw replay");
 
 	for (const auto& Permutation : VisBuffer.Permutations)
 	{
-		REQUIRE_MSG(Permutation.AxisValues.size() == 2, "Missing visibility buffer coverage or overdraw permutation value");
+		REQUIRE_MSG(Permutation.AxisValues.size() == 3, "Missing visibility buffer coverage, overdraw or foliage permutation value");
 		const bool Masked        = Permutation.AxisValues[0] != 0;
 		const bool OverdrawStats = Permutation.AxisValues[1] != 0;
 		bool FoundPixel = false;

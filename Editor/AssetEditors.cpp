@@ -1351,6 +1351,16 @@ namespace Columbus
 						Editor::SectionTitle("Lightmap");
 						DrawMeshLightmapSection(MeshState, World, FindMeshField("LightmapScale"));
 
+						// Defaults for every placement of the mesh; instances can override shadow casting
+						Editor::SectionTitle("Rendering");
+						ImGui::PushID("MeshRendering");
+						for (const char* FieldName : { "CastShadows", "FoliageGround" })
+						{
+							if (const Reflection::Field* Field = FindMeshField(FieldName))
+								Editor::Reflection_EditObjectField((char*)MeshState.CurrentMesh, *Field);
+						}
+						ImGui::PopID();
+
 						Editor::SectionTitle("Collision Settings");
 						Editor::Reflection_EditStructContents((char*)&MeshState.CurrentMesh->DefaultCollisionSettings, Reflection::FindStruct<HCollisionSettings>());
 

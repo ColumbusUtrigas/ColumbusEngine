@@ -40,7 +40,7 @@ uint PixelFeatures(uint2 Pixel, uint2 RenderSize)
 	}
 
 	uint Features = TILE_GEOMETRY;
-	const int MaterialId = GPUScene::GPUSceneMeshes[Ids.x - 1u].MaterialId;
+	const int MaterialId = GPUScene::LoadVisBufferMaterialId(Ids);
 	if (MaterialId >= 0)
 	{
 		const int Flags = GPUScene::GPUSceneMaterials[MaterialId].Flags;

@@ -18,6 +18,12 @@ uint2 EncodeVisBuffer(uint ObjectId, uint Triangle)
     return uint2(ObjectId + 1u, Triangle);
 }
 
+// Procedural foliage, see VISBUFFER_FOLIAGE_BIT
+uint2 EncodeVisBufferFoliage(uint Instance, uint Prototype, uint Triangle)
+{
+    return uint2(VISBUFFER_FOLIAGE_BIT | Instance, (Prototype << VISBUFFER_FOLIAGE_TRIANGLE_BITS) | Triangle);
+}
+
 ///////////////////////////////////////////////////////////////////////////////////////////////
 // Barycentrics
 
@@ -139,10 +145,8 @@ struct VisBufferSurface
 
 VisBufferSurface LoadVisBufferSurface(uint2 Ids, uint2 Pixel, float2 ViewSize)
 {
-    const uint ObjectId = Ids.x - 1u;
-    const uint Triangle = Ids.y;
-
-    const GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[NonUniformResourceIndex(ObjectId)];
+    uint Triangle;
+    const GPUSceneMeshCompact Mesh = GPUScene::LoadVisBufferMesh(Ids, Triangle);
     const GPUViewCamera CameraCur  = GPUScene::GPUSceneScene[0].CameraCur;
     const GPUViewCamera CameraPrev = GPUScene::GPUSceneScene[0].CameraPrev;
 
@@ -164,7 +168,7 @@ VisBufferSurface LoadVisBufferSurface(uint2 Ids, uint2 Pixel, float2 ViewSize)
     [unroll]
     for (uint Corner = 0; Corner < 3; Corner++)
     {
-        const GPUScene::Vertex Vertex = GPUScene::FetchVertex(ObjectId, Triangle * 3 + Corner);
+        const GPUScene::Vertex Vertex = GPUScene::FetchVertexFromMesh(Mesh, Triangle * 3 + Corner);
 
         const float4 Position     = mul(Mesh.Transform, float4(Vertex.Position, 1));
         const float4 PositionPrev = mul(Mesh.PrevTransform, float4(Vertex.PrevPosition, 1));

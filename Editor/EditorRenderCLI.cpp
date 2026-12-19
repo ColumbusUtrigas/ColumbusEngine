@@ -120,6 +120,7 @@ namespace
 		bool BakeLightmaps = false;
 		bool BakeLighting = false;
 		std::string BakeContent; // volumes,captures,lightmaps; empty: from the bake flags
+		bool CaptureFoliage = false;
 		bool ListThings = false;
 	};
 
@@ -165,6 +166,9 @@ namespace
 			"                                            and report lightmap_bake; --set Lightmaps.Field=Value overrides the\n"
 			"                                            level's settings (SamplesPerTexel, Bounces, AtlasSize, TexelsPerMetre, ...)\n"
 			"    --bake-content LIST                     Bake only these, comma separated: lightmaps, volumes, captures\n"
+			"    --capture-foliage                       Capture every foliage volume's ground before rendering (meshes marked\n"
+			"                                            FoliageGround), save the height maps next to the level, and report\n"
+			"                                            foliage_capture; saves the level when a volume's height map path changed\n"
 			"    --list-things                           Report world-space mesh bounds, lights, volumes and captures as things\n"
 			"    --seed N                               Seed scene/render randomness before loading\n"
 			"    --view ENUM                            Shorthand for --set Deferred.VisualisationMode=ENUM\n"
@@ -246,6 +250,7 @@ namespace
 			if (Command == "render" && Arg == "--lightmap-layout") { O.LightmapLayout = true; continue; }
 			if (Command == "render" && Arg == "--bake-lightmaps") { O.BakeLightmaps = true; continue; }
 			if (Command == "render" && Arg == "--bake-lighting") { O.BakeLighting = true; continue; }
+			if (Command == "render" && Arg == "--capture-foliage") { O.CaptureFoliage = true; continue; }
 			if (Command == "render" && Arg == "--list-things") { O.ListThings = true; continue; }
 			if (!Arg.starts_with('-'))
 			{
@@ -1752,6 +1757,34 @@ namespace
 				{"irradiance_volumes", BakedData.IrradianceVolumes.size()}, {"reflection_captures", BakedData.ReflectionCaptures.size()},
 				{"saved", Bake.LastBakeSaved()}, {"lighting_data", Level->LightingData.Path}, {"warnings", Bake.GetLayout().Warnings}};
 		}
+		Json FoliageReport = Json::array();
+		if (O.CaptureFoliage)
+		{
+			bool bLevelChanged = false;
+			for (AThing* Thing : World.AllThings)
+			{
+				AFoliageVolume* Volume = Reflection::Cast<AFoliageVolume>(Thing);
+				if (Volume == nullptr)
+					continue;
+				const std::string PathBefore = Volume->Heightmap.Path;
+				std::string Error;
+				if (!World.CaptureFoliageGround(*Volume, O.Level.generic_string(), &Error))
+				{
+					return CLI::Failed("Foliage ground capture of " + Volume->Name + " failed: " + Error);
+				}
+				bLevelChanged |= Volume->Heightmap.Path != PathBefore;
+				const HFoliageCaptureResult& R = World.FoliageCapture.GetLastResult();
+				FoliageReport.push_back(Json{{"name", Volume->Name}, {"guid", std::to_string(R.VolumeGuid)}, {"size", {R.Width, R.Height}}, {"coverage", R.Coverage},
+					{"min_height", R.MinHeight}, {"max_height", R.MaxHeight}, {"ground_primitives", R.GroundPrimitives}, {"path", R.Path}});
+			}
+			if (bLevelChanged)
+			{
+				std::filesystem::path LevelFile = O.Level;
+				if (!LevelFile.is_absolute())
+					LevelFile = std::filesystem::path(AssetSystem::Get().DataPath) / LevelFile;
+				World.SaveWorldLevel(LevelFile.string().c_str(), Level->LightingData, Level.get());
+			}
+		}
 		Json Result{{"success", true}, {"renderer", O.Renderer}, {"level", O.Level.generic_string()}, {"project", O.Project.generic_string()}, {"runtime", O.Runtime.generic_string()}, {"seed", O.Seed}, {"simulation_steps", O.Steps}, {"dt", O.Delta}, {"warmup_frames", O.Warmup}, {"render_frames", O.Frames}, {"captures", Json::array()}};
 		if (O.ListThings)
 		{
@@ -1778,6 +1811,7 @@ namespace
 		if (O.HasTarget) Result["camera"]["look_at"] = {O.Target.X, O.Target.Y, O.Target.Z};
 		if (O.LightmapLayout) Result["lightmap_layout"] = std::move(LightmapReport);
 		if (O.BakeLighting || O.BakeLightmaps) Result["lightmap_bake"] = std::move(BakeReport);
+		if (O.CaptureFoliage) Result["foliage_capture"] = std::move(FoliageReport);
 		Result["camera"]["step"] = {O.CameraStep.X, O.CameraStep.Y, O.CameraStep.Z};
 
 		if (!O.FrameEvents.empty())

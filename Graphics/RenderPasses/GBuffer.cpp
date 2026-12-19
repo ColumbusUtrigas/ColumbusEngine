@@ -62,6 +62,14 @@ namespace Columbus
 		u32 ObjectId;
 	};
 
+	struct FoliageDrawParameters // FOLIAGE in VisibilityBufferPass.hlsl
+	{
+		u32 Prototype;
+		u32 InstanceBase;
+	};
+
+	IMPLEMENT_COUNTING_PROFILING_COUNTER("VBuffer Foliage Draws", "VBuffer", CounterGBufferFoliageDraws, true);
+
 	static bool IsTransparentMesh(const SPtr<GPUScene>& Scene, const GPUSceneMesh& Mesh)
 	{
 		const MaterialShadingMode Mode = Scene->GetShadingMode(Mesh);
@@ -77,12 +85,14 @@ namespace Columbus
 		{
 			int AlphaMasked   = 0;
 			int OverdrawStats = 0;
+			int Foliage       = 0;
 		};
 
 		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
 		{
 			Builder.Axis("ALPHA_MASKED", &Permutation::AlphaMasked);
 			Builder.Axis("OVERDRAW_STATS", &Permutation::OverdrawStats);
+			Builder.Axis("FOLIAGE", &Permutation::Foliage);
 		}
 
 		struct PipelinePermutation
@@ -461,7 +471,54 @@ namespace Columbus
 		SetProfilingCount(CounterGBufferTriangles, Triangles);
 	}
 
-	static void RenderVisibilityBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures)
+	// Procedural foliage, after the meshes: one indexed indirect instanced draw per prototype, see RenderFoliage
+	template <typename GetPipelineFn, typename BindPipelineFn>
+	static void DrawFoliage(RenderGraphContext& Context, const FoliageFrameRG& Foliage, GetPipelineFn&& GetPipeline, BindPipelineFn&& BindPipeline)
+	{
+		if (Foliage.Args == -1)
+		{
+			SetProfilingCount(CounterGBufferFoliageDraws, 0);
+			return;
+		}
+
+		const GPUFoliageFrame& Frame = Context.Scene->FoliageFrame;
+		const Buffer* Args = Context.GetRenderGraphBuffer(Foliage.Args).get();
+		GraphicsPipeline* Pipelines[2][2] = {};
+		GraphicsPipeline* BoundPipeline = nullptr;
+
+		for (size_t i = 0; i < Frame.Draws.size(); i++)
+		{
+			const GPUFoliageDraw& Draw = Frame.Draws[i];
+			GraphicsPipeline*& Pipeline = Pipelines[Draw.AlphaMasked][Draw.TwoSided];
+			if (!Pipeline)
+				Pipeline = GetPipeline(Draw.AlphaMasked, Draw.TwoSided);
+			if (Pipeline != BoundPipeline)
+			{
+				BindPipeline(Pipeline);
+				BoundPipeline = Pipeline;
+			}
+
+			const FoliageDrawParameters Parameters{ Draw.Prototype, Draw.InstanceBase };
+			Context.CommandBuffer->PushConstantsGraphics(Pipeline, ShaderType::Vertex, 0, sizeof(Parameters), &Parameters);
+			Context.CommandBuffer->BindIndexBuffer(Draw.Resource->Indices, 0);
+			Context.CommandBuffer->DrawIndexedIndirect(Args, i * 20, 1, 20);
+		}
+
+		SetProfilingCount(CounterGBufferFoliageDraws, Frame.Draws.size());
+	}
+
+	// What reads the foliage instances (vertex here, surface rebuilds in later compute passes) waits
+	// for the generate pass at this pass's barrier
+	static void AddFoliageDependencies(RenderPassDependencies& Dependencies, const FoliageFrameRG& Foliage)
+	{
+		if (Foliage.Args == -1)
+			return;
+		Dependencies.ReadBuffer(Foliage.Args, VK_ACCESS_INDIRECT_COMMAND_READ_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
+		Dependencies.ReadBuffer(Foliage.Instances, VK_ACCESS_SHADER_READ_BIT,
+			VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	}
+
+	static void RenderVisibilityBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, const FoliageFrameRG& Foliage)
 	{
 		RenderPassParameters Parameters;
 		Parameters.ColorAttachments[0]    = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.VisBuffer };
@@ -470,22 +527,30 @@ namespace Columbus
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
 
-		Graph.AddPass("VisibilityBufferPass", RenderGraphPassType::Raster, Parameters, Dependencies, [](RenderGraphContext& Context)
+		AddFoliageDependencies(Dependencies, Foliage);
+
+		Graph.AddPass("VisibilityBufferPass", RenderGraphPassType::Raster, Parameters, Dependencies, [Foliage](RenderGraphContext& Context)
 		{
 			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterGBufferPass, Context);
 
 			VisibilityBufferPassShader::Parameters PassParams;
+			auto Bind = [&](GraphicsPipeline* Pipeline)
+			{
+				Context.CommandBuffer->BindGraphicsPipeline(Pipeline);
+				Context.BindGraphicsParameters<VisibilityBufferPassShader>(Pipeline, PassParams);
+			};
 
 			DrawGBufferMeshes(Context,
 				[&](int AlphaMasked, int TwoSided)
 				{
-					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 0 }, { 0, TwoSided });
-				},
-				[&](GraphicsPipeline* Pipeline)
+					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 0, 0 }, { 0, TwoSided });
+				}, Bind);
+
+			DrawFoliage(Context, Foliage,
+				[&](int AlphaMasked, int TwoSided)
 				{
-					Context.CommandBuffer->BindGraphicsPipeline(Pipeline);
-					Context.BindGraphicsParameters<VisibilityBufferPassShader>(Pipeline, PassParams);
-				});
+					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 0, 1 }, { 0, TwoSided });
+				}, Bind);
 		});
 	}
 
@@ -520,7 +585,7 @@ namespace Columbus
 	}
 
 	// Debug replay of the GBuffer draws, see OVERDRAW_STATS in VisibilityBufferPass.hlsl
-	static void RenderGBufferOverdrawStats(RenderGraph& Graph, const RenderView& View)
+	static void RenderGBufferOverdrawStats(RenderGraph& Graph, const RenderView& View, const FoliageFrameRG& Foliage)
 	{
 		TextureDesc2 StatsDesc {
 			.Usage  = TextureUsage::StorageSampled,
@@ -553,40 +618,56 @@ namespace Columbus
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
 		Dependencies.Bind<VisibilityBufferPassShader>(PassParams);
+		AddFoliageDependencies(Dependencies, Foliage);
 
-		Graph.AddPass("GBufferOverdrawStats", RenderGraphPassType::Raster, Parameters, Dependencies, [PassParams](RenderGraphContext& Context)
+		Graph.AddPass("GBufferOverdrawStats", RenderGraphPassType::Raster, Parameters, Dependencies, [PassParams, Foliage](RenderGraphContext& Context)
 		{
 			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterGBufferOverdrawStats, Context);
 
-			// Allocate the stats set once per pipeline, not on every opaque/masked switch: both
-			// pipelines have the same layout, so a set bound with one stays valid for the other.
-			GraphicsPipeline* ParametersBound[2] = {};
+			// Allocate the stats set once per pipeline, not on every opaque/masked switch: the
+			// pipelines have the same layout, so a set bound with one stays valid for the others.
+			GraphicsPipeline* ParametersBound[4] = {};
+			auto Bind = [&](GraphicsPipeline* Pipeline)
+			{
+				Context.CommandBuffer->BindGraphicsPipeline(Pipeline);
+				for (GraphicsPipeline*& Bound : ParametersBound)
+				{
+					if (Bound == Pipeline)
+						return;
+					if (Bound == nullptr)
+					{
+						Context.BindGraphicsParameters<VisibilityBufferPassShader>(Pipeline, PassParams);
+						Bound = Pipeline;
+						return;
+					}
+				}
+				Context.BindGraphicsParameters<VisibilityBufferPassShader>(Pipeline, PassParams);
+			};
 
 			DrawGBufferMeshes(Context,
 				[&](int AlphaMasked, int TwoSided)
 				{
-					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 1 }, { 1, TwoSided });
-				},
-				[&](GraphicsPipeline* Pipeline)
+					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 1, 0 }, { 1, TwoSided });
+				}, Bind);
+
+			DrawFoliage(Context, Foliage,
+				[&](int AlphaMasked, int TwoSided)
 				{
-					Context.CommandBuffer->BindGraphicsPipeline(Pipeline);
-					if (ParametersBound[0] != Pipeline && ParametersBound[1] != Pipeline)
-					{
-						Context.BindGraphicsParameters<VisibilityBufferPassShader>(Pipeline, PassParams);
-						ParametersBound[ParametersBound[0] == nullptr ? 0 : 1] = Pipeline;
-					}
-				});
+					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 1, 1 }, { 1, TwoSided });
+				}, Bind);
 		});
 	}
 
 	void RenderGBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures)
 	{
-		RenderVisibilityBufferPass(Graph, View, Textures);
+		const FoliageFrameRG Foliage = RenderFoliage(Graph, View);
+
+		RenderVisibilityBufferPass(Graph, View, Textures, Foliage);
 		RenderThinGBuffer(Graph, View, Textures);
 
 		if (CVar_GBufferOverdrawStats.GetValue())
 		{
-			RenderGBufferOverdrawStats(Graph, View);
+			RenderGBufferOverdrawStats(Graph, View, Foliage);
 		}
 	}
 

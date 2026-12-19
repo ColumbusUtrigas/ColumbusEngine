@@ -216,6 +216,12 @@ namespace Columbus
 		vkCmdDrawIndexed(_CmdBuf, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 	}
 
+	void CommandBufferVulkan::DrawIndexedIndirect(const Buffer* Args, u64 Offset, u32 DrawCount, u32 Stride)
+	{
+		COLUMBUS_ASSERT(Args != nullptr && Args->GetDesc().BindFlags == BufferType::IndirectArgs && Offset % 4 == 0);
+		vkCmdDrawIndexedIndirect(_CmdBuf, static_cast<const BufferVulkan*>(Args)->_Buffer, Offset, DrawCount, Stride);
+	}
+
 	void CommandBufferVulkan::TraceRays(const RayTracingPipeline* pipeline, uint32_t x, uint32_t y, uint32_t depth)
 	{
 		auto vkpipe = static_cast<const RayTracingPipelineVulkan*>(pipeline);

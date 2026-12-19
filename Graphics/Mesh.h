@@ -114,6 +114,9 @@ namespace Columbus
 		// shadow rays. Instances can override it, see AMeshInstance::ShadowCasting.
 		bool CastShadows = true;
 
+		// Foliage volumes place on it: their ground capture renders only meshes with this set.
+		bool FoliageGround = false;
+
 		std::vector<MeshSocket> Sockets;
 		std::vector<MeshMorph> Morphs;
 		std::vector<MeshPrimitive> Primitives;

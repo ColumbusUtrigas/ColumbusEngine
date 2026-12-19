@@ -2876,6 +2876,39 @@ namespace Columbus
 					GPUReflectionCapture* RuntimeCapture = World.SceneGPU->ReflectionCaptures.Get(Capture->ReflectionCaptureHandle);
 					ImGui::TextDisabled(RuntimeCapture && RuntimeCapture->Radiance ? "Baked" : "Not baked");
 				}
+				if (AFoliageVolume* Foliage = Reflection::Cast<AFoliageVolume>(Level.SelectedThing))
+				{
+					// Renders the Foliage Ground meshes top-down within the next frame; see FoliageCaptureSystem.
+					static std::string CaptureError;
+					ImGui::PushID("FoliageCapture");
+					ImGui::Separator();
+					FoliageCaptureSystem& Capture = World.FoliageCapture;
+					ImGui::BeginDisabled(Capture.IsPending() || IsPlaying(Level));
+					if (ImGui::Button(ICON_WAND " Capture Ground"))
+					{
+						CaptureError.clear();
+						if (Capture.Request(World, *Foliage, GCurrentLevelPath, &CaptureError))
+							Level.ThingEdit.MarkChanged("Capture foliage ground"); // the volume now points at its height map
+					}
+					ImGui::EndDisabled();
+					ImGui::SameLine();
+					const iVector2 Size = Foliage->GetHeightmapSize();
+					const HFoliageHeightmap* Heightmap = Foliage->Heightmap.Get();
+					if (Capture.IsPending())
+						ImGui::TextDisabled("Capturing...");
+					else if (Heightmap != nullptr)
+						ImGui::TextDisabled(Heightmap->Width == Size.X && Heightmap->Height == Size.Y ? "Captured %dx%d" : "Captured %dx%d, now %dx%d: capture again",
+							Heightmap->Width, Heightmap->Height, Size.X, Size.Y);
+					else
+						ImGui::TextDisabled("Not captured (%dx%d)", Size.X, Size.Y);
+					const HFoliageCaptureResult& Last = Capture.GetLastResult();
+					if (!Capture.IsPending() && Last.VolumeGuid == (u64)Foliage->Guid)
+						Editor::TextFaint("Last capture: %.0f%% ground, heights %.2f to %.2f m, %d ground primitives",
+							Last.Coverage * 100.0f, Last.MinHeight, Last.MaxHeight, Last.GroundPrimitives);
+					if (!CaptureError.empty())
+						ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", CaptureError.c_str());
+					ImGui::PopID();
+				}
 				if (SelectParent != nullptr)
 					Level.SetSelectedThing(SelectParent);
 			}
@@ -3431,6 +3464,7 @@ namespace Columbus
 			World.MainView.RenderSize = World.MainView.OutputSize;
 			UploadGPUSceneRG(Graph, World.MainView);
 			World.LightingBake.AddPasses(Graph, World);
+			World.FoliageCapture.AddPasses(Graph, World);
 			Level.FinalTexture = RenderPathTraced(Graph, World.MainView, *Level.PathTracingContext);
 		}
 		else
@@ -3441,6 +3475,7 @@ namespace Columbus
 			PrepareDeferredView(World.MainView);
 			UploadGPUSceneRG(Graph, World.MainView, Level.DeferredContext.get());
 			World.LightingBake.AddPasses(Graph, World);
+			World.FoliageCapture.AddPasses(Graph, World);
 			Level.FinalTexture = RenderDeferred(Graph, World.MainView, *Level.DeferredContext);
 		}
 

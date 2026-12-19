@@ -67,7 +67,7 @@ namespace
 			"       TestGameEditor.exe [--project=<directory>] --cli edit-texture <asset.cas>\n"
 			"                         --set Name=Value [--set Name=Value ...]\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli edit-mesh <asset.cas>\n"
-			"                         --set DefaultCollisionSettings.Field=Value [--set ...]\n"
+			"                         --set Field.Path=Value [--set ...]\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli import-gltf <source.gltf|source.glb> <new-output-folder>\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli generate-lightmap-uvs <mesh.cas|folder>\n"
 			"                         [--force] [--set LightmapUVResolution=N]\n"
@@ -118,13 +118,14 @@ namespace
 			"a .clvl, plus supported skeletons/animations. Progress goes to stderr; stdout\n"
 			"reports success, saved files, warnings and errors. Failed imports can leave\n"
 			"partial output in the new folder and return exit code 1. No --set options yet.\n"
-			"\nedit-mesh edits reflected DefaultCollisionSettings on a Mesh2 .cas. Paths follow\n"
-			"inspect. Use dotted field paths, e.g. --set DefaultCollisionSettings.Shape.Type=Box\n"
+			"\nedit-mesh edits reflected, visible, writable Mesh2 settings in a .cas. Examples:\n"
+			"--set FoliageGround=true --set CastShadows=false --set DefaultCollisionSettings.Shape.Type=Box\n"
 			"--set DefaultCollisionSettings.Shape.Size.X=2 --set DefaultCollisionSettings.Friction=0.8.\n"
 			"Booleans use true/false, floats must be finite, and enums use reflected short or\n"
 			"qualified names. Vector and transform components are edited individually.\n"
-			"Use reflection Columbus::HCollisionSettings and Columbus::HCollisionShapeDesc\n"
-			"to discover fields. Array edits and mesh import/rebuild settings are not supported.\n"
+			"Use reflection Columbus::Mesh2 to discover settings. Index existing arrays with\n"
+			"Sockets[0].Name. Use an empty value to clear a string or asset reference.\n"
+			"ImportSettings edits change metadata without rebuilding geometry.\n"
 			"Geometry and material references are retained. The saved file is verified before\n"
 			"replacing the original; stdout contains its inspection. Restart to reload changes.\n"
 			"\ngenerate-lightmap-uvs builds lightmap UVs (UV2) for a Mesh2 .cas, or for every\n"
@@ -756,19 +757,50 @@ namespace
 		return Result;
 	}
 
+	bool IsEditableMeshField(const Reflection::Field& Field)
+	{
+		const std::string_view Meta = Field.Meta ? Field.Meta : "";
+		return Meta.find("Hidden") == Meta.npos && Meta.find("Noedit") == Meta.npos;
+	}
+
+	CLI::Result<Json> InspectMeshSettings(const Mesh2& Mesh)
+	{
+		Json Settings = Json::object();
+		for (const auto& Field : Reflection::FindStruct<Mesh2>()->Fields)
+		{
+			if (IsEditableMeshField(Field))
+			{
+				CLI_TRY(Value, InspectField(reinterpret_cast<const char*>(&Mesh) + Field.Offset, Field, true));
+				Settings[Field.Name] = std::move(Value);
+			}
+		}
+		return Settings;
+	}
+
+	template <typename T>
+	CLI::Result<> SetMeshNumber(char* Data, std::string_view Value, const std::string& Setting)
+	{
+		T Number = 0;
+		const auto Parsed = std::from_chars(Value.data(), Value.data() + Value.size(), Number);
+
+		if (Parsed.ec != std::errc() || Parsed.ptr != Value.data() + Value.size() || !std::isfinite(Number))
+		{
+			return CLI::Invalid("Invalid number for mesh field: " + Setting);
+		}
+
+		std::memcpy(Data, &Number, sizeof(Number));
+		return {};
+	}
+
 	CLI::Result<> ApplyMeshSetting(Mesh2& Mesh, const std::string& Setting)
 	{
 		const size_t Equals = Setting.find('=');
-		if (Equals == std::string::npos || Equals == 0 || Equals + 1 == Setting.size())
+		if (Equals == std::string::npos || Equals == 0)
 		{
 			return CLI::Invalid("Expected --set Field.Path=Value, got: " + Setting);
 		}
 		const std::string_view Name(Setting.data(), Equals);
 		const std::string_view Value = std::string_view(Setting).substr(Equals + 1);
-		if (!Name.starts_with("DefaultCollisionSettings."))
-		{
-			return CLI::Invalid("edit-mesh currently supports DefaultCollisionSettings fields only: " + std::string(Name));
-		}
 
 		char* Data = reinterpret_cast<char*>(&Mesh);
 		const auto* Type = Reflection::FindStruct<Mesh2>();
@@ -777,14 +809,43 @@ namespace
 		{
 			const size_t End = Name.find('.', Start);
 			const auto Part = Name.substr(Start, End == std::string_view::npos ? End : End - Start);
-			const auto Found = std::find_if(Type->Fields.begin(), Type->Fields.end(), [&](const auto& F) { return Part == F.Name; });
+			const size_t Bracket = Part.find('[');
+			const auto Found = std::find_if(Type->Fields.begin(), Type->Fields.end(), [&](const auto& F) { return Part.substr(0, Bracket) == F.Name; });
 			if (Found == Type->Fields.end())
 			{
 				return CLI::Invalid("Unknown mesh field: " + std::string(Name));
 			}
 			Field = &*Found;
+			if (!IsEditableMeshField(*Field))
+			{
+				return CLI::Invalid("Mesh field is hidden or read-only: " + std::string(Name));
+			}
+
 			Data += Field->Offset;
-			if (End == std::string_view::npos) break;
+			if (Bracket != Part.npos)
+			{
+				if (!Field->Array || Part.back() != ']' || Field->Array->ElementField.Size <= 0)
+				{
+					return CLI::Invalid("Expected an indexed mesh array: " + std::string(Part));
+				}
+
+				auto& Array = *reinterpret_cast<std::vector<char>*>(Data);
+				Field = &Field->Array->ElementField;
+				size_t Index = 0;
+				const char* Close = Part.data() + Part.size() - 1;
+				const auto Parsed = std::from_chars(Part.data() + Bracket + 1, Close, Index);
+
+				if (Parsed.ec != std::errc() || Parsed.ptr != Close || Index >= Array.size() / Field->Size)
+				{
+					return CLI::Invalid("Invalid mesh array index: " + std::string(Part));
+				}
+				Data = Array.data() + Index * Field->Size;
+			}
+
+			if (End == std::string_view::npos)
+			{
+				break;
+			}
 			if (Field->Type != Reflection::FieldType::Struct || !Field->Struct || End + 1 == Name.size())
 			{
 				return CLI::Invalid("Expected a nested struct field: " + std::string(Name));
@@ -802,15 +863,23 @@ namespace
 			}
 			*reinterpret_cast<bool*>(Data) = Value == "true";
 		}
+		else if (Field->Type == Reflection::FieldType::Int && Field->Size == sizeof(u32) &&
+			(std::strcmp(Field->Typename, "u32") == 0 || std::strcmp(Field->Typename, "unsigned int") == 0))
+		{
+			CLI_CHECK(SetMeshNumber<u32>(Data, Value, Setting));
+		}
+		else if (Field->Type == Reflection::FieldType::Int && Field->Size == sizeof(int))
+		{
+			CLI_CHECK(SetMeshNumber<int>(Data, Value, Setting));
+		}
+		else if (Field->Type == Reflection::FieldType::String || Field->Type == Reflection::FieldType::AssetRef)
+		{
+			// As in InspectField, an unloaded asset reference starts with its path.
+			*reinterpret_cast<std::string*>(Data) = Value;
+		}
 		else if (Field->Type == Reflection::FieldType::Float && Field->Size == sizeof(float))
 		{
-			float Number = 0;
-			const auto Parsed = std::from_chars(Value.data(), Value.data() + Value.size(), Number);
-			if (Parsed.ec != std::errc() || Parsed.ptr != Value.data() + Value.size() || !std::isfinite(Number))
-			{
-				return CLI::Invalid("Expected a finite float: " + Setting);
-			}
-			*reinterpret_cast<float*>(Data) = Number;
+			CLI_CHECK(SetMeshNumber<float>(Data, Value, Setting));
 		}
 		else if (Field->Type == Reflection::FieldType::Enum && Field->Enum && Field->Size == sizeof(int))
 		{
@@ -826,7 +895,10 @@ namespace
 			}
 			*reinterpret_cast<int*>(Data) = Entry->Value;
 		}
-		else return CLI::Invalid("Only bool, float and enum leaf fields can be edited: " + std::string(Name));
+		else
+		{
+			return CLI::Invalid("Expected an editable mesh leaf field: " + std::string(Name));
+		}
 		CLI_TRY(After, InspectField(Data, *Field, false));
 		if (Before != After)
 			std::fprintf(stderr, "[edit-mesh] %.*s: %s -> %s\n", (int)Name.size(), Name.data(), Before.dump().c_str(), After.dump().c_str());
@@ -841,34 +913,37 @@ namespace
 			return CLI::Failed("Cannot edit a mesh with a newer version or unrecognized top-level fields.");
 		}
 		auto& Mesh = *static_cast<Mesh2*>(Asset.Object.get());
-		const auto* SettingsType = Reflection::FindStruct<HCollisionSettings>();
-		CLI_TRY(Before, InspectStruct(reinterpret_cast<const char*>(&Mesh.DefaultCollisionSettings), *SettingsType, true));
-		for (const auto& Setting : Options.Settings) { CLI_CHECK(ApplyMeshSetting(Mesh, Setting)); }
-		CLI_TRY(After, InspectStruct(reinterpret_cast<const char*>(&Mesh.DefaultCollisionSettings), *SettingsType, true));
+		CLI_TRY(Before, InspectMeshSettings(Mesh));
+		for (const auto& Setting : Options.Settings)
+		{
+			CLI_CHECK(ApplyMeshSetting(Mesh, Setting));
+		}
+
+		CLI_TRY(After, InspectMeshSettings(Mesh));
 		if (Before == After)
 		{
 			std::fprintf(stderr, "[edit-mesh] Settings already match; asset unchanged.\n");
 			return InspectLoadedAsset(Asset, false);
 		}
 
-		// Collision defaults are consumed when physics bodies are created. No geometry rebuild is needed.
+		// Editing these mesh settings requires no geometry rebuild.
 		auto TemporaryPath = Path;
 		TemporaryPath += ".editing";
 		CLI_CHECK(SaveNewAsset(Mesh, TemporaryPath));
 		CLI::FileCleanup Cleanup{TemporaryPath};
 		CLI_TRY(Verified, LoadAsset(TemporaryPath, Asset.Type));
 		const auto& SavedMesh = *static_cast<const Mesh2*>(Verified.Object.get());
-		CLI_TRY(SavedSettings, InspectStruct(reinterpret_cast<const char*>(&SavedMesh.DefaultCollisionSettings), *SettingsType, true));
+		CLI_TRY(SavedSettings, InspectMeshSettings(SavedMesh));
 
 		if (SavedSettings != After)
 		{
-			return CLI::Failed("Saved collision settings failed verification; original mesh is unchanged.");
+			return CLI::Failed("Saved mesh settings failed verification; original mesh is unchanged.");
 		}
 
 		CLI_TRY(Result, InspectLoadedAsset(Verified, false));
 		Result["path"] = Path.generic_string();
 		CLI_CHECK(CLI::FS::Rename(TemporaryPath, Path));
-		std::fprintf(stderr, "[edit-mesh] Saved and verified collision settings.\n");
+		std::fprintf(stderr, "[edit-mesh] Saved and verified mesh settings.\n");
 		return Result;
 	}
 

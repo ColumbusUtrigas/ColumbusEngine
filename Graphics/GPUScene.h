@@ -336,6 +336,114 @@ namespace Columbus
 
 		HSkySettings Sky;
 		GPUVolumetricFogSettings VolumetricFog;
+
+		// Foliage placed this frame, see GPUFoliageFrame; 0 without
+		u64 FoliageInstances  = 0; // GPUFoliageInstanceCompact[]
+		u64 FoliagePrototypes = 0; // GPUFoliagePrototypeCompact[]
+	};
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Procedural foliage, see Graphics/Foliage.h. Matches Shaders/GPUScene.hlsli and Shaders/Foliage.
+
+	// A placed clump, written by the generate pass: 32 bytes
+	struct GPUFoliageInstanceCompact
+	{
+		Vector3 Position;
+		float   Scale;
+		u32     Rotation[2]; // quaternion xyzw, snorm16
+		u32     _Pad[2];
+	};
+	static_assert(sizeof(GPUFoliageInstanceCompact) == 32);
+
+	// One primitive of a layer's mesh: one indirect draw of its layer's instances
+	struct GPUFoliagePrototypeCompact
+	{
+		u64 VertexBuffer;
+		u64 IndexBuffer;
+		u64 Uv1Buffer;
+		u64 NormalsBuffer;
+		u64 TangentsBuffer; // 40
+		i32 MaterialId;
+		u32 IndexCount;
+		u32 Layer;            // its layer's counter
+		u32 InstanceCapacity; // of its layer's slice
+		u32 InstanceBase;
+		u32 _Pad;             // 64
+	};
+	static_assert(sizeof(GPUFoliagePrototypeCompact) == 64);
+
+	struct GPUFoliageVolumeCompact
+	{
+		Matrix  LocalToWorld;
+		Matrix  WorldToLocal;
+		u64     Heights; // u16[Width * Height], see HFoliageHeightmap
+		u32     Width;
+		u32     Height;
+		Vector4 Size;    // the box's world size along its local axes, metres
+	};
+	static_assert(sizeof(GPUFoliageVolumeCompact) == 160);
+
+	// Push constants of one layer's generate dispatch: one thread per candidate cell of a world
+	// grid around the camera
+	struct GPUFoliageGenerateConstants
+	{
+		i32     CellOrigin[2];
+		u32     CellCount[2];
+		float   CellSize;
+		u32     Seed;
+		u32     Volume;
+		u32     Layer;
+		float   ScaleMin, ScaleMax, CosMaxSlope, AlignToGround;
+		float   FadeStart, FadeEnd, ShrinkDistance, Keep;
+		Vector4 Bounds; // mesh bounding sphere at scale 1: xyz centre, w radius
+		u32     InstanceBase;
+		u32     InstanceCapacity;
+		u32     GroupsX;
+		u32     _Pad;
+		u64     Instances;
+		u64     Volumes;
+	};
+	static_assert(sizeof(GPUFoliageGenerateConstants) <= 128);
+
+	struct GPUFoliageLayer
+	{
+		struct Primitive
+		{
+			GPUMeshResource* Resource = nullptr;
+			HGPUMaterial     Material{};
+		};
+		std::vector<Primitive> Primitives;
+		Box   Bounds; // the mesh's, local
+		float Density = 0, ScaleMin = 1, ScaleMax = 1, MaxSlope = 90, AlignToGround = 0, FadeStart = 0, FadeEnd = 0;
+		u32   Seed = 0;
+	};
+
+	struct GPUFoliageVolume
+	{
+		Matrix LocalToWorld;
+		Box    WorldBounds;
+		Buffer* Heights = nullptr; // owned
+		const void* HeightsSource = nullptr; // the HFoliageHeightmap uploaded into Heights
+		int    Width = 0, Height = 0;
+		std::vector<GPUFoliageLayer> Layers;
+	};
+
+	struct GPUFoliageDraw
+	{
+		GPUMeshResource* Resource = nullptr;
+		u32 Prototype = 0;
+		u32 InstanceBase = 0;
+		int AlphaMasked = 0;
+		int TwoSided = 0;
+	};
+
+	// What UploadGPUSceneRG prepared for this frame's foliage passes, see RenderFoliage
+	struct GPUFoliageFrame
+	{
+		std::vector<GPUFoliageGenerateConstants> Dispatches;
+		std::vector<GPUFoliageDraw> Draws;
+		u32 LayerCount = 0;
+		u32 InstanceCount = 0; // reserved slots
 	};
 
 	using HStableLightId     = TStableSparseArray<GPULight>::Handle;
@@ -343,6 +451,7 @@ namespace Columbus
 	using HStableParticlesId = TStableSparseArray<GPUSceneParticles>::Handle;
 	using HStableIrradianceVolumeId  = TStableSparseArray<GPUIrradianceVolume>::Handle;
 	using HStableReflectionCaptureId = TStableSparseArray<GPUReflectionCapture>::Handle;
+	using HStableFoliageVolumeId     = TStableSparseArray<GPUFoliageVolume>::Handle;
 
 	struct GPUScene
 	{
@@ -351,6 +460,9 @@ namespace Columbus
 		static constexpr int MaxDecals    = 8192;
 		static constexpr int MaxSkinMatrices = 65536;
 		static constexpr int MaxMorphWeights = 65536;
+		static constexpr int MaxFoliageVolumes    = 256;
+		static constexpr int MaxFoliageLayers     = 256;
+		static constexpr int MaxFoliagePrototypes = 1024; // VISBUFFER_FOLIAGE_PROTOTYPE_BITS
 
 		AccelerationStructure* TLAS = nullptr;
 
@@ -363,6 +475,10 @@ namespace Columbus
 		// static GI
 		TStableSparseArray<GPUIrradianceVolume>  IrradianceVolumes;
 		TStableSparseArray<GPUReflectionCapture> ReflectionCaptures;
+
+		// procedural foliage
+		TStableSparseArray<GPUFoliageVolume> FoliageVolumes;
+		GPUFoliageFrame FoliageFrame;
 
 		// Indexed by GPUSceneMesh::LightmapId.
 		std::vector<GPULightmapAtlas> LightmapAtlases;
@@ -389,6 +505,9 @@ namespace Columbus
 		Buffer* DecalsBuffers = nullptr;
 		Buffer* SkinMatricesBuffer = nullptr;
 		Buffer* MorphWeightsBuffer = nullptr;
+		Buffer* FoliageVolumesBuffer = nullptr;
+		Buffer* FoliagePrototypesBuffer = nullptr;
+		Buffer* FoliageInstancesBuffer = nullptr; // grows on demand, see PrepareFoliageFrame
 
 		// Set 1 of the GPUScene shaders: the buffers above, GPUResources' materials and the scene
 		// sampler. Made once with the scene (the buffers never move); set 0 is GPUResources' textures.
@@ -418,6 +537,13 @@ namespace Columbus
 		void RebuildShadowCasters(GPULight& Light);
 
 		bool IsMeshInstanceValid(HStableMeshInstanceId Id) const;
+
+		// Foliage volumes. Update takes the volume's state; Heightmap (an HFoliageHeightmap's
+		// u16 heights) is uploaded when HeightmapSource differs from the last one or bReuploadHeights.
+		HStableFoliageVolumeId AddFoliageVolume();
+		void UpdateFoliageVolume(HStableFoliageVolumeId Id, const Matrix& LocalToWorld, std::vector<GPUFoliageLayer> Layers,
+			const void* HeightmapSource, const u16* Heights, int Width, int Height, bool bReuploadHeights);
+		void RemoveFoliageVolume(HStableFoliageVolumeId Id);
 		HStableMeshInstanceId AddMeshInstance(Mesh2& MeshAsset, const GPUSceneMeshInstanceState& State);
 		void RemoveMeshInstance(HStableMeshInstanceId Id);
 		void UpdateMeshInstance(HStableMeshInstanceId Id, const GPUSceneMeshInstanceState& State);

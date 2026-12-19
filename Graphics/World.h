@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BakedLighting.h"
+#include "Foliage.h"
 #include "GPUScene.h"
 #include "Mesh.h"
 #include "Lightmaps.h"
@@ -233,6 +234,48 @@ namespace Columbus
 		virtual void OnUiPropertyChange() override;
 	};
 
+	// One kind of foliage a volume places, e.g. a grass clump. Rules only for now (no painting).
+	struct HFoliageLayer
+	{
+		AssetRef<Mesh2> Mesh;
+		bool  Enabled  = true;
+		float Density  = 8.0f;  // clumps per square metre, before r.Foliage.Density
+		float ScaleMin = 0.8f;
+		float ScaleMax = 1.2f;
+		float MaxSlope = 35.0f; // degrees from the volume's up; steeper ground grows none
+		float AlignToGround = 0.0f; // 0 upright along the volume's up, 1 along the ground normal
+		float FadeStart = 30.0f; // metres: thins out from here...
+		float FadeEnd   = 50.0f; // ...to none
+	};
+
+	// Places foliage layers over the ground inside its box, at runtime. The box's local Y is up; its top
+	// and bottom bound the heights the capture sees (precision: box height / 65536).
+	struct AFoliageVolume : public AVolume
+	{
+		CREFLECT_BODY_STRUCT_VIRTUAL(AFoliageVolume);
+		using Super = AVolume;
+
+		float TexelSize = 0.5f; // metres per height map texel, horizontally
+		std::vector<HFoliageLayer> Layers;
+
+		// Written by the ground capture (FoliageCaptureSystem)
+		AssetRef<HFoliageHeightmap> Heightmap;
+
+		HStableFoliageVolumeId FoliageVolumeHandle;
+		bool bHeightmapReloaded = false; // upload it again: a reload may reuse the old one's address
+
+	public:
+		AFoliageVolume();
+
+		virtual void OnCreate() override;
+		virtual void OnDestroy() override;
+		virtual void OnUpdateRenderState() override;
+		virtual void OnUiPropertyChange() override;
+
+		// Height map texels along local X and Z for the current scale and TexelSize
+		iVector2 GetHeightmapSize();
+	};
+
 	struct ALight : public AThing
 	{
 		CREFLECT_BODY_STRUCT_VIRTUAL(ALight);
@@ -462,6 +505,7 @@ namespace Columbus
 		// systems
 		AssetSystem& Assets;
 		LightingBakeSystem LightingBake; // lightmap layout and the lighting bake in progress
+		FoliageCaptureSystem FoliageCapture; // foliage volume ground capture in progress
 		AudioSystem Audio;
 		AudioOcclusion AudioOcclusionPass; // muffles sounds behind what blocks sound, each frame (EndFrame)
 		PhysicsWorld Physics;
@@ -554,6 +598,10 @@ namespace Columbus
 		// EndFrame), as the editor runs it. False (with the reason) if it failed or did not start.
 		bool BakeLighting(const HLightingBakeRequest& Request, std::string* OutError = nullptr);
 
+		// Captures a foliage volume's ground now, rendering its own frame (for tools; the editor queues
+		// FoliageCapture.Request instead). False with the reason on failure.
+		bool CaptureFoliageGround(AFoliageVolume& Volume, const std::string& LevelPath, std::string* OutError = nullptr);
+
 		AssetRef<Mesh2> LoadMesh(const Model& MeshModel, const std::string& AssetName);
 		AssetRef<Mesh2> LoadMesh(std::span<CPUMeshResource> MeshPrimitives, const std::string& AssetName);
 
@@ -622,6 +670,8 @@ CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AEffectVolume, Columbus::A
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AReverbVolume, Columbus::AVolume, 1, "6572EFED-2E3D-430C-A061-B887DA0940A6");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AIrradianceVolume, Columbus::AVolume, 1, "09B487F0-89E2-4A75-9B1D-B3F5BC05B2DB");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AReflectionCaptureBox, Columbus::AVolume, 1, "703A6FA3-BB8C-4EAE-A6F9-A6F20C3B445F");
+CREFLECT_DECLARE_STRUCT(Columbus::HFoliageLayer, 1, "DE76C513-1BB2-4051-A48A-8D3656896BB9");
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AFoliageVolume, Columbus::AVolume, 1, "5CE3209A-3478-4D46-8671-052A81AB85A1");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ALight, Columbus::AThing, 1, "51A293E0-F98F-47E0-948F-A1D839611B6F");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ADecal, Columbus::AThing, 1, "A809BEA6-6318-4C85-95EE-34414AB36EBB");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AMeshInstance, Columbus::AThing, 1, "ACE7499F-2693-4178-96EB-5D050B7BBD24");

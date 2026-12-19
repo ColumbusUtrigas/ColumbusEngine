@@ -56,6 +56,8 @@ namespace Columbus
 		void DispatchIndirect(const Buffer* Args, u64 Offset);
 		void Draw(uint32 vertexCount, uint32 instanceCount, uint32 firstVertex, uint32 firstInstance);
 		void DrawIndexed(uint32 indexCount, uint32 instanceCount, uint32 firstIndex, int32 vertexOffset, uint32 firstInstance);
+		// DrawCount VkDrawIndexedIndirectCommands, Stride bytes apart, from Offset in an IndirectArgs buffer
+		void DrawIndexedIndirect(const Buffer* Args, u64 Offset, u32 DrawCount, u32 Stride);
 		void TraceRays(const RayTracingPipeline* pipeline, uint32_t x, uint32_t y, uint32_t depth);
 
 		void BuildAccelerationStructure(AccelerationStructure* AS, u32 NumPrimitives, AccelerationStructureBuildMode Mode = AccelerationStructureBuildMode::Build);

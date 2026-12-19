@@ -1445,6 +1445,7 @@ namespace Columbus
 				RenderGraphExecuteResults RGResults = renderGraph.Execute(RGParameters);
 				WaitSemaphore = RGResults.FinishSemaphore;
 				World.LightingBake.PostExecute(World);
+				World.FoliageCapture.PostExecute(World);
 				if (ActiveWorkspace.AfterRenderGraph)
 					ActiveWorkspace.AfterRenderGraph(Editor, World, renderGraph);
 

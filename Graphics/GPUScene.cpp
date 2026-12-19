@@ -427,6 +427,60 @@ namespace Columbus
 		return Local.CalcTransformedBox(Mesh.Transform);
 	}
 
+	HStableFoliageVolumeId GPUScene::AddFoliageVolume()
+	{
+		return FoliageVolumes.Add(GPUFoliageVolume{});
+	}
+
+	void GPUScene::UpdateFoliageVolume(HStableFoliageVolumeId Id, const Matrix& LocalToWorld, std::vector<GPUFoliageLayer> Layers,
+		const void* HeightmapSource, const u16* Heights, int Width, int Height, bool bReuploadHeights)
+	{
+		GPUFoliageVolume* Volume = FoliageVolumes.Get(Id);
+		if (Volume == nullptr)
+			return;
+
+		Volume->LocalToWorld = LocalToWorld;
+		Volume->WorldBounds  = Box(Vector3(-0.5f), Vector3(0.5f)).CalcTransformedBox(LocalToWorld);
+		Volume->Layers       = std::move(Layers);
+
+		const bool bNoHeights = HeightmapSource == nullptr || Heights == nullptr || Width <= 0 || Height <= 0;
+		if (bNoHeights || HeightmapSource != Volume->HeightsSource || bReuploadHeights)
+		{
+			if (Volume->Heights)
+				Device->DestroyBufferDeferred(Volume->Heights);
+			Volume->Heights = nullptr;
+			Volume->HeightsSource = nullptr;
+			Volume->Width = Volume->Height = 0;
+
+			if (!bNoHeights)
+			{
+				// padded to whole u32s: the shaders read heights two at a time
+				const u64 Bytes = ((u64)Width * Height * sizeof(u16) + 3) & ~3ull;
+				std::vector<u8> Padded(Bytes, 0);
+				memcpy(Padded.data(), Heights, (size_t)Width * Height * sizeof(u16));
+
+				BufferDesc Desc;
+				Desc.Size      = Bytes;
+				Desc.BindFlags = BufferType::UAV;
+				Volume->Heights = Device->CreateBuffer(Desc, Padded.data());
+				Device->SetDebugName(Volume->Heights, "GPUScene.FoliageHeights");
+				Volume->HeightsSource = HeightmapSource;
+				Volume->Width  = Width;
+				Volume->Height = Height;
+			}
+		}
+	}
+
+	void GPUScene::RemoveFoliageVolume(HStableFoliageVolumeId Id)
+	{
+		GPUFoliageVolume* Volume = FoliageVolumes.Get(Id);
+		if (Volume == nullptr)
+			return;
+		if (Volume->Heights)
+			Device->DestroyBufferDeferred(Volume->Heights);
+		FoliageVolumes.Remove(Id);
+	}
+
 	MaterialShadingMode GPUScene::GetShadingMode(const GPUSceneMesh& Mesh) const
 	{
 		const GPUMaterialCompact* Material = Device->Resources->GetMaterial(Mesh.MaterialId);
@@ -984,6 +1038,8 @@ namespace Columbus
 		CreateGPUSceneBuffers(Device, GPUScene::MaxDecals * sizeof(GPUDecalCompact), "GPUScene.Decals", Scene->DecalsBuffers);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxSkinMatrices * sizeof(Matrix), "GPUScene.SkinMatrices", Scene->SkinMatricesBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxMorphWeights * sizeof(float), "GPUScene.MorphWeights", Scene->MorphWeightsBuffer);
+		CreateGPUSceneBuffers(Device, GPUScene::MaxFoliageVolumes * sizeof(GPUFoliageVolumeCompact), "GPUScene.FoliageVolumes", Scene->FoliageVolumesBuffer);
+		CreateGPUSceneBuffers(Device, GPUScene::MaxFoliagePrototypes * sizeof(GPUFoliagePrototypeCompact), "GPUScene.FoliagePrototypes", Scene->FoliagePrototypesBuffer);
 		AddProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->SkinMatricesBuffer->GetSize());
 		AddProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->MorphWeightsBuffer->GetSize());
 
@@ -1098,6 +1154,13 @@ namespace Columbus
 		RemoveProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->MorphWeightsBuffer->GetSize());
 		DestroyGPUSceneBuffers(Device, Scene->SkinMatricesBuffer);
 		DestroyGPUSceneBuffers(Device, Scene->MorphWeightsBuffer);
+		DestroyGPUSceneBuffers(Device, Scene->FoliageVolumesBuffer);
+		DestroyGPUSceneBuffers(Device, Scene->FoliagePrototypesBuffer);
+		if (Scene->FoliageInstancesBuffer)
+			DestroyGPUSceneBuffers(Device, Scene->FoliageInstancesBuffer);
+		for (u32 i = 0; i < (u32)Scene->FoliageVolumes.Size(); i++)
+			if (Scene->FoliageVolumes[i].Heights)
+				DestroyGPUSceneBuffers(Device, Scene->FoliageVolumes[i].Heights);
 
 		Device->DestroyTexture(Scene->LTC_1);
 		Device->DestroyTexture(Scene->LTC_2);
