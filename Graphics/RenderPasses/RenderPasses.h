@@ -89,7 +89,7 @@ namespace Columbus
 	struct HistorySceneTextures
 	{
 		Texture2* Depth = nullptr;
-		Texture2* RoughnessMetallic = nullptr;
+		Texture2* Roughness = nullptr;
 		Texture2* Normals = nullptr;
 		Texture2* VolumetricFogFroxels = nullptr;
 
@@ -177,17 +177,22 @@ namespace Columbus
 
 	struct SceneTextures
 	{
-		RenderGraphTextureRef GBufferAlbedo;
-		RenderGraphTextureRef GBufferNormal;
-		RenderGraphTextureRef GBufferGeometricNormal = -1;
-		RenderGraphTextureRef GBufferRM; // Roughness Metallic
-		RenderGraphTextureRef GBufferEmissive;
+		// Visibility buffer and depth: the geometry pass's only outputs, see VisibilityBuffer.hlsli
+		RenderGraphTextureRef VisBuffer; // RG32UInt (instance + 1, triangle), 0 where empty
 		RenderGraphTextureRef GBufferDS; // Depth Stencil
+
+		// Thin GBuffer, resolved from the visibility buffer for the passes before shading, see ThinGBuffer.hlsl
+		RenderGraphTextureRef GBufferNormal;    // RG16F shading normal
+		RenderGraphTextureRef GBufferRoughness; // R8 roughness of the reflection lobe, see GetReflectionLobe
+		RenderGraphTextureRef GBufferGeometricNormal = -1; // RG16F, with RTGI
 		RenderGraphTextureRef Velocity;
-		RenderGraphTextureRef Lightmap;         // RGBA16F: baked irradiance / pi, alpha 1 on lightmapped pixels
+
+		// Material views of the debug visualisation modes, written by the shading pass (1x1 otherwise)
+		RenderGraphTextureRef MaterialDebug;
 
 		RenderGraphTextureRef RTReflections;
 		RenderGraphTextureRef RTGI;
+		RenderGraphTextureRef ContactShadowsSun = -1; // R8, see ContactShadows.cpp; -1 without a contact shadowed sun
 		RenderGraphTextureRef VolumetricFog;
 
 		RenderGraphTextureRef FinalBeforeTonemap;
@@ -248,8 +253,13 @@ namespace Columbus
 	SceneTextures CreateSceneTextures(RenderGraph& Graph, const RenderView& View, HistorySceneTextures& History);
 	void ExtractHistorySceneTextures(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, HistorySceneTextures& HistoryTextures);
 	void PrepareTiledLights(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext);
+
+	// Contact shadows, see ContactShadows.cpp. Resolve clears ELightFlags::ContactShadow from the frame's
+	// lights that don't get them; the sun pass returns -1 when no directional light keeps it.
+	void ResolveContactShadowLights(std::vector<GPULightCompact>& Lights);
+	RenderGraphTextureRef RenderContactShadowsSun(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, const DeferredRenderContext& DeferredContext);
 	void RenderGBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures);
-	RenderGraphTextureRef RenderDeferredLightingPass(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext);
+	RenderGraphTextureRef RenderShadingPass(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext);
 	void DebugOverlayPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, RenderGraphTextureRef OverlayTexture); // only for DebugRender objects
 	RenderGraphTextureRef DebugVisualisationPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& HistoryTextures);
 	void RenderUIPass(RenderGraph& Graph, RenderView& View, RenderGraphTextureRef TextureToDrawTo);

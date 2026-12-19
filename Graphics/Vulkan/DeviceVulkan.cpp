@@ -852,6 +852,10 @@ namespace Columbus
 		{
 			bufferInfo.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
 		}
+		if (Desc.UsedAsIndexBuffer)
+		{
+			bufferInfo.usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+		}
 
 		VmaAllocationCreateInfo vmaallocInfo = {};
 

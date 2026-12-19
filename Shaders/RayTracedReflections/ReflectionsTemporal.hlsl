@@ -13,9 +13,9 @@
 [[vk::binding(6, 0)]]   Texture2D<float4> InRays;
 [[vk::binding(7, 0)]]   Texture2D<float>  InResolvedHitDistance;
 [[vk::binding(8, 0)]]   Texture2D<float2> InNormal;
-[[vk::binding(9, 0)]]   Texture2D<float2> InRoughnessMetallic;
+[[vk::binding(9, 0)]]   Texture2D<float>  InRoughness;
 [[vk::binding(10, 0)]]  Texture2D<float2> InNormalHistory;
-[[vk::binding(11, 0)]]  Texture2D<float2> InRoughnessMetallicHistory;
+[[vk::binding(11, 0)]]  Texture2D<float>  InRoughnessHistory;
 [[vk::binding(12, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> OutRadiance;
 [[vk::binding(13, 0)]] [[vk::image_format("r16f")]]    RWTexture2D<float>  OutSampleCount;
 [[vk::binding(14, 0)]]  SamplerState      LinearSampler;
@@ -75,7 +75,7 @@ bool ValidatePreviousSurface(float2 uvReprojected, int2 prevCoordsClamped, float
         return true;
 
     float3 prevNormal = NormalDecode(InNormalHistory.SampleLevel(LinearSampler, uvReprojected, 0).xy);
-    float prevRoughness = InRoughnessMetallicHistory.SampleLevel(LinearSampler, uvReprojected, 0).x;
+    float prevRoughness = InRoughnessHistory.SampleLevel(LinearSampler, uvReprojected, 0);
     float normalThreshold = lerp(0.995, 0.90, saturate(currentRoughness));
     if (dot(currentNormal, prevNormal) < normalThreshold)
         return false;
@@ -115,7 +115,7 @@ void main(int2 dtid : SV_DispatchThreadID)
     }
 
     const float3 currentNormal = NormalDecode(InNormal[dtid]);
-    const float currentRoughness = saturate(InRoughnessMetallic[dtid].x);
+    const float currentRoughness = saturate(InRoughness[dtid]);
     const float2 velocity = InVelocity[dtid] * 0.5f;
     const float2 uv = (dtid + 0.5f) / float2(Params.Size);
     const float2 surfaceUvReprojected = uv - velocity;

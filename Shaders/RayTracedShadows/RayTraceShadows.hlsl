@@ -27,9 +27,11 @@ struct Payload
 #if FUSED
 // Capacity matches RTShadowMaskDescriptorCount and deferred lighting.
 [[vk::binding(3, SET)]] StructuredBuffer<uint> LightTiles;
-[[vk::binding(4, SET)]] [[vk::image_format("r8")]] RWTexture2D<float> OutputShadows[1000];
+[[vk::binding(4, SET)]] Texture2D<uint2> VisBuffer; // for the material: transmissive pixels see lights behind them
+[[vk::binding(5, SET)]] [[vk::image_format("r8")]] RWTexture2D<float> OutputShadows[1000];
 #else
-[[vk::binding(3, SET)]] [[vk::image_format("r8")]] RWTexture2D<float> OutputShadows[1];
+[[vk::binding(3, SET)]] Texture2D<uint2> VisBuffer;
+[[vk::binding(4, SET)]] [[vk::image_format("r8")]] RWTexture2D<float> OutputShadows[1];
 #endif
 
 [[vk::push_constant]]
@@ -94,15 +96,16 @@ void WriteShadow(uint Index, uint2 Pixel, float Visibility)
 
 // Mirrors the cases where GBufferLightingPass adds nothing for this light, so the mask value is
 // never read. Range and spot cone are already rejected by SampleRayTracedLight.
-bool LightCanContribute(GPULight Light, float3 Origin, float3 N)
+// Transmissive surfaces are lit from behind too.
+bool LightCanContribute(GPULight Light, float3 Origin, float3 N, bool Transmissive)
 {
 	switch (Light.Type)
 	{
 	case GPULIGHT_DIRECTIONAL:
-		return dot(N, Light.Direction.xyz) > 0;
+		return Transmissive || dot(N, Light.Direction.xyz) > 0;
 	case GPULIGHT_POINT:
 	case GPULIGHT_SPOT:
-		return dot(N, normalize(Light.Position.xyz - Origin)) > 0;
+		return Transmissive || dot(N, normalize(Light.Position.xyz - Origin)) > 0;
 	case GPULIGHT_RECTANGLE:
 	case GPULIGHT_DISC:
 	{
@@ -157,7 +160,20 @@ struct ShadowPixel
 	float  RayBias;
 	uint   RngState;
 	float3 Normal;
+	bool   Transmissive; // GPUMATERIAL_FLAG_TRANSMISSION
 };
+
+bool IsTransmissivePixel(uint2 Pixel)
+{
+	const uint2 Ids = VisBuffer[Pixel];
+	if (Ids.x == 0) // VISBUFFER_EMPTY
+	{
+		return false;
+	}
+
+	const int MaterialId = GPUScene::GPUSceneMeshes[Ids.x - 1].MaterialId;
+	return MaterialId >= 0 && (GPUScene::GPUSceneMaterials[MaterialId].Flags & GPUMATERIAL_FLAG_TRANSMISSION) != 0;
+}
 
 ShadowPixel LoadShadowPixel(uint2 Pixel, uint2 RenderSize)
 {
@@ -169,6 +185,7 @@ ShadowPixel LoadShadowPixel(uint2 Pixel, uint2 RenderSize)
 	P.RayBias  = max(0.02, 0.0002 * distance(P.Origin, GPUScene::GPUSceneScene[0].CameraCur.CameraPosition.xyz));
 	P.RngState = Random::Hash(Random::Hash(Pixel.x) + Random::Hash(Pixel.y) + Params.Random);
 	P.Normal   = P.Valid ? NormalDecode(InputNormal[Pixel].rg) : float3(0, 0, 1); // Same decode as deferred lighting.
+	P.Transmissive = P.Valid && IsTransmissivePixel(Pixel);
 	return P;
 }
 
@@ -205,7 +222,7 @@ void ShadeShadowPixel(GPULight Light, uint OutputIndex, uint LightId, ShadowPixe
 		return;
 	}
 
-	if (Params.SkipUnlit != 0 && !LightCanContribute(Light, P.Origin, P.Normal))
+	if (Params.SkipUnlit != 0 && !LightCanContribute(Light, P.Origin, P.Normal, P.Transmissive))
 	{
 		return;
 	}
@@ -221,7 +238,7 @@ void ShadeShadowLight(GPULight Light, uint OutputIndex, uint LightId, ShadowPixe
 	if (HasPartner && Share && IsCheckerboardOutput(OutputIndex))
 	{
 		// The sample stands for both pixels, so it is skipped only if neither can be lit.
-		if (Params.SkipUnlit != 0 && !LightCanContribute(Light, A.Origin, A.Normal) && !LightCanContribute(Light, B.Origin, B.Normal))
+		if (Params.SkipUnlit != 0 && !LightCanContribute(Light, A.Origin, A.Normal, A.Transmissive) && !LightCanContribute(Light, B.Origin, B.Normal, B.Transmissive))
 		{
 			return;
 		}

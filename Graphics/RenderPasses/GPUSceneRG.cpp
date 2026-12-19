@@ -428,6 +428,24 @@ namespace Columbus
 			}
 		}
 
+		// Decals, applied by the shading pass
+		if (Graph.Scene->Decals.Size() > 0)
+		{
+			const u32 NumDecals = (u32)std::min<size_t>(Graph.Scene->Decals.Size(), GPUScene::MaxDecals);
+			GPUDecalCompact* Ptr = (GPUDecalCompact*)Graph.Device->UploadRing.UploadBufferMap(NumDecals * sizeof(GPUDecalCompact), 0, Graph.Scene->DecalsBuffers);
+
+			for (u32 i = 0; i < NumDecals; i++)
+			{
+				const GPUDecal& Decal = Graph.Scene->Decals.Data()[i];
+				const int       Slot  = Resources.Slot(Decal.Texture);
+
+				Ptr[i] = GPUDecalCompact{
+					.ModelInverse = Decal.ModelInverse,
+					.TextureId    = Slot == GPUResources::InvalidSlot ? -1 : Slot,
+				};
+			}
+		}
+
 		// Particles
 		{
 			u32 NumEmitters = (u32)Graph.Scene->Particles.Size();

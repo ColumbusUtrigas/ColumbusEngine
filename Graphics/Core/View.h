@@ -151,6 +151,8 @@ namespace Columbus
 		TiledLights,
 		LightmapDensity,
 		LightmapDiffuse,  // baked irradiance / pi on lightmapped surfaces
+		MaterialAO,       // material occlusion (ORM red), applied to indirect light
+		ShadingTiles,     // shading pass version per 8x8 tile, see ShadingClassify.hlsl
 	};
 
 	enum class EDeferredGlobalIlluminationMode

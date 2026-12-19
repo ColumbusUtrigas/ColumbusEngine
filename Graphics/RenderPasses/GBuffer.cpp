@@ -21,14 +21,41 @@ namespace Columbus
 {
 
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterGBufferPass);
-	DECLARE_GPU_PROFILING_COUNTER(GpuCounterGBufferDecals);
-	DECLARE_GPU_PROFILING_COUNTER(GpuCounterLightingPass);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterThinGBuffer);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingPass);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterGBufferOverdrawStats);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingClassify);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0Heavy);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT1);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT1Heavy);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT2);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT2Heavy);
 
-	IMPLEMENT_GPU_PROFILING_COUNTER("GBuffer", "RenderGraphGPU", GpuCounterGBufferPass);
-	IMPLEMENT_GPU_PROFILING_COUNTER("GBuffer Decals", "RenderGraphGPU", GpuCounterGBufferDecals);
-	IMPLEMENT_GPU_PROFILING_COUNTER("Lighting pass", "RenderGraphGPU", GpuCounterLightingPass);
+	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer", "RenderGraphGPU", GpuCounterGBufferPass);
+	IMPLEMENT_GPU_PROFILING_COUNTER("GBuffer", "RenderGraphGPU", GpuCounterThinGBuffer);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading pass", "RenderGraphGPU", GpuCounterShadingPass);
+	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer Overdraw Stats", "RenderGraphGPU", GpuCounterGBufferOverdrawStats);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading Classify", "RenderGraphGPU", GpuCounterShadingClassify);
+	// the tier dispatches may overlap on the GPU, so their times can add up to more than the pass
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T0", "Shading Tiers", GpuCounterShadingT0);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T0 Heavy", "Shading Tiers", GpuCounterShadingT0Heavy);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T1", "Shading Tiers", GpuCounterShadingT1);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T1 Heavy", "Shading Tiers", GpuCounterShadingT1Heavy);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T2", "Shading Tiers", GpuCounterShadingT2);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T2 Heavy", "Shading Tiers", GpuCounterShadingT2Heavy);
+
+	IMPLEMENT_COUNTING_PROFILING_COUNTER("VBuffer Draws", "VBuffer", CounterGBufferDraws, true);
+	IMPLEMENT_COUNTING_PROFILING_COUNTER("VBuffer Triangles", "VBuffer", CounterGBufferTriangles, true);
 
 	extern ConsoleVariable<bool> CVar_RayTracingIrradianceVolumes;
+
+	ConsoleVariable<bool> CVar_GBufferOverdrawStats("r.GBuffer.OverdrawStats",
+		"Replay the GBuffer draws counting shaded fragments and quad lanes per pixel (GBufferStats* textures)", false);
+
+	ConsoleVariable<bool> CVar_ShadingClassify("r.Shading.Classify",
+		"Sort 8x8 tiles by material tier and heavy lights (area, contact shadowed) and shade each with its own version of the shading pass "
+		"(ShadingClassify.hlsl). Off shades the whole screen with the full version", true);
 
 	struct PerObjectParameters
 	{
@@ -41,124 +68,159 @@ namespace Columbus
 		return Mode == MaterialShadingMode::Transparent || Mode == MaterialShadingMode::Refractive;
 	}
 
-	struct PerDecalParameters
+	// Geometry pass: depth and (instance, triangle) ids, see VisibilityBufferPass.hlsl
+	struct VisibilityBufferPassShader
 	{
-		Matrix Model, ModelInverse;
-		u32 TextureId;
-		u32 _Pad[3];
-	};
-
-	struct GBufferBasePassShader
-	{
-		static constexpr const char* Path = "./PrecompiledShaders/GBufferPass.csd";
+		static constexpr const char* Path = "./PrecompiledShaders/VisibilityBufferPass.csd";
 
 		struct Permutation
 		{
-			int AlphaMasked      = 0;
-			int GeometricNormals = 0;
+			int AlphaMasked   = 0;
+			int OverdrawStats = 0;
 		};
 
 		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
 		{
 			Builder.Axis("ALPHA_MASKED", &Permutation::AlphaMasked);
-			Builder.Axis("GEOMETRIC_NORMALS", &Permutation::GeometricNormals);
+			Builder.Axis("OVERDRAW_STATS", &Permutation::OverdrawStats);
 		}
 
 		struct PipelinePermutation
 		{
-			int GeometricNormals = 0;
+			int OverdrawStats = 0;
+			int TwoSided      = 0; // Material::TwoSided: no culling
 		};
 
 		static GraphicsPipelineDesc BuildPipelineDesc(const PipelinePermutation& Permutation)
 		{
 			GraphicsPipelineDesc Desc;
-			Desc.Name = "GBufferPass";
-			Desc.rasterizerState.Cull = CullMode::Front;
-			Desc.blendState.RenderTargets = {
-				RenderTargetBlendDesc(),
-				RenderTargetBlendDesc(),
-				RenderTargetBlendDesc(),
-				RenderTargetBlendDesc(),
-				RenderTargetBlendDesc(),
-				RenderTargetBlendDesc(), // lightmap
-			};
+			Desc.Name = Permutation.TwoSided ? "VisibilityBufferPassTwoSided" : "VisibilityBufferPass";
+			Desc.rasterizerState.Cull = Permutation.TwoSided ? CullMode::No : CullMode::Front;
 
-			if (Permutation.GeometricNormals != 0)
+			if (Permutation.OverdrawStats != 0)
 			{
-				Desc.blendState.RenderTargets.push_back(RenderTargetBlendDesc());
+				// Counts into storage textures; the one colour target only sizes the pass.
+				Desc.blendState.RenderTargets = { RenderTargetBlendDesc { .RenderTargetWriteMask = 0 } };
+				Desc.depthStencilState.DepthEnable    = false;
+				Desc.depthStencilState.DepthWriteMask = false;
+				return Desc;
 			}
 
+			Desc.blendState.RenderTargets = { RenderTargetBlendDesc() };
 			return Desc;
 		}
 
 		struct Parameters
 		{
+			ShaderGPUScene       Scene { .UseCombinedSampler = false };
+			ShaderStorageTexture StatsDepth;
+			ShaderStorageTexture StatsShaded;
+			ShaderStorageTexture StatsQuadLanes;
+			ShaderStorageTexture StatsWritten;
 		};
 
 		static void Bind(ShaderBinder& Binder, const Parameters& Params)
 		{
+			Binder.Bind(Params.Scene);
+			if (Params.StatsDepth.Ref != -1)
+			{
+				Binder.Bind(Params.StatsDepth, 2, 0);
+				Binder.Bind(Params.StatsShaded, 2, 1);
+				Binder.Bind(Params.StatsQuadLanes, 2, 2);
+				Binder.Bind(Params.StatsWritten, 2, 3);
+			}
 		}
-	}; // GBufferBasePassShader
+	}; // VisibilityBufferPassShader
 
-	struct DecalShader
+	struct ThinGBufferConstants
 	{
-		static constexpr const char* Path = "./PrecompiledShaders/Decals.csd";
+		u32 Size[2];
+	};
+
+	// Thin GBuffer resolve, see ThinGBuffer.hlsl
+	struct ThinGBufferShader
+	{
+		static constexpr const char* Path = "./PrecompiledShaders/ThinGBuffer.csd";
 
 		struct Permutation
 		{
+			int GeometricNormals = 0;
 		};
 
 		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
 		{
+			Builder.Axis("GEOMETRIC_NORMALS", &Permutation::GeometricNormals);
 		}
 
-		struct PipelinePermutation
+		struct Parameters
 		{
+			ShaderGPUScene       Scene { .UseCombinedSampler = false };
+			ShaderSampledTexture VisBuffer;
+			ShaderStorageTexture Normal;
+			ShaderStorageTexture Roughness;
+			ShaderStorageTexture Velocity;
+			ShaderStorageTexture GeometricNormal; // bound with GEOMETRIC_NORMALS
+			ShaderPushConstants<ThinGBufferConstants> Constants { {}, ShaderType::Compute };
 		};
 
-		static GraphicsPipelineDesc BuildPipelineDesc(const PipelinePermutation&)
-		{
-			GraphicsPipelineDesc Desc;
-			Desc.Name = "Decals";
-			Desc.rasterizerState.Cull = CullMode::No;
-			Desc.blendState.RenderTargets = {
-				RenderTargetBlendDesc {
-					.BlendEnable = true,
-					.SrcBlend = Blend::SrcAlpha,
-					.DestBlend = Blend::InvSrcAlpha,
-				},
-			};
-			Desc.depthStencilState.DepthEnable = false;
-			Desc.depthStencilState.DepthWriteMask = false;
-			return Desc;
-		}
-
-		struct PassParameters
-		{
-			ShaderGPUScene Scene { .UseCombinedSampler = false };
-			ShaderSampledTexture GBufferDepth { TextureBindingFlags::AspectDepth };
-		};
-
-		struct DrawParameters
-		{
-			ShaderPushConstants<PerDecalParameters> Decal { {}, ShaderType::Vertex | ShaderType::Pixel };
-		};
-
-		static void Bind(ShaderBinder& Binder, const PassParameters& Params)
+		static void Bind(ShaderBinder& Binder, const Parameters& Params)
 		{
 			Binder.Bind(Params.Scene);
-			Binder.Bind(Params.GBufferDepth, 2, 0);
+			Binder.Bind(Params.VisBuffer, 2, 0);
+			Binder.Bind(Params.Normal, 2, 1);
+			Binder.Bind(Params.Roughness, 2, 2);
+			Binder.Bind(Params.Velocity, 2, 3);
+			if (Params.GeometricNormal.Ref != -1)
+			{
+				Binder.Bind(Params.GeometricNormal, 2, 4);
+			}
+			Binder.Bind(Params.Constants);
 		}
+	}; // ThinGBufferShader
 
-		static void Bind(ShaderBinder& Binder, const DrawParameters& Params)
-		{
-			Binder.Bind(Params.Decal);
-		}
-	}; // DecalShader
-
-	struct DeferredLightingShader
+	// Matches SHADING_DEBUG_* in ShadingPass.hlsl
+	enum class EShadingPassDebug : u32
 	{
-		static constexpr const char* Path = "./PrecompiledShaders/GBufferLightingPass.csd";
+		None            = 0,
+		Albedo          = 1,
+		Metallic        = 2,
+		LightmapDensity = 3,
+		LightmapDiffuse = 4,
+		MaterialAO      = 5,
+		ShadingTiles    = 6,
+	};
+
+	static EShadingPassDebug GetShadingPassDebug(EDeferredRenderVisualisationMode Mode)
+	{
+		switch (Mode)
+		{
+		case EDeferredRenderVisualisationMode::GBufferOverview:
+		case EDeferredRenderVisualisationMode::GBufferAlbedo:   return EShadingPassDebug::Albedo;
+		case EDeferredRenderVisualisationMode::GBufferMetallic: return EShadingPassDebug::Metallic;
+		case EDeferredRenderVisualisationMode::LightmapDensity: return EShadingPassDebug::LightmapDensity;
+		case EDeferredRenderVisualisationMode::LightmapDiffuse: return EShadingPassDebug::LightmapDiffuse;
+		case EDeferredRenderVisualisationMode::MaterialAO:      return EShadingPassDebug::MaterialAO;
+		case EDeferredRenderVisualisationMode::ShadingTiles:    return EShadingPassDebug::ShadingTiles;
+		default:                                                return EShadingPassDebug::None;
+		}
+	}
+
+	struct ShadingPassConstants
+	{
+		u32 DebugMode; // EShadingPassDebug
+		u32 DecalCount;
+		u32 TileListOffset = ~0u; // in ShadingTiles; ~0u: the dispatch covers the screen
+		u32 Bin = ~0u;            // for the ShadingTiles view
+	};
+
+	// Tile classification, mirrored in ShadingTiles.hlsli
+	static constexpr u32 ShadingTileSize   = 8;
+	static constexpr u32 ShadingBinCount   = 6; // 3 tiers, with and without heavy lights
+	static constexpr u32 ShadingArgsStride = 3 * sizeof(u32);
+
+	struct ShadingClassifyShader
+	{
+		static constexpr const char* Path = "./PrecompiledShaders/ShadingClassify.csd";
 
 		struct Permutation
 		{
@@ -172,23 +234,63 @@ namespace Columbus
 
 		struct Parameters
 		{
-			ShaderSampledTexture GBufferAlbedo;
-			ShaderSampledTexture GBufferNormal;
+			ShaderGPUScene       Scene { .UseCombinedSampler = false };
+			ShaderSampledTexture VisBuffer;
+			ShaderReadBuffer     LightTiles;
+			ShaderWriteBuffer    Tiles;
+			ShaderWriteBuffer    Args;
+		};
+
+		static void Bind(ShaderBinder& Binder, const Parameters& Params)
+		{
+			Binder.Bind(Params.Scene);
+			Binder.Bind(Params.VisBuffer, 2, 0);
+			if (Params.LightTiles.Ref != -1)
+			{
+				Binder.Bind(Params.LightTiles, 2, 1);
+			}
+			Binder.Bind(Params.Tiles, 2, 2);
+			Binder.Bind(Params.Args, 2, 3);
+		}
+	};
+
+	// The shading pass, see ShadingPass.hlsl
+	struct ShadingPassShader
+	{
+		static constexpr const char* Path = "./PrecompiledShaders/ShadingPass.csd";
+
+		struct Permutation
+		{
+			int UseTiledLights = 1;
+			int ShadingTier    = 2; // features compiled in, see ShadingPass.hlsl
+			int HeavyLights    = 1; // area lights and local contact shadows
+		};
+
+		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
+		{
+			Builder.Axis("USE_TILED_LIGHTS", &Permutation::UseTiledLights);
+			Builder.Axis("SHADING_TIER", &Permutation::ShadingTier);
+			Builder.Axis("HEAVY_LIGHTS", &Permutation::HeavyLights);
+		}
+
+		struct Parameters
+		{
+			ShaderGPUScene       Scene { .UseCombinedSampler = false };
+			ShaderSampledTexture VisBuffer;
 			ShaderSampledTexture GBufferDepth { TextureBindingFlags::AspectDepth };
-			ShaderSampledTexture GBufferRoughnessMetallic;
-			ShaderSampledTexture GBufferEmissive;
-			ShaderSampledTexture GBufferLightmap;
 			ShaderSampledTexture GBufferReflections;
 			ShaderSampledTexture GBufferGI;
 			ShaderStorageTexture LightingOutput;
-
-			ShaderReadBuffer LightsBuffer;
-			ShaderReadBuffer SceneBuffer;
-			ShaderReadBuffer LightTiles;
+			ShaderStorageTexture MaterialDebugOutput;
 
 			ShaderSampledTexture LTC1;
 			ShaderSampledTexture LTC2;
-			ShaderStaticSampler LTCSampler;
+			ShaderStaticSampler  LTCSampler;
+			ShaderReadBuffer     Decals;
+			ShaderReadBuffer     LightTiles;
+			ShaderSampledTexture GlintNoise;
+			ShaderReadBuffer     ShadingTiles;
+			ShaderSampledTexture ContactShadowsSun;
 
 			ReflectionCaptures::ShaderResources ReflectionCaptures;
 
@@ -196,71 +298,77 @@ namespace Columbus
 			ShaderReadBuffer                      ShadowViews;
 			ShaderStaticSampler                   ShadowSampler;
 			ShaderArray<ShaderSampledTexture>     ShadowAtlases;
+
+			ShaderPushConstants<ShadingPassConstants> Constants { {}, ShaderType::Compute };
 		};
 
 		static void Bind(ShaderBinder& Binder, const Parameters& Params)
 		{
-			Binder.Bind(Params.GBufferAlbedo, 0, 0);
-			Binder.Bind(Params.GBufferNormal, 0, 1);
-			Binder.Bind(Params.GBufferDepth, 0, 2);
-			Binder.Bind(Params.GBufferRoughnessMetallic, 0, 3);
-			Binder.Bind(Params.GBufferEmissive, 0, 4);
-			Binder.Bind(Params.GBufferLightmap, 0, 5);
-			Binder.Bind(Params.GBufferReflections, 0, 6);
-			Binder.Bind(Params.GBufferGI, 0, 7);
-			Binder.Bind(Params.LightingOutput, 0, 8);
-			Binder.Bind(Params.LightsBuffer, 0, 9);
-			Binder.Bind(Params.SceneBuffer, 0, 10);
-			Binder.Bind(Params.LTC1, 0, 11);
-			Binder.Bind(Params.LTC2, 0, 12);
-			Binder.Bind(Params.LTCSampler, 0, 13);
+			Binder.Bind(Params.Scene);
+			Binder.Bind(Params.VisBuffer, 2, 0);
+			Binder.Bind(Params.GBufferDepth, 2, 1);
+			Binder.Bind(Params.GBufferReflections, 2, 2);
+			Binder.Bind(Params.GBufferGI, 2, 3);
+			Binder.Bind(Params.LightingOutput, 2, 4);
+			Binder.Bind(Params.MaterialDebugOutput, 2, 5);
+			Binder.Bind(Params.LTC1, 2, 6);
+			Binder.Bind(Params.LTC2, 2, 7);
+			Binder.Bind(Params.LTCSampler, 2, 8);
+			Binder.Bind(Params.Decals, 2, 9);
 
 			if (Params.LightTiles.Ref != -1)
 			{
-				Binder.Bind(Params.LightTiles, 0, 14);
+				Binder.Bind(Params.LightTiles, 2, 10);
 			}
+			Binder.Bind(Params.GlintNoise, 2, 11);
+			Binder.Bind(Params.ShadingTiles, 2, 12);
+			Binder.Bind(Params.ContactShadowsSun, 2, 13);
 
-			Binder.Bind(Params.ShadowTextures, 1, 0);
-			Binder.Bind(Params.ShadowViews, 3, 0);
-			Binder.Bind(Params.ShadowSampler, 3, 1);
-			Binder.Bind(Params.ShadowAtlases, 3, 2);
-			ReflectionCaptures::BindReflectionCaptureResources(Binder, Params.ReflectionCaptures, 2);
+			Binder.Bind(Params.ShadowTextures, 3, 0);
+			ReflectionCaptures::BindReflectionCaptureResources(Binder, Params.ReflectionCaptures, 4);
+			Binder.Bind(Params.ShadowViews, 5, 0);
+			Binder.Bind(Params.ShadowSampler, 5, 1);
+			Binder.Bind(Params.ShadowAtlases, 5, 2);
+			Binder.Bind(Params.Constants);
 		}
-	}; // DeferredLightingShader
+	}; // ShadingPassShader
 
 	SceneTextures CreateSceneTextures(RenderGraph& Graph, const RenderView& View, HistorySceneTextures& History)
 	{
 		TextureDesc2 CommonDesc;
-		CommonDesc.Usage     = TextureUsage::RenderTargetColor;
-		CommonDesc.Width     = View.RenderSize.X;
-		CommonDesc.Height    = View.RenderSize.Y;
+		CommonDesc.Usage  = TextureUsage::StorageSampled; // thin GBuffer, written by its compute resolve
+		CommonDesc.Width  = View.RenderSize.X;
+		CommonDesc.Height = View.RenderSize.Y;
 
-		TextureDesc2 AlbedoDesc   = CommonDesc;
-		TextureDesc2 NormalDesc   = CommonDesc;
-		TextureDesc2 RMDesc       = CommonDesc;
-		TextureDesc2 EmissiveDesc = CommonDesc;
-		TextureDesc2 DSDesc       = CommonDesc;
-		TextureDesc2 VelocityDesc = CommonDesc;
-		TextureDesc2 LightmapDesc = CommonDesc;
+		TextureDesc2 VisBufferDesc = CommonDesc;
+		TextureDesc2 DSDesc        = CommonDesc;
+		TextureDesc2 NormalDesc    = CommonDesc;
+		TextureDesc2 RoughnessDesc = CommonDesc;
+		TextureDesc2 VelocityDesc  = CommonDesc;
 
-		AlbedoDesc.Format   = TextureFormat::RGBA8;
-		NormalDesc.Format   = TextureFormat::RG16F;
-		RMDesc.Format       = TextureFormat::RG8;
-		EmissiveDesc.Format = TextureFormat::R11G11B10F;
-		DSDesc.Format       = TextureFormat::Depth32F;
-		DSDesc.Usage        = TextureUsage::RenderTargetDepth;
-		VelocityDesc.Format = TextureFormat::RGBA16F;
-		LightmapDesc.Format = TextureFormat::RGBA16F; // alpha marks lightmapped pixels
-		
+		VisBufferDesc.Usage   = TextureUsage::RenderTargetColor;
+		VisBufferDesc.Format  = TextureFormat::RG32UInt;
+		DSDesc.Usage          = TextureUsage::RenderTargetDepth;
+		DSDesc.Format         = TextureFormat::Depth32F;
+		NormalDesc.Format     = TextureFormat::RG16F;
+		RoughnessDesc.Format  = TextureFormat::R8;
+		VelocityDesc.Format   = TextureFormat::RGBA16F;
+
 		SceneTextures Result { .History = History };
-		Result.GBufferAlbedo   = Graph.CreateTexture(AlbedoDesc, "GBufferAlbedo");
-		Result.GBufferNormal   = Graph.CreateTexture(NormalDesc, "GBufferNormal");
-		Result.GBufferRM       = Graph.CreateTexture(RMDesc, "GBufferRM");
-		Result.GBufferEmissive = Graph.CreateTexture(EmissiveDesc, "GBufferEmissive");
-		Result.GBufferDS       = Graph.CreateTexture(DSDesc, "GBufferDS");
-		Result.Velocity        = Graph.CreateTexture(VelocityDesc, "Velocity");
-		Result.Lightmap        = Graph.CreateTexture(LightmapDesc, "Lightmap");
-		Result.VolumetricFog   = Result.GBufferAlbedo;
+		Result.VisBuffer        = Graph.CreateTexture(VisBufferDesc, "VisBuffer");
+		Result.GBufferDS        = Graph.CreateTexture(DSDesc, "GBufferDS");
+		Result.GBufferNormal    = Graph.CreateTexture(NormalDesc, "GBufferNormal");
+		Result.GBufferRoughness = Graph.CreateTexture(RoughnessDesc, "GBufferRoughness");
+		Result.Velocity         = Graph.CreateTexture(VelocityDesc, "Velocity");
+
+		// Written by the shading pass only for the material debug views, see GetShadingPassDebug
+		TextureDesc2 MaterialDebugDesc = CommonDesc;
+		MaterialDebugDesc.Format = TextureFormat::RGBA16F;
+		if (GetShadingPassDebug(View.DeferredSettings.VisualisationMode) == EShadingPassDebug::None)
+		{
+			MaterialDebugDesc.Width = MaterialDebugDesc.Height = 1;
+		}
+		Result.MaterialDebug = Graph.CreateTexture(MaterialDebugDesc, "MaterialDebug");
 
 		if (View.DeferredSettings.GlobalIlluminationMode == EDeferredGlobalIlluminationMode::RTGI)
 		{
@@ -270,7 +378,7 @@ namespace Columbus
 		// history textures
 		Graph.CreateHistoryTexture(&Result.History.Depth, DSDesc, "GBufferDS History");
 		Graph.CreateHistoryTexture(&Result.History.Normals, NormalDesc, "GBufferNormal History");
-		Graph.CreateHistoryTexture(&Result.History.RoughnessMetallic, RMDesc, "GBufferRM History");
+		Graph.CreateHistoryTexture(&Result.History.Roughness, RoughnessDesc, "GBufferRoughness History");
 
 		return Result;
 	}
@@ -278,14 +386,14 @@ namespace Columbus
 	void ExtractHistorySceneTextures(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, HistorySceneTextures& HistoryTextures)
 	{
 		Graph.ExtractTexture(Textures.GBufferDS, &HistoryTextures.Depth);
-		Graph.ExtractTexture(Textures.GBufferRM, &HistoryTextures.RoughnessMetallic);
+		Graph.ExtractTexture(Textures.GBufferRoughness, &HistoryTextures.Roughness);
 		Graph.ExtractTexture(Textures.GBufferNormal, &HistoryTextures.Normals);
 	}
 
 	void HistorySceneTextures::Destroy(SPtr<DeviceVulkan> Device)
 	{
 		Device->DestroyTexture(Depth);
-		Device->DestroyTexture(RoughnessMetallic);
+		Device->DestroyTexture(Roughness);
 		Device->DestroyTexture(Normals);
 		Device->DestroyTexture(VolumetricFogFroxels);
 		Device->DestroyTexture(TAAHistory);
@@ -295,7 +403,7 @@ namespace Columbus
 		Device->DestroyTexture(RTReflectionsSampleCount);
 		RTGI_History.Destroy(Device);
 		Depth = nullptr;
-		RoughnessMetallic = nullptr;
+		Roughness = nullptr;
 		Normals = nullptr;
 		VolumetricFogFroxels = nullptr;
 		TAAHistory = nullptr;
@@ -305,111 +413,247 @@ namespace Columbus
 		RTReflectionsSampleCount = nullptr;
 	}
 
-	void RenderGBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures)
+	// Draws the opaque and masked meshes in scene order, indexed, switching pipeline only when coverage changes.
+	template <typename GetPipelineFn, typename BindPipelineFn>
+	static void DrawGBufferMeshes(RenderGraphContext& Context, GetPipelineFn&& GetPipeline, BindPipelineFn&& BindPipeline)
 	{
-		RenderPassParameters Parameters;
-		Parameters.ColorAttachments[0] = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.GBufferAlbedo };
-		Parameters.ColorAttachments[1] = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.GBufferNormal };
-		Parameters.ColorAttachments[2] = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.GBufferRM };
-		Parameters.ColorAttachments[3] = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.GBufferEmissive };
-		Parameters.ColorAttachments[4] = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.Velocity };
-		Parameters.ColorAttachments[5] = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.Lightmap };
+		GraphicsPipeline* Pipelines[2][2] = {}; // [alpha masked][two-sided]
+		GraphicsPipeline* BoundPipeline = nullptr;
 
-		const int GeometricNormals = Textures.GBufferGeometricNormal >= 0 ? 1 : 0;
+		u64 Draws     = 0;
+		u64 Triangles = 0;
 
-		if (GeometricNormals != 0)
+		for (int i = 0; i < Context.Scene->Meshes.Size(); i++)
 		{
-			Parameters.ColorAttachments[6] = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.GBufferGeometricNormal };
+			const GPUSceneMesh& Mesh = Context.Scene->Meshes.Data()[i];
+
+			if (IsTransparentMesh(Context.Scene, Mesh))
+			{
+				continue;
+			}
+
+			const GPUMaterialCompact* Material = Context.Device->Resources->GetMaterial(Mesh.MaterialId);
+			const int          AlphaMasked = Context.Scene->GetShadingMode(Mesh) == MaterialShadingMode::Masked ? 1 : 0;
+			const int          TwoSided    = Material != nullptr && (Material->Flags & GPUMATERIAL_FLAG_TWO_SIDED) != 0 ? 1 : 0;
+			GraphicsPipeline*& Pipeline    = Pipelines[AlphaMasked][TwoSided];
+			if (!Pipeline)
+			{
+				Pipeline = GetPipeline(AlphaMasked, TwoSided);
+			}
+			if (Pipeline != BoundPipeline)
+			{
+				BindPipeline(Pipeline);
+				BoundPipeline = Pipeline;
+			}
+
+			PerObjectParameters Parameters;
+			Parameters.ObjectId = (u32)i;
+			Context.CommandBuffer->PushConstantsGraphics(Pipeline, ShaderType::Vertex, 0, sizeof(Parameters), &Parameters);
+
+			Context.CommandBuffer->BindIndexBuffer(Mesh.MeshResource->Indices, 0);
+			Context.CommandBuffer->DrawIndexed(Mesh.MeshResource->IndicesCount, 1, 0, 0, 0);
+
+			Draws++;
+			Triangles += Mesh.MeshResource->IndicesCount / 3;
 		}
 
+		SetProfilingCount(CounterGBufferDraws, Draws);
+		SetProfilingCount(CounterGBufferTriangles, Triangles);
+	}
 
+	static void RenderVisibilityBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures)
+	{
+		RenderPassParameters Parameters;
+		Parameters.ColorAttachments[0]    = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.VisBuffer };
 		Parameters.DepthStencilAttachment = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.GBufferDS, AttachmentClearValue{ {}, 0.0f, 0 } };
-		Parameters.ViewportSize = View.RenderSize;
+		Parameters.ViewportSize           = View.RenderSize;
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
 
-		Graph.AddPass("GBufferBasePass", RenderGraphPassType::Raster, Parameters, Dependencies, [View, GeometricNormals](RenderGraphContext& Context)
+		Graph.AddPass("VisibilityBufferPass", RenderGraphPassType::Raster, Parameters, Dependencies, [](RenderGraphContext& Context)
 		{
 			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterGBufferPass, Context);
 
-			GBufferBasePassShader::Parameters GBufferParams;
+			VisibilityBufferPassShader::Parameters PassParams;
 
-			GraphicsPipeline* Pipelines[2]  = {};
-			GraphicsPipeline* BoundPipeline = nullptr;
-
-			for (int i = 0; i < Context.Scene->Meshes.Size(); i++)
-			{
-				const GPUSceneMesh& Mesh = Context.Scene->Meshes.Data()[i];
-				const MaterialShadingMode Mode = Context.Scene->GetShadingMode(Mesh);
-
-				if (Mode == MaterialShadingMode::Transparent || Mode == MaterialShadingMode::Refractive)
+			DrawGBufferMeshes(Context,
+				[&](int AlphaMasked, int TwoSided)
 				{
-					continue;
-				}
-
-				const int          AlphaMasked = Mode == MaterialShadingMode::Masked ? 1 : 0;
-				GraphicsPipeline*& Pipeline    = Pipelines[AlphaMasked];
-				if (!Pipeline)
-				{
-					Pipeline = GetGraphicsPipeline<GBufferBasePassShader>(Context, { AlphaMasked, GeometricNormals }, { GeometricNormals });
-				}
-				// Preserve scene order; only change the shader when coverage changes.
-				if (Pipeline != BoundPipeline)
+					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 0 }, { 0, TwoSided });
+				},
+				[&](GraphicsPipeline* Pipeline)
 				{
 					Context.CommandBuffer->BindGraphicsPipeline(Pipeline);
-					Context.BindGraphicsParameters<GBufferBasePassShader>(Pipeline, GBufferParams);
-					Context.BindGPUScene(Pipeline, false);
-					BoundPipeline = Pipeline;
-				}
-
-				PerObjectParameters Parameters;
-				Parameters.ObjectId = i;
-
-				Context.CommandBuffer->PushConstantsGraphics(Pipeline, ShaderType::Vertex, 0, sizeof(Parameters), &Parameters);
-				Context.CommandBuffer->Draw(Mesh.MeshResource->IndicesCount, 1, 0, 0);
-			}
+					Context.BindGraphicsParameters<VisibilityBufferPassShader>(Pipeline, PassParams);
+				});
 		});
 	}
 
-	void RenderGBufferDecals(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures)
+	static void RenderThinGBuffer(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures)
 	{
+		ThinGBufferShader::Parameters Params;
+		Params.VisBuffer = Textures.VisBuffer;
+		Params.Normal    = Textures.GBufferNormal;
+		Params.Roughness = Textures.GBufferRoughness;
+		Params.Velocity  = Textures.Velocity;
+		if (Textures.GBufferGeometricNormal >= 0)
+		{
+			Params.GeometricNormal = Textures.GBufferGeometricNormal;
+		}
+		Params.Constants.Value.Size[0] = (u32)View.RenderSize.X;
+		Params.Constants.Value.Size[1] = (u32)View.RenderSize.Y;
+
+		RenderPassDependencies Dependencies(Graph.Allocator);
+		Dependencies.Bind<ThinGBufferShader>(Params);
+
+		Graph.AddPass("ThinGBuffer", RenderGraphPassType::Compute, {}, Dependencies, [View, Params](RenderGraphContext& Context)
+		{
+			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterThinGBuffer, Context);
+
+			ComputePipeline* Pipeline = GetComputePipeline<ThinGBufferShader>(Context, { Params.GeometricNormal.Ref != -1 ? 1 : 0 });
+			Context.CommandBuffer->BindComputePipeline(Pipeline);
+			Context.BindComputeParameters<ThinGBufferShader>(Pipeline, Params);
+
+			const iVector2 GroupCount = (View.RenderSize + iVector2(7)) / iVector2(8);
+			Context.CommandBuffer->Dispatch((u32)GroupCount.X, (u32)GroupCount.Y, 1);
+		});
+	}
+
+	// Debug replay of the GBuffer draws, see OVERDRAW_STATS in VisibilityBufferPass.hlsl
+	static void RenderGBufferOverdrawStats(RenderGraph& Graph, const RenderView& View)
+	{
+		TextureDesc2 StatsDesc {
+			.Usage  = TextureUsage::StorageSampled,
+			.Width  = (u32)View.RenderSize.X,
+			.Height = (u32)View.RenderSize.Y,
+			.Format = TextureFormat::R32UInt,
+		};
+
+		VisibilityBufferPassShader::Parameters PassParams;
+		PassParams.StatsDepth     = Graph.CreateTexture(StatsDesc, "GBufferStatsDepth");
+		PassParams.StatsShaded    = Graph.CreateTexture(StatsDesc, "GBufferStatsShaded");
+		PassParams.StatsQuadLanes = Graph.CreateTexture(StatsDesc, "GBufferStatsQuadLanes");
+		PassParams.StatsWritten   = Graph.CreateTexture(StatsDesc, "GBufferStatsWritten");
+
+		ShaderMemsetTexture(Graph, PassParams.StatsDepth.Ref, Vector4(0));
+		ShaderMemsetTexture(Graph, PassParams.StatsShaded.Ref, Vector4(0));
+		ShaderMemsetTexture(Graph, PassParams.StatsQuadLanes.Ref, Vector4(0));
+		ShaderMemsetTexture(Graph, PassParams.StatsWritten.Ref, Vector4(0));
+
+		TextureDesc2 DummyDesc {
+			.Usage  = TextureUsage::RenderTargetColor,
+			.Width  = (u32)View.RenderSize.X,
+			.Height = (u32)View.RenderSize.Y,
+			.Format = TextureFormat::R8,
+		};
+
 		RenderPassParameters Parameters;
-		Parameters.ColorAttachments[0] = RenderPassAttachment{ AttachmentLoadOp::Load, Textures.GBufferAlbedo };
+		Parameters.ColorAttachments[0] = RenderPassAttachment{ AttachmentLoadOp::DontCare, Graph.CreateTexture(DummyDesc, "GBufferStatsTarget") };
 		Parameters.ViewportSize = View.RenderSize;
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
+		Dependencies.Bind<VisibilityBufferPassShader>(PassParams);
 
-		DecalShader::PassParameters DecalPassParams;
-		DecalPassParams.GBufferDepth = Textures.GBufferDS;
-		Dependencies.Bind<DecalShader>(DecalPassParams);
-
-		Graph.AddPass("GBufferDecals", RenderGraphPassType::Raster, Parameters, Dependencies, [DecalPassParams](RenderGraphContext& Context)
+		Graph.AddPass("GBufferOverdrawStats", RenderGraphPassType::Raster, Parameters, Dependencies, [PassParams](RenderGraphContext& Context)
 		{
-			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterGBufferDecals, Context);
+			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterGBufferOverdrawStats, Context);
 
-			GraphicsPipeline* Pipeline = GetGraphicsPipeline<DecalShader>(Context, DecalShader::Permutation {}, DecalShader::PipelinePermutation {});
-			Context.CommandBuffer->BindGraphicsPipeline(Pipeline);
-			Context.BindGraphicsParameters<DecalShader>(Pipeline, DecalPassParams);
+			// Allocate the stats set once per pipeline, not on every opaque/masked switch: both
+			// pipelines have the same layout, so a set bound with one stays valid for the other.
+			GraphicsPipeline* ParametersBound[2] = {};
 
-			const GPUResources& Resources = *Context.Device->Resources;
-
-			for (const GPUDecal& Decal : Context.Scene->Decals)
-			{
-				const int TextureSlot = Resources.Slot(Decal.Texture);
-				if (TextureSlot == GPUResources::InvalidSlot)
-					continue;
-
-				DecalShader::DrawParameters DecalParams;
-				DecalParams.Decal.Value.Model        = Decal.Model;
-				DecalParams.Decal.Value.ModelInverse = Decal.ModelInverse;
-				DecalParams.Decal.Value.TextureId    = (u32)TextureSlot;
-				Context.BindGraphicsParameters<DecalShader>(Pipeline, DecalParams);
-				Context.CommandBuffer->Draw(36, 1, 0, 0);
-			}
+			DrawGBufferMeshes(Context,
+				[&](int AlphaMasked, int TwoSided)
+				{
+					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 1 }, { 1, TwoSided });
+				},
+				[&](GraphicsPipeline* Pipeline)
+				{
+					Context.CommandBuffer->BindGraphicsPipeline(Pipeline);
+					if (ParametersBound[0] != Pipeline && ParametersBound[1] != Pipeline)
+					{
+						Context.BindGraphicsParameters<VisibilityBufferPassShader>(Pipeline, PassParams);
+						ParametersBound[ParametersBound[0] == nullptr ? 0 : 1] = Pipeline;
+					}
+				});
 		});
 	}
 
-	RenderGraphTextureRef RenderDeferredLightingPass(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext)
+	void RenderGBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures)
+	{
+		RenderVisibilityBufferPass(Graph, View, Textures);
+		RenderThinGBuffer(Graph, View, Textures);
+
+		if (CVar_GBufferOverdrawStats.GetValue())
+		{
+			RenderGBufferOverdrawStats(Graph, View);
+		}
+	}
+
+	struct ShadingTileLists
+	{
+		RenderGraphBufferRef Tiles = -1; // ShadingBinCount lists of Capacity packed tiles
+		RenderGraphBufferRef Args  = -1; // a VkDispatchIndirectCommand per bin; -1 when not classified
+		u32 Capacity = 0;
+	};
+
+	// Sorts the screen's tiles into the shading pass versions, see ShadingClassify.hlsl. When off,
+	// returns a placeholder list (the shading pass declares it either way) and no arguments.
+	static ShadingTileLists ClassifyShadingTiles(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, const DeferredRenderContext& DeferredContext)
+	{
+		ShadingTileLists Lists;
+
+		if (!CVar_ShadingClassify.GetValue())
+		{
+			Lists.Tiles = Graph.CreateBuffer(BufferDesc(16, BufferType::UAV), "ShadingTilesUnused");
+
+			RenderPassDependencies Dependencies(Graph.Allocator);
+			Dependencies.WriteBuffer(Lists.Tiles, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+			Graph.AddPass("ClearShadingTilesUnused", RenderGraphPassType::Compute, {}, Dependencies, [Tiles = Lists.Tiles](RenderGraphContext& Context)
+			{
+				Context.CommandBuffer->MemsetBuffer(Context.GetRenderGraphBuffer(Tiles).get(), 0, 16, 0);
+			});
+			return Lists;
+		}
+
+		const iVector2 TileCount = (View.RenderSize + int(ShadingTileSize - 1)) / int(ShadingTileSize);
+		Lists.Capacity = u32(TileCount.X) * u32(TileCount.Y);
+		Lists.Tiles    = Graph.CreateBuffer(BufferDesc(u64(Lists.Capacity) * ShadingBinCount * sizeof(u32), BufferType::UAV), "ShadingTiles");
+		Lists.Args     = Graph.CreateBuffer(BufferDesc(ShadingBinCount * ShadingArgsStride, BufferType::IndirectArgs), "ShadingArgs");
+
+		{
+			RenderPassDependencies Dependencies(Graph.Allocator);
+			Dependencies.WriteBuffer(Lists.Args, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+			Graph.AddPass("ClearShadingArgs", RenderGraphPassType::Compute, {}, Dependencies, [Args = Lists.Args](RenderGraphContext& Context)
+			{
+				Context.CommandBuffer->MemsetBuffer(Context.GetRenderGraphBuffer(Args).get(), 0, ShadingBinCount * ShadingArgsStride, 0);
+			});
+		}
+
+		ShadingClassifyShader::Parameters Params;
+		Params.VisBuffer  = Textures.VisBuffer;
+		Params.LightTiles = DeferredContext.LightTiles;
+		Params.Tiles      = Lists.Tiles;
+		Params.Args       = Lists.Args;
+
+		RenderPassDependencies Dependencies(Graph.Allocator);
+		Dependencies.Bind<ShadingClassifyShader>(Params);
+
+		Graph.AddPass("ShadingClassify", RenderGraphPassType::Compute, {}, Dependencies, [Params, TileCount](RenderGraphContext& Context)
+		{
+			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterShadingClassify, Context);
+
+			ComputePipeline* Pipeline = GetComputePipeline<ShadingClassifyShader>(Context, { Params.LightTiles.Ref != -1 ? 1 : 0 });
+			Context.CommandBuffer->BindComputePipeline(Pipeline);
+			Context.BindComputeParameters<ShadingClassifyShader>(Pipeline, Params);
+			Context.CommandBuffer->Dispatch(u32(TileCount.X), u32(TileCount.Y), 1);
+		});
+
+		return Lists;
+	}
+
+	RenderGraphTextureRef RenderShadingPass(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext)
 	{
 		static constexpr uint32_t MaxShadowTextures = RTShadowMaskDescriptorCount;
 
@@ -424,6 +668,7 @@ namespace Columbus
 
 		RenderGraphTextureRef LightingTexture = Graph.CreateTexture(Desc, "Lighting");
 
+
 		RenderPassParameters Parameters;
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
@@ -434,7 +679,7 @@ namespace Columbus
 			{
 			}
 
-			DeferredLightingShader::Parameters Params;
+			ShadingPassShader::Parameters Params;
 			ReflectionCaptures::Prepared       ReflectionCaptures;
 
 			RenderGraphDynamicArray<ShaderReadStorageTexture> ShadowTextures;
@@ -445,26 +690,39 @@ namespace Columbus
 
 		DeferredLightingPassData PassData(Graph.Allocator);
 		PassData.ReflectionCaptures = DeferredContext.BakedLighting.ReflectionCaptures;
-		PassData.Params.GBufferAlbedo            = Textures.GBufferAlbedo;
-		PassData.Params.GBufferNormal            = Textures.GBufferNormal;
+		PassData.Params.VisBuffer                = Textures.VisBuffer;
 		PassData.Params.GBufferDepth             = Textures.GBufferDS;
-		PassData.Params.GBufferRoughnessMetallic = Textures.GBufferRM;
-		PassData.Params.GBufferEmissive          = Textures.GBufferEmissive;
-		PassData.Params.GBufferLightmap          = Textures.Lightmap;
 		PassData.Params.GBufferReflections       = Textures.RTReflections;
 		PassData.Params.GBufferGI                = Textures.RTGI;
 		PassData.Params.LightingOutput           = LightingTexture;
-		PassData.Params.LightsBuffer             = Graph.Scene->LightsBuffer;
-		PassData.Params.SceneBuffer              = Graph.Scene->SceneBuffer;
+		PassData.Params.MaterialDebugOutput      = Textures.MaterialDebug;
+		PassData.Params.Decals                   = Graph.Scene->DecalsBuffers;
 		PassData.Params.LightTiles               = DeferredContext.LightTiles;
+		PassData.Params.Constants.Value          = {
+			.DebugMode  = (u32)GetShadingPassDebug(View.DeferredSettings.VisualisationMode),
+			.DecalCount = (u32)std::min<size_t>(Graph.Scene->Decals.Size(), GPUScene::MaxDecals),
+		};
 		PassData.Params.LTC1                     = Graph.Scene->LTC_1;
 		PassData.Params.LTC2                     = Graph.Scene->LTC_2;
+		PassData.Params.GlintNoise               = Graph.Scene->GlintNoise;
+		if (Textures.ContactShadowsSun != -1)
+		{
+			PassData.Params.ContactShadowsSun = Textures.ContactShadowsSun;
+		}
+		else
+		{
+			// without a contact shadowed sun no light has the flag set and this is never read
+			TextureDesc2 NoMaskDesc{ .Usage = TextureUsage::StorageSampled, .Width = 1, .Height = 1, .Format = TextureFormat::R8 };
+			const RenderGraphTextureRef NoMask = Graph.CreateTexture(NoMaskDesc, "NoContactShadowsSun");
+			ShaderMemsetTexture(Graph, NoMask, Vector4(1));
+			PassData.Params.ContactShadowsSun = NoMask;
+		}
 		ReflectionCaptures::SetShaderResources(PassData.Params.ReflectionCaptures, PassData.ReflectionCaptures, Graph.Scene->BRDF_LUT);
 
 		const size_t ShadowTextureCount = std::min<size_t>(DeferredContext.LightRenderInfos.size(), MaxShadowTextures);
 		if (DeferredContext.LightRenderInfos.size() > MaxShadowTextures)
 		{
-			Log::Warning("Deferred lighting supports at most %u shadow textures; %llu were provided",
+			Log::Warning("The shading pass supports at most %u shadow textures; %llu were provided",
 				MaxShadowTextures, (u64)DeferredContext.LightRenderInfos.size());
 		}
 
@@ -515,21 +773,72 @@ namespace Columbus
 			PassData.ShadowAtlases.push_back(Fallback);
 		}
 		PassData.Params.ShadowAtlases.Set(PassData.ShadowAtlases.data(), (u32)PassData.ShadowAtlases.size());
-		Dependencies.Bind<DeferredLightingShader>(PassData.Params);
 
-		Graph.AddPass("DeferredLightingPass", RenderGraphPassType::Compute, Parameters, Dependencies, [View, PassData = std::move(PassData)](RenderGraphContext& Context) mutable
+		const ShadingTileLists TileLists = ClassifyShadingTiles(Graph, View, Textures, DeferredContext);
+		PassData.Params.ShadingTiles = TileLists.Tiles;
+		if (TileLists.Args != -1)
 		{
-			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterLightingPass, Context);
+			Dependencies.ReadBuffer(TileLists.Args, VK_ACCESS_INDIRECT_COMMAND_READ_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
 
-			ComputePipeline* Pipeline = GetComputePipeline<DeferredLightingShader>(Context, { PassData.Params.LightTiles.Ref != -1 ? 1 : 0 });
-			Context.CommandBuffer->BindComputePipeline(Pipeline);
+			// Tiles of only sky are shaded by no version, and the debug views write every pixel
+			if (PassData.Params.Constants.Value.DebugMode != (u32)EShadingPassDebug::None)
+			{
+				ShaderMemsetTexture(Graph, Textures.MaterialDebug, Vector4(0));
+			}
+		}
+		Dependencies.Bind<ShadingPassShader>(PassData.Params);
+
+		Graph.AddPass("ShadingPass", RenderGraphPassType::Compute, Parameters, Dependencies, [View, TileLists, PassData = std::move(PassData)](RenderGraphContext& Context) mutable
+		{
+			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterShadingPass, Context);
+
+			const int TiledLights = PassData.Params.LightTiles.Ref != -1 ? 1 : 0;
 			ReflectionCaptures::SetShaderResources(PassData.Params.ReflectionCaptures, PassData.ReflectionCaptures, Context.Scene->BRDF_LUT);
 			PassData.Params.ShadowTextures.Set(PassData.ShadowTextures.data(), PassData.ShadowTextureCount);
 			PassData.Params.ShadowAtlases.Set(PassData.ShadowAtlases.data(), (u32)PassData.ShadowAtlases.size());
-			Context.BindComputeParameters<DeferredLightingShader>(Pipeline, PassData.Params);
 
-			const iVector2 GroupCount = (View.RenderSize + (GroupSize - 1)) / GroupSize;
-			Context.CommandBuffer->Dispatch((u32)GroupCount.X, (u32)GroupCount.Y, 1);
+			if (TileLists.Args == -1)
+			{
+				ComputePipeline* Pipeline = GetComputePipeline<ShadingPassShader>(Context, { TiledLights, 2, 1 });
+				Context.CommandBuffer->BindComputePipeline(Pipeline);
+				Context.BindComputeParameters<ShadingPassShader>(Pipeline, PassData.Params);
+
+				const iVector2 GroupCount = (View.RenderSize + (GroupSize - 1)) / GroupSize;
+				Context.CommandBuffer->Dispatch((u32)GroupCount.X, (u32)GroupCount.Y, 1);
+				return;
+			}
+
+			// One version per bin. They shade different tiles, so they need no barriers between them.
+			// Their layouts match (see ShadingPass.hlsl), so the sets are bound once, with bin 0's
+			// pipeline, and stay bound across the pipeline switches: binding per version would take
+			// six times the descriptor sets, per viewport.
+			ProfileCounterGPU* const BinCounters[ShadingBinCount] = {
+				&GpuCounterShadingT0, &GpuCounterShadingT0Heavy,
+				&GpuCounterShadingT1, &GpuCounterShadingT1Heavy,
+				&GpuCounterShadingT2, &GpuCounterShadingT2Heavy,
+			};
+			const SPtr<Buffer> Args = Context.GetRenderGraphBuffer(TileLists.Args);
+
+			for (u32 Bin = 0; Bin < ShadingBinCount; Bin++)
+			{
+				RENDER_GRAPH_PROFILE_GPU_SCOPED(*BinCounters[Bin], Context);
+
+				ComputePipeline* Pipeline = GetComputePipeline<ShadingPassShader>(Context, { TiledLights, int(Bin / 2), int(Bin % 2) });
+				Context.CommandBuffer->BindComputePipeline(Pipeline);
+
+				ShadingPassConstants& Constants = PassData.Params.Constants.Value;
+				Constants.TileListOffset = Bin * TileLists.Capacity;
+				Constants.Bin            = Bin;
+				if (Bin == 0)
+				{
+					Context.BindComputeParameters<ShadingPassShader>(Pipeline, PassData.Params);
+				}
+				else
+				{
+					Context.CommandBuffer->PushConstantsCompute(Pipeline, ShaderType::Compute, 0, sizeof(Constants), &Constants);
+				}
+				Context.CommandBuffer->DispatchIndirect(Args.get(), Bin * ShadingArgsStride);
+			}
 		});
 
 		return LightingTexture;
@@ -606,8 +915,8 @@ namespace Columbus
 		RenderPrepareSkyLut(Graph, View, Textures, DeferredContext);
 		RenderShadowMaps(Graph, DeferredContext.Shadows.Frame);
 		RenderGBufferPass(Graph, View, Textures);
-		RenderGBufferDecals(Graph, View, Textures);
 		PrepareTiledLights(Graph, View, Textures, DeferredContext);
+		Textures.ContactShadowsSun = RenderContactShadowsSun(Graph, View, Textures, DeferredContext);
 
 		RadianceCache::Prepare(Graph, View, Textures, DeferredContext);
 
@@ -662,7 +971,7 @@ namespace Columbus
 		}
 		}
 
-		Textures.FinalBeforeTonemap = RenderDeferredLightingPass(Graph, View, Textures, DeferredContext);
+		Textures.FinalBeforeTonemap = RenderShadingPass(Graph, View, Textures, DeferredContext);
 		RenderDeferredSky(Graph, View, Textures, DeferredContext, Textures.FinalBeforeTonemap);
 		Textures.FinalBeforeTonemap = RenderVolumetricFog(Graph, View, Textures, Textures.FinalBeforeTonemap);
 		RenderDeferredTransparency(Graph, View, Textures, DeferredContext);

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstddef>
+
+#include <Math/Vector3.h>
 #include <Math/Vector4.h>
 #include <Core/Asset.h>
 #include <Core/StableSparseArray.h>
@@ -33,10 +36,45 @@ namespace Columbus
 		int Flags;
 		int ShadingMode;
 		float AlphaCutoff;
-		int _pad[3];
+
+		// Layer parameters, 0 when the layer is absent, see Material
+		float CoatWeight;
+		float CoatRoughness;
+		float Retroreflectivity;
+
+		Vector3 CoatColour;         // 80
+		float   OcclusionStrength;
+		Vector3 TransmissionColour; // 96
+		float   Transmission;
+		float   Anisotropy;         // 112
+		float   AnisotropyRotation; // radians
+		float   ThinFilmWeight;
+		float   ThinFilmIOR;
+		float   ThinFilmThicknessMin; // 128, nm
+		float   ThinFilmThicknessMax;
+		float   GlintWeight;
+		float   GlintDensity;
+		float   GlintRoughness;     // 144
+		int     AnisotropyId;
+		int     TransmissionColourId;
+		int     ThinFilmId;
+		int     CoatNormalId;       // 160
+		int     _Pad[3];
 	};
 
-	static constexpr int GPUMATERIAL_FLAG_NORMAL_RG = 1 << 0;
+	static_assert(sizeof(GPUMaterialCompact) == 176, "GPUMaterialCompact must match GPUSceneMaterialCompact in GPUScene.hlsli");
+	static_assert(offsetof(GPUMaterialCompact, CoatColour) == 80 && offsetof(GPUMaterialCompact, TransmissionColour) == 96 &&
+		offsetof(GPUMaterialCompact, Anisotropy) == 112 && offsetof(GPUMaterialCompact, ThinFilmThicknessMin) == 128 &&
+		offsetof(GPUMaterialCompact, GlintRoughness) == 144 && offsetof(GPUMaterialCompact, CoatNormalId) == 160,
+		"GPUMaterialCompact float3 members must sit on 16 byte boundaries, as in GPUScene.hlsli");
+
+	static constexpr int GPUMATERIAL_FLAG_NORMAL_RG      = 1 << 0;
+	static constexpr int GPUMATERIAL_FLAG_TWO_SIDED      = 1 << 1; // back faces are drawn, with flipped normals
+	static constexpr int GPUMATERIAL_FLAG_COAT_NORMAL_RG = 1 << 2;
+	static constexpr int GPUMATERIAL_FLAG_TRANSMISSION   = 1 << 3; // lit from behind too, see Material::Transmission
+	// Shading tiers, see ShadingClassify.hlsl: tier 0 is the base and transmission, these raise it
+	static constexpr int GPUMATERIAL_FLAG_LAYERS         = 1 << 4; // coat, thin film or anisotropy: tier 1
+	static constexpr int GPUMATERIAL_FLAG_GLINTS_RETRO   = 1 << 5; // glints or retroreflection: tier 2
 
 	// Slot of a material in the shared material table, see GPUResources.
 	using HGPUMaterial = TStableSparseArray<GPUMaterialCompact>::Handle;
@@ -57,6 +95,56 @@ namespace Columbus
 		// used when no Orm
 		float Roughness = 1;
 		float Metallic = 0;
+
+		// How much of the Orm red channel darkens indirect light (glTF occlusion strength).
+		// 0 for textures whose red channel is not occlusion.
+		float OcclusionStrength = 1.0f;
+
+		// Draw back faces too, lit with flipped normals: leaves, cloth, paper (glTF doubleSided)
+		bool TwoSided = false;
+
+		// Layers, in the spirit of OpenPBR: every layer has a weight and any combination is valid.
+		// A layer at weight 0 costs nothing; the shading pass skips it.
+
+		// Coat: a dielectric layer (IOR 1.5) over the base surface, such as car paint or varnish
+		float   CoatWeight    = 0.0f;
+		float   CoatRoughness = 0.05f;
+		Vector3 CoatColour    = Vector3(1, 1, 1); // tints everything seen through the coat
+		AssetRef<Texture2> CoatNormal;            // the coat's own normal map; flat (geometry) without one
+
+		// Anisotropic specular, brushed metal (glTF KHR_materials_anisotropy, Blender Anisotropic):
+		// the highlight stretches along the brushing direction, the tangent rotated by AnisotropyRotation
+		// (radians). The texture holds a tangent-space direction in RG and a strength multiplier in B.
+		float Anisotropy         = 0.0f;
+		float AnisotropyRotation = 0.0f;
+		AssetRef<Texture2> AnisotropyTexture;
+
+		// Thin diffuse transmission, leaves and paper lit from behind (glTF KHR_materials_diffuse_transmission):
+		// this fraction of the diffuse goes through the surface, tinted by TransmissionColour (and its texture).
+		// Usually wants TwoSided.
+		float   Transmission       = 0.0f;
+		Vector3 TransmissionColour = Vector3(1, 1, 1);
+		AssetRef<Texture2> TransmissionColourTexture;
+
+		// Thin film interference over the base, iridescence (glTF KHR_materials_iridescence, Blender Thin Film):
+		// soap bubbles, oil, heat tint, chameleon paint. Thickness in nm; the texture's green channel picks
+		// between the minimum and maximum, without it the thickness is the maximum.
+		float ThinFilmWeight       = 0.0f;
+		float ThinFilmIOR          = 1.3f;
+		float ThinFilmThicknessMin = 100.0f;
+		float ThinFilmThicknessMax = 400.0f;
+		AssetRef<Texture2> ThinFilmTexture;
+
+		// Glints, sparkling metallic flakes (Deliot and Belcour 2023): the base specular breaks into
+		// individual flakes up close and averages back to the smooth highlight from afar.
+		// Density is log flakes per unit UV area, Roughness the spread of one flake's reflection.
+		float GlintWeight    = 0.0f;
+		float GlintDensity   = 20.0f;
+		float GlintRoughness = 0.02f;
+
+		// Retroreflection of the base specular: 1 sends it back towards the light (signs, road markings).
+		// The Minimal Retroreflective Microfacet model, see RetroreflectedView in BRDF.hlsli
+		float Retroreflectivity = 0.0f;
 
 		// Slot in GPUResources, owned by whoever added it (the asset loader for assets).
 		// After changing the fields above, call GPUResources::UpdateMaterial.

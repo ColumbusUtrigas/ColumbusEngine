@@ -265,6 +265,11 @@ namespace Columbus
 		float ShadowCascadeBlend = 0.1f;
 		float ShadowConeAngle    = 150.0f;
 
+		// Screen space contact shadows, for lights without ray traced shadows (those already have
+		// contact detail). At most one directional light gets them, see ContactShadows.cpp.
+		bool  ContactShadows      = false;
+		float ContactShadowLength = 0.2f; // world units
+
 		bool  AffectVolumetricFog = true;
 		float VolumetricIntensity = 1.0f;
 

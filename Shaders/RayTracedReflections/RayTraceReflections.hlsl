@@ -32,9 +32,8 @@ struct RayPayload
 [[vk::binding(1, SET)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> Output;
 [[vk::binding(2, SET)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> ResultDirectionDistance;
 [[vk::binding(3, SET)]] [[vk::image_format("r16f")]]    RWTexture2D<float>  ResultRayPdf;
-[[vk::binding(4, SET)]] Texture2D<float3>   GBufferAlbedo;
 [[vk::binding(5, SET)]] Texture2D<float2>   GBufferNormals;
-[[vk::binding(6, SET)]] Texture2D<float4>   GBufferRoughnessMetallic;
+[[vk::binding(6, SET)]] Texture2D<float>    GBufferRoughness; // of the traced lobe, see GetReflectionLobe
 [[vk::binding(7, SET)]] Texture2D<float>    GBufferDepth;
 
 [[vk::push_constant]]
@@ -79,10 +78,10 @@ void RayGen()
 		return;
 	}
 
-	float2 RM = GBufferRoughnessMetallic[pixel].xy;
+	const float Roughness = GBufferRoughness[pixel];
 
 	// roughness cut, early exit
-	if (RM.x > Params.MaxRoughness)
+	if (Roughness > Params.MaxRoughness)
 	{
 		Output[pixel] = float4(0,0,0,-1);
 		ResultDirectionDistance[pixel] = float4(0,0,0,-1);
@@ -90,26 +89,23 @@ void RayGen()
 		return;
 	}
 
-	float3 Albedo = GBufferAlbedo[pixel].rgb;
 	float3 Normal = NormalDecode(GBufferNormals[pixel]);
 	float3 WP     = ReconstructWorldPositionFromDepth(pixel, depth, launchDim, GPUScene::GPUSceneScene[0].CameraCur.InverseViewProjectionMatrix);
 
 	float3 Direction = normalize(WP - GPUScene::GPUSceneScene[0].CameraCur.CameraPosition.xyz);
 
-	BRDFData BRDF;
+	// Only the lobe's shape is needed: the output is incoming radiance, the shading pass applies
+	// the surface's Fresnel (ApplyReflectionCaptures)
+	BRDFData BRDF  = (BRDFData)0;
 	BRDF.N         = Normal;
 	BRDF.V         = -Direction;
-	BRDF.Albedo    = Albedo;
-	BRDF.Roughness = max(RM.r, 0.001);
-	BRDF.Metallic  = RM.g;
+	BRDF.Roughness = max(Roughness, 0.001);
 
 	uint RngState = Random::Hash(Random::Hash(pixel.x) + Random::Hash(pixel.y) + Params.Random);
 	BRDFSample Sample = SampleBRDF_GGX(BRDF, ReflectionSampleSequence(pixel, Params.Random));
 	Direction = Sample.Dir;
 	BRDF.L = Direction;
 	float RayPdf = max(Sample.Pdf, 1e-6);
-
-	float3 RayAttenuation = EvaluateReflectionBRDF(BRDF);
 	
 	const float MaxDistance = 5000.0f;
 
@@ -134,14 +130,14 @@ void RayGen()
 	// miss sky lighting
 	if (payload.HitDistance < 0)
 	{
-		ColourResult = payload.Colour * RayAttenuation;
+		ColourResult = payload.Colour;
 	}
 
 	// Geometry and material are evaluated in both modes.
 	if (payload.HitDistance > 0)
 	{
 #if USE_SHARC
-		ColourResult = (payload.Emissive + payload.Colour) * RayAttenuation;
+		ColourResult = payload.Emissive + payload.Colour;
 #else
 		BRDF.Albedo    = payload.Colour;
 		BRDF.N         = payload.Normal;
@@ -152,7 +148,7 @@ void RayGen()
 		float3 HitPoint = RayOrigin + Direction * payload.HitDistance;
 		HitPoint += BRDF.N * 0.01;
 		const float3 IndirectDiffuse = SampleRuntimeIrradianceVolumes(HitPoint, BRDF.N) * BRDF.Albedo;
-		ColourResult = (payload.Emissive + RayTraceEvaluateDirectLighting(AccelerationStructure, HitPoint, RngState, BRDF) + IndirectDiffuse) * RayAttenuation;
+		ColourResult = payload.Emissive + RayTraceEvaluateDirectLighting(AccelerationStructure, HitPoint, RngState, BRDF) + IndirectDiffuse;
 #endif
 	}
 

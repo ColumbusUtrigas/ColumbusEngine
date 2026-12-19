@@ -266,14 +266,19 @@ float3 Atmosphere(
 		
 	float Illuminance = Settings.SunIlluminance;
 	
-	float Exposure = Settings.Exposure / Illuminance;
-	Exposure = min(Exposure, Settings.Exposure / (Settings.MoonIlluminance * Settings.Exposure*0.5f)); // Clamp the exposure to make night appear darker
+	// Illuminance * min(Exposure / Illuminance, 2 / MoonIlluminance): the exposure is clamped to make
+	// night appear darker. Written without the divisions, which give 0 * inf = NaN at zero illuminance.
+	float ScatteringScale = Settings.Exposure;
+	if (Settings.MoonIlluminance > 0.0f)
+	{
+		ScatteringScale = min(ScatteringScale, 2.0f * Illuminance / Settings.MoonIlluminance);
+	}
 
 	float3 skyColour = max(
 		PhaseRayleigh(cosTheta) * Settings.BetaRayleigh.xyz * sumR + // Rayleigh color
 		PhaseMie(cosTheta, SKY_G) * Settings.BetaMie.xyz * sumM, // Mie color
 		0.0
-	) * Illuminance * Exposure;
+	) * ScatteringScale;
 
 	if (IncludeSunDisc)
 	{

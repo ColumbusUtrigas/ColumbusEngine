@@ -36,6 +36,7 @@ namespace Columbus::Assets
 			Normal,
 			Orm,
 			Emissive,
+			Data, // linear non-colour data: anisotropy direction, thin film thickness
 		};
 
 		struct HGltfImportPaths
@@ -851,6 +852,7 @@ namespace Columbus::Assets
 				TextureAsset.ImportSettings.MipGen = MipGenMode::NormalMap;
 				break;
 			case EGltfTextureUsage::Orm:
+			case EGltfTextureUsage::Data:
 				TextureAsset.ImportSettings.ColourSpace = ColourSpaceMode::Linear;
 				TextureAsset.ImportSettings.Compression = CompressionMode::BC7;
 				TextureAsset.ImportSettings.MipGen = MipGenMode::Default;
@@ -874,6 +876,7 @@ namespace Columbus::Assets
 			case EGltfTextureUsage::Normal: return "Normal";
 			case EGltfTextureUsage::Orm: return "Orm";
 			case EGltfTextureUsage::Emissive: return "Emissive";
+			case EGltfTextureUsage::Data: return "Data";
 			default: return "Texture";
 			}
 		}
@@ -914,7 +917,9 @@ namespace Columbus::Assets
 
 		for (const std::string& Extension : Model.extensionsUsed)
 		{
-			if (Extension != "KHR_lights_punctual" && Extension != "KHR_materials_emissive_strength")
+			if (Extension != "KHR_lights_punctual" && Extension != "KHR_materials_emissive_strength" &&
+				Extension != "KHR_materials_clearcoat" && Extension != "KHR_materials_anisotropy" &&
+				Extension != "KHR_materials_iridescence" && Extension != "KHR_materials_diffuse_transmission")
 				Log::Warning("[ImportLevel] Extension %s is not handled by this importer", Extension.c_str());
 		}
 
@@ -1379,8 +1384,7 @@ namespace Columbus::Assets
 		{
 			const tinygltf::Material& GltfMaterial = Model.materials[MaterialIndex];
 			Material MaterialAsset;
-			if (GltfMaterial.doubleSided)
-				Log::Warning("[ImportLevel] Material %s requests doubleSided, which is not represented by the engine material", GltfMaterial.name.c_str());
+			MaterialAsset.TwoSided = GltfMaterial.doubleSided;
 			if (GltfMaterial.alphaMode != "OPAQUE")
 				Log::Warning("[ImportLevel] Material %s alphaMode %s is not mapped; the material remains opaque", GltfMaterial.name.c_str(), GltfMaterial.alphaMode.c_str());
 			if (GltfMaterial.occlusionTexture.index >= 0 && GltfMaterial.occlusionTexture.index != GltfMaterial.pbrMetallicRoughness.metallicRoughnessTexture.index)
@@ -1427,6 +1431,77 @@ namespace Columbus::Assets
 				1.0f);
 			MaterialAsset.Roughness = (float)GltfMaterial.pbrMetallicRoughness.roughnessFactor;
 			MaterialAsset.Metallic = (float)GltfMaterial.pbrMetallicRoughness.metallicFactor;
+
+			// The Orm red channel is occlusion only when glTF says so (occlusion packed with metallic-roughness)
+			const bool bPackedOcclusion = GltfMaterial.occlusionTexture.index >= 0 &&
+				GltfMaterial.occlusionTexture.index == GltfMaterial.pbrMetallicRoughness.metallicRoughnessTexture.index;
+			MaterialAsset.OcclusionStrength = bPackedOcclusion ? (float)GltfMaterial.occlusionTexture.strength : 0.0f;
+
+			// Layer extensions, see Material
+			const auto FindExtension = [&GltfMaterial](const char* Name) -> const tinygltf::Value*
+			{
+				const auto It = GltfMaterial.extensions.find(Name);
+				return It != GltfMaterial.extensions.end() && It->second.IsObject() ? &It->second : nullptr;
+			};
+			const auto Number = [](const tinygltf::Value& Object, const char* Key, float Default)
+			{
+				if (!Object.Has(Key) || !Object.Get(Key).IsNumber())
+					return Default;
+				const double Value = Object.Get(Key).GetNumberAsDouble();
+				return std::isfinite(Value) ? (float)Value : Default;
+			};
+			const auto Colour = [](const tinygltf::Value& Object, const char* Key, const Vector3& Default)
+			{
+				if (!Object.Has(Key) || !Object.Get(Key).IsArray() || Object.Get(Key).ArrayLen() < 3)
+					return Default;
+				const tinygltf::Value& Array = Object.Get(Key);
+				return Vector3((float)Array.Get(0).GetNumberAsDouble(), (float)Array.Get(1).GetNumberAsDouble(), (float)Array.Get(2).GetNumberAsDouble());
+			};
+			const auto Texture = [&](const tinygltf::Value& Object, const char* Key, EGltfTextureUsage Usage) -> AssetRef<Texture2>
+			{
+				if (!Object.Has(Key) || !Object.Get(Key).IsObject() || !Object.Get(Key).Has("index"))
+					return {};
+				return ImportTextureRef(Object.Get(Key).Get("index").GetNumberAsInt(), Usage);
+			};
+			const auto WarnIgnored = [&](const tinygltf::Value& Object, const char* Key, const char* Extension)
+			{
+				if (Object.Has(Key))
+					Log::Warning("[ImportLevel] Material %s: %s.%s is not imported", GltfMaterial.name.c_str(), Extension, Key);
+			};
+
+			if (const tinygltf::Value* Coat = FindExtension("KHR_materials_clearcoat"))
+			{
+				MaterialAsset.CoatWeight    = Number(*Coat, "clearcoatFactor", 0.0f);
+				MaterialAsset.CoatRoughness = Number(*Coat, "clearcoatRoughnessFactor", 0.0f);
+				MaterialAsset.CoatNormal    = Texture(*Coat, "clearcoatNormalTexture", EGltfTextureUsage::Normal);
+				WarnIgnored(*Coat, "clearcoatTexture", "KHR_materials_clearcoat");
+				WarnIgnored(*Coat, "clearcoatRoughnessTexture", "KHR_materials_clearcoat");
+			}
+
+			if (const tinygltf::Value* Aniso = FindExtension("KHR_materials_anisotropy"))
+			{
+				MaterialAsset.Anisotropy         = Number(*Aniso, "anisotropyStrength", 0.0f);
+				MaterialAsset.AnisotropyRotation = Number(*Aniso, "anisotropyRotation", 0.0f);
+				MaterialAsset.AnisotropyTexture  = Texture(*Aniso, "anisotropyTexture", EGltfTextureUsage::Data);
+			}
+
+			if (const tinygltf::Value* Film = FindExtension("KHR_materials_iridescence"))
+			{
+				MaterialAsset.ThinFilmWeight       = Number(*Film, "iridescenceFactor", 0.0f);
+				MaterialAsset.ThinFilmIOR          = Number(*Film, "iridescenceIor", 1.3f);
+				MaterialAsset.ThinFilmThicknessMin = Number(*Film, "iridescenceThicknessMinimum", 100.0f);
+				MaterialAsset.ThinFilmThicknessMax = Number(*Film, "iridescenceThicknessMaximum", 400.0f);
+				MaterialAsset.ThinFilmTexture      = Texture(*Film, "iridescenceThicknessTexture", EGltfTextureUsage::Data);
+				WarnIgnored(*Film, "iridescenceTexture", "KHR_materials_iridescence");
+			}
+
+			if (const tinygltf::Value* Transmission = FindExtension("KHR_materials_diffuse_transmission"))
+			{
+				MaterialAsset.Transmission              = Number(*Transmission, "diffuseTransmissionFactor", 0.0f);
+				MaterialAsset.TransmissionColour        = Colour(*Transmission, "diffuseTransmissionColorFactor", Vector3(1, 1, 1));
+				MaterialAsset.TransmissionColourTexture = Texture(*Transmission, "diffuseTransmissionColorTexture", EGltfTextureUsage::BaseColor);
+				WarnIgnored(*Transmission, "diffuseTransmissionTexture", "KHR_materials_diffuse_transmission");
+			}
 
 			const std::string MaterialBaseName = !GltfMaterial.name.empty()
 				? GltfMaterial.name

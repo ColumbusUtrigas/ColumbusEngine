@@ -224,9 +224,8 @@ namespace Columbus
 			ShaderStorageTexture Output;
 			ShaderStorageTexture ResultDirectionDistance;
 			ShaderStorageTexture ResultRayPdf;
-			ShaderSampledTexture GBufferAlbedo;
 			ShaderSampledTexture GBufferNormals;
-			ShaderSampledTexture GBufferRoughnessMetallic;
+			ShaderSampledTexture GBufferRoughness;
 			ShaderSampledTexture GBufferDepth { TextureBindingFlags::AspectDepth };
 			ShaderConstants<IrradianceVolumes::Constants> IrradianceVolumeConstants;
 			std::array<ShaderReadBuffer, IrradianceVolumes::MaxVolumes> IrradianceProbeBuffers;
@@ -241,9 +240,8 @@ namespace Columbus
 			Binder.Bind(Params.Output, 2, 1);
 			Binder.Bind(Params.ResultDirectionDistance, 2, 2);
 			Binder.Bind(Params.ResultRayPdf, 2, 3);
-			Binder.Bind(Params.GBufferAlbedo, 2, 4);
 			Binder.Bind(Params.GBufferNormals, 2, 5);
-			Binder.Bind(Params.GBufferRoughnessMetallic, 2, 6);
+			Binder.Bind(Params.GBufferRoughness, 2, 6);
 			Binder.Bind(Params.GBufferDepth, 2, 7);
 			Binder.Bind(Params.IrradianceVolumeConstants, 2, 9);
 			ShaderArray<ShaderReadBuffer> IrradianceProbeBuffers;
@@ -265,9 +263,8 @@ namespace Columbus
 			ShaderSampledTexture Radiance;
 			ShaderSampledTexture Rays;
 			ShaderSampledTexture RayPdf;
-			ShaderSampledTexture GBufferAlbedo;
 			ShaderSampledTexture GBufferNormal;
-			ShaderSampledTexture GBufferRM;
+			ShaderSampledTexture GBufferRoughness;
 			ShaderSampledTexture GBufferDepth { TextureBindingFlags::AspectDepth };
 			ShaderStorageTexture Output;
 			ShaderStorageTexture OutputHitDistance;
@@ -280,9 +277,8 @@ namespace Columbus
 			Binder.Bind(Params.Radiance, 0, 0);
 			Binder.Bind(Params.Rays, 0, 1);
 			Binder.Bind(Params.RayPdf, 0, 2);
-			Binder.Bind(Params.GBufferAlbedo, 0, 3);
 			Binder.Bind(Params.GBufferNormal, 0, 4);
-			Binder.Bind(Params.GBufferRM, 0, 5);
+			Binder.Bind(Params.GBufferRoughness, 0, 5);
 			Binder.Bind(Params.GBufferDepth, 0, 6);
 			Binder.Bind(Params.Output, 0, 7);
 			Binder.Bind(Params.OutputHitDistance, 0, 8);
@@ -309,9 +305,9 @@ namespace Columbus
 			ShaderSampledTexture Rays;
 			ShaderSampledTexture ResolvedHitDistance;
 			ShaderSampledTexture Normal;
-			ShaderSampledTexture RoughnessMetallic;
+			ShaderSampledTexture Roughness;
 			ShaderSampledTexture NormalHistory;
-			ShaderSampledTexture RoughnessMetallicHistory;
+			ShaderSampledTexture RoughnessHistory;
 			ShaderStorageTexture OutputRadiance;
 			ShaderStorageTexture OutputSampleCount;
 			ShaderStaticSampler LinearSampler { SamplerDesc::Create<TextureFilter2::Linear, TextureAddressMode::ClampToEdge>() };
@@ -330,9 +326,9 @@ namespace Columbus
 			Binder.Bind(Params.Rays, 0, 6);
 			Binder.Bind(Params.ResolvedHitDistance, 0, 7);
 			Binder.Bind(Params.Normal, 0, 8);
-			Binder.Bind(Params.RoughnessMetallic, 0, 9);
+			Binder.Bind(Params.Roughness, 0, 9);
 			Binder.Bind(Params.NormalHistory, 0, 10);
-			Binder.Bind(Params.RoughnessMetallicHistory, 0, 11);
+			Binder.Bind(Params.RoughnessHistory, 0, 11);
 			Binder.Bind(Params.OutputRadiance, 0, 12);
 			Binder.Bind(Params.OutputSampleCount, 0, 13);
 			Binder.Bind(Params.LinearSampler, 0, 14);
@@ -411,10 +407,10 @@ namespace Columbus
 			ReflectionDenoiserReprojectShader::Parameters ReprojectParams;
 			ReprojectParams.Constants = ConstantsBuffer;
 			ReprojectParams.Depth = Textures.GBufferDS;
-			ReprojectParams.Roughness = Textures.GBufferRM;
+			ReprojectParams.Roughness = Textures.GBufferRoughness;
 			ReprojectParams.Normal = Textures.GBufferNormal;
 			ReprojectParams.DepthHistory = Textures.History.Depth;
-			ReprojectParams.RoughnessHistory = Textures.History.RoughnessMetallic;
+			ReprojectParams.RoughnessHistory = Textures.History.Roughness;
 			ReprojectParams.NormalHistory = Textures.History.Normals;
 			ReprojectParams.InputRadiance = InputRadiance;
 			ReprojectParams.RadianceHistory = Textures.History.RTReflectionsRadiance;
@@ -447,7 +443,7 @@ namespace Columbus
 			ReflectionDenoiserPrefilterShader::Parameters PrefilterParams;
 			PrefilterParams.Constants = ConstantsBuffer;
 			PrefilterParams.Depth = Textures.GBufferDS;
-			PrefilterParams.Roughness = Textures.GBufferRM;
+			PrefilterParams.Roughness = Textures.GBufferRoughness;
 			PrefilterParams.Normal = Textures.GBufferNormal;
 			PrefilterParams.AverageRadiance = AverageRadiance;
 			PrefilterParams.InputRadiance = InputRadiance;
@@ -476,7 +472,7 @@ namespace Columbus
 		{
 			ReflectionDenoiserResolveTemporalShader::Parameters ResolveParams;
 			ResolveParams.Constants = ConstantsBuffer;
-			ResolveParams.Roughness = Textures.GBufferRM;
+			ResolveParams.Roughness = Textures.GBufferRoughness;
 			ResolveParams.AverageRadiance = AverageRadiance;
 			ResolveParams.InputRadiance = Radiance1;
 			ResolveParams.ReprojectedRadiance = ReprojectedRadiance;
@@ -546,9 +542,8 @@ namespace Columbus
 			TraceParams.Output = RTReflectionRadiance;
 			TraceParams.ResultDirectionDistance = RTReflectionRays;
 			TraceParams.ResultRayPdf = RTReflectionRayPdf;
-			TraceParams.GBufferAlbedo = Textures.GBufferAlbedo;
 			TraceParams.GBufferNormals = Textures.GBufferNormal;
-			TraceParams.GBufferRoughnessMetallic = Textures.GBufferRM;
+			TraceParams.GBufferRoughness = Textures.GBufferRoughness;
 			TraceParams.GBufferDepth = Textures.GBufferDS;
 			TraceParams.IrradianceVolumeConstants = DeferredContext.BakedLighting.IrradianceVolumes.Constants;
 			TraceParams.IrradianceProbeBuffers = DeferredContext.BakedLighting.IrradianceVolumes.ProbeBuffers;
@@ -595,9 +590,8 @@ namespace Columbus
 			ResolveParams.Radiance = RTReflectionRadiance;
 			ResolveParams.Rays = RTReflectionRays;
 			ResolveParams.RayPdf = RTReflectionRayPdf;
-			ResolveParams.GBufferAlbedo = Textures.GBufferAlbedo;
 			ResolveParams.GBufferNormal = Textures.GBufferNormal;
-			ResolveParams.GBufferRM = Textures.GBufferRM;
+			ResolveParams.GBufferRoughness = Textures.GBufferRoughness;
 			ResolveParams.GBufferDepth = Textures.GBufferDS;
 			ResolveParams.Output = RTResolveResult;
 			ResolveParams.OutputHitDistance = RTResolveHitDistance;
@@ -653,9 +647,9 @@ namespace Columbus
 			TemporalParams.Rays = RTReflectionRays;
 			TemporalParams.ResolvedHitDistance = ReflectionsHitDistance;
 			TemporalParams.Normal = Textures.GBufferNormal;
-			TemporalParams.RoughnessMetallic = Textures.GBufferRM;
+			TemporalParams.Roughness = Textures.GBufferRoughness;
 			TemporalParams.NormalHistory = Textures.History.Normals;
-			TemporalParams.RoughnessMetallicHistory = Textures.History.RoughnessMetallic;
+			TemporalParams.RoughnessHistory = Textures.History.Roughness;
 			TemporalParams.OutputRadiance = RTTemporalResult;
 			TemporalParams.OutputSampleCount = RTTemporalSampleCount;
 			TemporalParams.Constants.Value = {

@@ -271,7 +271,8 @@ namespace Columbus
 			ForwardTransparentShader::DrawParameters DrawParams;
 			DrawParams.Object.Value.ObjectId = DrawItem.ObjectId;
 			Context.BindGraphicsParameters<ForwardTransparentShader>(Pipeline, DrawParams);
-			Context.CommandBuffer->Draw(Mesh.MeshResource->IndicesCount, 1, 0, 0);
+			Context.CommandBuffer->BindIndexBuffer(Mesh.MeshResource->Indices, 0);
+			Context.CommandBuffer->DrawIndexed(Mesh.MeshResource->IndicesCount, 1, 0, 0, 0);
 		}
 	}
 

@@ -543,18 +543,18 @@ namespace Columbus
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
 
-			ImagesParams[0].Texture = Textures.GBufferAlbedo;
+			ImagesParams[0].Texture = Textures.MaterialDebug; // albedo
 			ImagesParams[1].Texture = Textures.GBufferNormal;
 			ImagesParams[2].Texture = Textures.GBufferDS;
-			ImagesParams[3].Texture = Textures.GBufferRM;
-			ImagesParams[4].Texture = Textures.GBufferRM;
+			ImagesParams[3].Texture = Textures.GBufferRoughness;
+			ImagesParams[4].Texture = Textures.Velocity;
 			ImagesParams[5].Texture = Textures.FinalAfterTonemap;
 
 			ImagesParams[0].Constants.Value.Flags = ShaderParameters::FLAG_NONE;
 			ImagesParams[1].Constants.Value.Flags = ShaderParameters::FLAG_NORMAL;
 			ImagesParams[2].Constants.Value.Flags = ShaderParameters::FLAG_DEPTH;
 			ImagesParams[3].Constants.Value.Flags = ShaderParameters::FLAG_R_ONLY;
-			ImagesParams[4].Constants.Value.Flags = ShaderParameters::FLAG_G_ONLY;
+			ImagesParams[4].Constants.Value.Flags = ShaderParameters::FLAG_NONE;
 			ImagesParams[5].Constants.Value.Flags = ShaderParameters::FLAG_NONE;
 
 			ImagesParams[0].Texture.Aspect = TextureBindingFlags::AspectColour;
@@ -565,8 +565,14 @@ namespace Columbus
 			ImagesParams[5].Texture.Aspect = TextureBindingFlags::AspectColour;
 			break;
 		case EDeferredRenderVisualisationMode::GBufferAlbedo:
+		case EDeferredRenderVisualisationMode::GBufferMetallic:
+		case EDeferredRenderVisualisationMode::LightmapDensity:
+		case EDeferredRenderVisualisationMode::LightmapDiffuse:
+		case EDeferredRenderVisualisationMode::MaterialAO:
+		case EDeferredRenderVisualisationMode::ShadingTiles:
+			// written by the shading pass, see EShadingPassDebug
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
-			ImagesParams[0].Texture = Textures.GBufferAlbedo;
+			ImagesParams[0].Texture = Textures.MaterialDebug;
 			break;
 		case EDeferredRenderVisualisationMode::GBufferNormal:
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
@@ -576,12 +582,7 @@ namespace Columbus
 		case EDeferredRenderVisualisationMode::GBufferRoughness:
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
 			ImagesParams[0].Constants.Value.Flags = ShaderParameters::FLAG_R_ONLY;
-			ImagesParams[0].Texture = Textures.GBufferRM;
-			break;
-		case EDeferredRenderVisualisationMode::GBufferMetallic:
-			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
-			ImagesParams[0].Constants.Value.Flags = ShaderParameters::FLAG_G_ONLY;
-			ImagesParams[0].Texture = Textures.GBufferRM;
+			ImagesParams[0].Texture = Textures.GBufferRoughness; // of the reflection lobe
 			break;
 		case EDeferredRenderVisualisationMode::GBufferDepth:
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
@@ -601,11 +602,6 @@ namespace Columbus
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
 			ImagesParams[0].Texture = Textures.RTGI;
 			break;
-		case EDeferredRenderVisualisationMode::LightmapDensity:
-		case EDeferredRenderVisualisationMode::LightmapDiffuse:
-			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
-			ImagesParams[0].Texture = Textures.Lightmap;
-			break;
 		case EDeferredRenderVisualisationMode::VolumetricFog:
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
 			ImagesParams[0].Texture = Textures.VolumetricFog;
@@ -624,7 +620,7 @@ namespace Columbus
 			break;
 		default:
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
-			ImagesParams[0].Texture = Textures.GBufferAlbedo;
+			ImagesParams[0].Texture = Textures.FinalAfterTonemap;
 			break;
 		}
 

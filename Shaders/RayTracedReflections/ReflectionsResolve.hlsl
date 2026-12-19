@@ -6,9 +6,8 @@
 [[vk::binding(0, 0)]]   Texture2D<float4> InRadiance;
 [[vk::binding(1, 0)]]   Texture2D<float4> InRays;
 [[vk::binding(2, 0)]]   Texture2D<float>  InRayPdf;
-[[vk::binding(3, 0)]]   Texture2D<float4> GBufferAlbedo;
 [[vk::binding(4, 0)]]   Texture2D<float2> GBufferNormal;
-[[vk::binding(5, 0)]]   Texture2D<float2> GBufferRM;
+[[vk::binding(5, 0)]]   Texture2D<float>  GBufferRoughness; // of the traced lobe
 [[vk::binding(6, 0)]]   Texture2D<float>  GBufferDepth;
 [[vk::binding(7, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> Output;
 [[vk::binding(8, 0)]] [[vk::image_format("r16f")]] RWTexture2D<float> OutputHitDistance;
@@ -85,23 +84,22 @@ void main(uint3 dtid : SV_DispatchThreadID)
         return;
     }
 
-    float2 centerRM = GBufferRM[pixel].xy;
-    float centerRoughness = saturate(centerRM.x);
-    float centerMetallic = saturate(centerRM.y);
+    // The traced lobe, see GetReflectionLobe. Samples are incoming radiance, so they are weighted
+    // by the lobe's shape only: a white F0 (Fresnel is applied by the shading pass).
+    float centerRoughness = saturate(GBufferRoughness[pixel]);
 
     float3 centerNormal = NormalDecode(GBufferNormal[pixel]);
-    float3 centerAlbedo = GBufferAlbedo[pixel].rgb;
     float3 centerWP = ReconstructWorldPositionFromDepth(uint2(pixel), centerDepth, GPUSceneScene[0].RenderSize, GPUSceneScene[0].CameraCur.InverseViewProjectionMatrix);
     float3 centerV = normalize(GPUSceneScene[0].CameraCur.CameraPosition.xyz - centerWP);
     float3 centerRayDir = normalize(centerRayPacked.xyz);
     bool centerHasHit = centerRayPacked.w > 0.0;
 
-    BRDFData centerBrdfBase;
+    BRDFData centerBrdfBase = (BRDFData)0;
     centerBrdfBase.N = centerNormal;
     centerBrdfBase.V = centerV;
-    centerBrdfBase.Albedo = centerAlbedo;
+    centerBrdfBase.Albedo = 1.0;
     centerBrdfBase.Roughness = max(centerRoughness, 0.001);
-    centerBrdfBase.Metallic = centerMetallic;
+    centerBrdfBase.Metallic = 1.0;
 
     const float minNormalDot = lerp(0.9995, 0.9000, centerRoughness);
     const float maxPlaneDistance = lerp(0.0010, 0.0800, centerRoughness);
@@ -143,9 +141,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         if (sampleHasHit != centerHasHit)
             continue;
 
-        float2 sampleRM = GBufferRM[samplePixel].xy;
-        float sampleRoughness = saturate(sampleRM.x);
-        float sampleMetallic = saturate(sampleRM.y);
+        float sampleRoughness = saturate(GBufferRoughness[samplePixel]);
 
         float roughnessDiff = abs(sampleRoughness - centerRoughness);
         if (roughnessDiff > maxRoughnessDiff)

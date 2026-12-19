@@ -9,6 +9,8 @@
 #include "Graphics/Core/ShaderDebugText.h"
 
 #include <filesystem>
+#include <cmath>
+#include <vector>
 #include <stdio.h>
 
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_SceneMeshes);
@@ -21,6 +23,127 @@ IMPLEMENT_MEMORY_PROFILING_COUNTER("Lightmaps", "SceneMemory", MemoryCounter_Sce
 namespace Columbus
 {
 	IMPLEMENT_CPU_PROFILING_COUNTER("Shadow interactions", "Render", CpuCounterShadowInteractions);
+	///////////////////////////////////////////////////////////////////////////////////////////
+	// Glint noise: a CPU port of Glints2023NoiseInit.shader from the standalone source of
+	// Deliot and Belcour 2023 (see Glints.hlsli). Each texel packs, as pairs of halves in the
+	// bits of an RGBA32F texel, a uniform and a gaussian random number for itself and its +y, +x
+	// and +xy neighbours, so the NDF gets four bilinear corners from one fetch.
+
+	static u32 GlintFloatToHalf(float Value)
+	{
+		u32 Bits;
+		memcpy(&Bits, &Value, sizeof(Bits));
+		const u32 Sign     = (Bits >> 16) & 0x8000u;
+		const int Exponent = (int)((Bits >> 23) & 0xFFu) - 127 + 15;
+		const u32 Mantissa = Bits & 0x7FFFFFu;
+
+		if (Exponent <= 0)
+		{
+			if (Exponent < -10)
+			{
+				return Sign;
+			}
+			const u32 M = Mantissa | 0x800000u;
+			return Sign | (M >> (14 - Exponent));
+		}
+		if (Exponent >= 31)
+		{
+			return Sign | 0x7BFFu; // clamp to the largest finite half
+		}
+		return Sign | ((u32)Exponent << 10) | (Mantissa >> 13);
+	}
+
+	static float GlintPackHalves(float A, float B)
+	{
+		const u32 Packed = (GlintFloatToHalf(A) << 16) | GlintFloatToHalf(B);
+		float Result;
+		memcpy(&Result, &Packed, sizeof(Result));
+		return Result;
+	}
+
+	static u32 GlintWangHash(u32 Seed)
+	{
+		Seed = (Seed ^ 61u) ^ (Seed >> 16);
+		Seed *= 9u;
+		Seed = Seed ^ (Seed >> 4);
+		Seed *= 0x27d4eb2du;
+		Seed = Seed ^ (Seed >> 15);
+		return Seed;
+	}
+
+	static float GlintXorshiftFloat(u32& State)
+	{
+		State ^= (State << 13);
+		State ^= (State >> 17);
+		State ^= (State << 5);
+		return (float)State * (1.0f / 4294967296.0f);
+	}
+
+	static float GlintErfInv(float X)
+	{
+		float W = -logf((1.0f - X) * (1.0f + X));
+		float P;
+		if (W < 5.0f)
+		{
+			W = W - 2.5f;
+			P = 2.81022636e-08f;
+			P = 3.43273939e-07f + P * W;
+			P = -3.5233877e-06f + P * W;
+			P = -4.39150654e-06f + P * W;
+			P = 0.00021858087f + P * W;
+			P = -0.00125372503f + P * W;
+			P = -0.00417768164f + P * W;
+			P = 0.246640727f + P * W;
+			P = 1.50140941f + P * W;
+		}
+		else
+		{
+			W = sqrtf(W) - 3.0f;
+			P = -0.000200214257f;
+			P = 0.000100950558f + P * W;
+			P = 0.00134934322f + P * W;
+			P = -0.00367342844f + P * W;
+			P = 0.00573950773f + P * W;
+			P = -0.0076224613f + P * W;
+			P = 0.00943887047f + P * W;
+			P = 1.00167406f + P * W;
+			P = 2.83297682f + P * W;
+		}
+		return P * X;
+	}
+
+	static std::vector<float> CreateGlintNoiseMap(u32 Size)
+	{
+		const u32 Seed = 0;
+
+		// uniform and standard gaussian numbers of one cell
+		const auto Cell = [Size, Seed](u32 X, u32 Y, float& Uniform, float& Gaussian)
+		{
+			const u32 FlatId = (Y * 123u) * Size + X * 123u;
+			u32 State = GlintWangHash(FlatId + Size * Size * Seed);
+			Uniform = GlintXorshiftFloat(State);
+			const float U = GlintXorshiftFloat(State);
+			Gaussian = 1.41421356f * GlintErfInv(2.0f * U - 1.0f);
+		};
+
+		std::vector<float> Result((size_t)Size * Size * 4);
+		for (u32 Y = 0; Y < Size; Y++)
+		{
+			for (u32 X = 0; X < Size; X++)
+			{
+				const u32 Neighbours[4][2] = { { X, Y }, { X, (Y + 1) % Size }, { (X + 1) % Size, Y }, { (X + 1) % Size, (Y + 1) % Size } };
+				for (int i = 0; i < 4; i++)
+				{
+					float Uniform, Gaussian;
+					Cell(Neighbours[i][0], Neighbours[i][1], Uniform, Gaussian);
+					Result[((size_t)Y * Size + X) * 4 + i] = GlintPackHalves(Uniform, Gaussian);
+				}
+			}
+		}
+
+		return Result;
+	}
+
 	static void CreateGPUSceneBuffers(SPtr<DeviceVulkan> Device, u64 Size, const char* Name, Buffer*& Buf)
 	{
 		BufferDesc Desc;
@@ -232,6 +355,7 @@ namespace Columbus
 			.ShadowSplitLambda   = Light.ShadowSplitLambda,
 			.ShadowCascadeBlend  = Light.ShadowCascadeBlend,
 			.ShadowConeAngle     = Light.ShadowConeAngle,
+			.ContactShadowLength = Light.ContactShadowLength,
 		};
 	}
 
@@ -839,7 +963,7 @@ namespace Columbus
 			.LightsCount    = (u32)Lights.Size(),
 			.DecalsCount    = (u32)Decals.Size(),
 
-			.DebugFlags = View.DeferredSettings.VisualisationMode == EDeferredRenderVisualisationMode::LightmapDensity ? GPUSceneDebugLightmapDensity : 0u,
+			.DebugFlags = 0u,
 
 			.Sky = SkyConverted,
 			.VolumetricFog = FogGPU,
@@ -854,7 +978,7 @@ namespace Columbus
 		CreateGPUSceneBuffers(Device, sizeof(GPUSceneCompact), "GPUScene.Scene", Scene->SceneBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxGPULights * sizeof(GPULightCompact), "GPUScene.Lights", Scene->LightsBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxMeshes * sizeof(GPUSceneMeshCompact), "GPUScene.Meshes", Scene->MeshesBuffer);
-		CreateGPUSceneBuffers(Device, GPUScene::MaxDecals * sizeof(GPUDecal), "GPUScene.Decals", Scene->DecalsBuffers);
+		CreateGPUSceneBuffers(Device, GPUScene::MaxDecals * sizeof(GPUDecalCompact), "GPUScene.Decals", Scene->DecalsBuffers);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxSkinMatrices * sizeof(Matrix), "GPUScene.SkinMatrices", Scene->SkinMatricesBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxMorphWeights * sizeof(float), "GPUScene.MorphWeights", Scene->MorphWeightsBuffer);
 		AddProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->SkinMatricesBuffer->GetSize());
@@ -897,6 +1021,20 @@ namespace Columbus
 			Device->UploadTextureMipData(Scene->BRDF_LUT, 0, 0, BRDFLUT::BRDF_LUT_RG16F);
 		}
 		
+		// glint noise, see Glints.hlsli
+		{
+			constexpr u32 GlintNoiseSize = 512; // GLINT_NOISE_MAP_SIZE
+			const std::vector<float> Noise = CreateGlintNoiseMap(GlintNoiseSize);
+
+			TextureDesc2 NoiseDesc;
+			NoiseDesc.Width  = GlintNoiseSize;
+			NoiseDesc.Height = GlintNoiseSize;
+			NoiseDesc.Format = TextureFormat::RGBA32F;
+
+			Scene->GlintNoise = Device->CreateTexture(NoiseDesc);
+			Device->UploadTextureMipData(Scene->GlintNoise, 0, 0, Noise.data());
+		}
+
 		Scene->DebugFontAtlas = ShaderDebugText::CreateFontAtlas(Device);
 
 		// allocate empty TLAS
@@ -961,6 +1099,7 @@ namespace Columbus
 		Device->DestroyTexture(Scene->LTC_1);
 		Device->DestroyTexture(Scene->LTC_2);
 		Device->DestroyTexture(Scene->BRDF_LUT);
+		Device->DestroyTexture(Scene->GlintNoise);
 		ShaderDebugText::DestroyFontAtlas(Device, Scene->DebugFontAtlas);
 
 		Device->DestroyAccelerationStructure(Scene->TLAS);

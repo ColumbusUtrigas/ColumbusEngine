@@ -62,6 +62,7 @@ namespace Columbus
 
 		R8UInt,
 		R32UInt,
+		RG32UInt,
 
 		R8SRGB,
 		RG8SRGB,

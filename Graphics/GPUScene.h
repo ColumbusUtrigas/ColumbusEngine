@@ -164,9 +164,11 @@ namespace Columbus
 		float ShadowSplitLambda  = 0.6f;
 		float ShadowCascadeBlend = 0.1f;
 		float ShadowConeAngle    = 150.0f;
+		float ContactShadowLength = 0.2f; // world units, with ELightFlags::ContactShadow
+		u32   _Pad[3]{};
 	};
 
-	static_assert(sizeof(GPULightCompact) == 128, "GPULightCompact must match shader layout");
+	static_assert(sizeof(GPULightCompact) == 144, "GPULightCompact must match shader layout");
 
 	struct GPULight : GPULightCompact
 	{
@@ -198,6 +200,14 @@ namespace Columbus
 		Matrix Model;
 		Matrix ModelInverse;
 		HGPUTexture Texture{}; // GPUResources texture, owned by the decal's texture asset
+	};
+
+	// Shader-visible decal, see GPUSceneDecal in ShadingPass.hlsl
+	struct GPUDecalCompact
+	{
+		Matrix ModelInverse;
+		i32    TextureId; // bindless slot, -1 when the texture is not loaded
+		u32    _Pad[3];
 	};
 
 	struct GPUViewCamera
@@ -286,7 +296,6 @@ namespace Columbus
 		Buffer* DataBuffer = nullptr; // GPU packed particles data
 	};
 
-	static constexpr u32 GPUSceneDebugLightmapDensity = 1; // GBuffer writes the texel checker into the lightmap target
 
 	// One lightmap atlas: a texture of 3 x 3 tiles of AtlasSize texels, one tile per SG lobe
 	// (see Shaders/Lightmaps/LightmapSG.hlsli). BC6H once baked; RGBA16F while a bake is
@@ -320,7 +329,7 @@ namespace Columbus
 		u32 LightsCount;
 		u32 DecalsCount;
 
-		u32 DebugFlags; // GPUSCENE_DEBUG_*
+		u32 DebugFlags; // unused, reserved for debug views
 		u32 _pad[2]; // 1136
 
 		HSkySettings Sky;
@@ -390,6 +399,9 @@ namespace Columbus
 
 		// split sum approximation stuff
 		Texture2* BRDF_LUT = nullptr;
+
+		// Packed random numbers of the glinty NDF, see Glints.hlsli
+		Texture2* GlintNoise = nullptr;
 
 		// Shared by shader-side diagnostics; independent of the editor UI font.
 		Texture2* DebugFontAtlas = nullptr;

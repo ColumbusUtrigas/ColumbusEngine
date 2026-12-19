@@ -1,6 +1,7 @@
 #pragma once
 
 #include "EnvBRDF.hlsli"
+// Needs BRDF.hlsli included first (not included here: DXC #pragma once goes by the path as written)
 
 #ifndef REFLECTION_CAPTURES_SET
 #error REFLECTION_CAPTURES_SET must be defined before including ReflectionCapturesCommon.hlsli
@@ -160,7 +161,8 @@ float3 SampleReflectionCaptureRadiance(int CaptureIndex, float3 Position, float3
 	return ReflectionCaptureRadiance[NonUniformResourceIndex(CaptureIndex)].SampleLevel(ReflectionCaptureSampler, CorrectedDirection, Mip).rgb * Capture.PositionIntensity.w;
 }
 
-float3 EvaluateReflectionCaptures(float3 Position, float3 Normal, float3 View, float3 F0, float Roughness, out bool HasCapture)
+// Prefiltered incoming radiance from the captures around Position, along the reflection of View
+float3 EvaluateReflectionCaptureRadiance(float3 Position, float3 Normal, float3 View, float Roughness, out bool HasCapture)
 {
 	HasCapture = false;
 	if (!ReflectionCapturesEnabled())
@@ -182,6 +184,12 @@ float3 EvaluateReflectionCaptures(float3 Position, float3 Normal, float3 View, f
 		PrefilteredRadiance += SampleReflectionCaptureRadiance(Selection.Index1, Position, ReflectionDirection, Roughness) * Selection.Weight1;
 	}
 
+	return PrefilteredRadiance;
+}
+
+float3 EvaluateReflectionCaptures(float3 Position, float3 Normal, float3 View, float3 F0, float Roughness, out bool HasCapture)
+{
+	const float3 PrefilteredRadiance = EvaluateReflectionCaptureRadiance(Position, Normal, View, Roughness, HasCapture);
 	float NoV = saturate(dot(Normal, View));
 	return ApplyEnvBRDF(ReflectionCaptureBRDFLUT, ReflectionCaptureSampler, PrefilteredRadiance, F0, Roughness, NoV);
 }
@@ -204,20 +212,85 @@ float ReflectionCaptureRTBlend(float Roughness, bool RTReflectionsAvailable)
 	return smoothstep(MaxRTRoughness - FadeWidth, MaxRTRoughness + FadeWidth, saturate(Roughness));
 }
 
-float3 ApplyReflectionCaptures(float3 RTReflection, float3 Position, float3 Normal, float3 View, float3 F0, float Roughness, bool RTReflectionsAvailable)
+// Incoming reflected radiance: the denoised ray traced radiance of the traced lobe (ray traced
+// reflections return radiance only), blended towards the captures as the lobe gets rough
+float3 BlendReflectionRadiance(float3 RTRadiance, float3 Position, float3 Normal, float3 View, float Roughness, bool RTReflectionsAvailable)
 {
 	float ProbeBlend = ReflectionCaptureRTBlend(Roughness, RTReflectionsAvailable);
 	if (ProbeBlend <= 0.0)
 	{
-		return RTReflection;
+		return RTRadiance;
 	}
 
 	bool HasCapture = false;
-	float3 CaptureReflection = EvaluateReflectionCaptures(Position, Normal, View, F0, Roughness, HasCapture);
+	float3 CaptureRadiance = EvaluateReflectionCaptureRadiance(Position, Normal, View, Roughness, HasCapture);
 	if (!HasCapture)
 	{
-		return RTReflection;
+		return RTRadiance;
 	}
 
-	return lerp(RTReflection, CaptureReflection, ProbeBlend);
+	return lerp(RTRadiance, CaptureRadiance, ProbeBlend);
+}
+
+float3 ApplyReflectionCaptures(float3 RTRadiance, float3 Position, float3 Normal, float3 View, float3 F0, float Roughness, bool RTReflectionsAvailable)
+{
+	return BlendReflectionRadiance(RTRadiance, Position, Normal, View, Roughness, RTReflectionsAvailable) *
+		SampleEnvBRDF(ReflectionCaptureBRDFLUT, ReflectionCaptureSampler, F0, Roughness, saturate(dot(Normal, View)));
+}
+
+// Split-sum reflectance of the base specular, through the thin film when there is one: the
+// film's reflectance at N.V stands in for F0 over the whole lobe
+float3 BaseSpecularEnvBRDF(BRDFData Surface, float NoV)
+{
+	const float2 ScaleBias = SampleEnvBRDFScaleBias(ReflectionCaptureBRDFLUT, ReflectionCaptureSampler, Surface.Roughness, NoV);
+	const float3 F0        = BRDFF0(Surface);
+	float3 Result = F0 * ScaleBias.x + ScaleBias.y;
+
+	[branch] if (Surface.ThinFilmWeight > 0.0f)
+	{
+		const float3 Film = Surface.ThinFilmFresnelNV.x >= 0.0f ? Surface.ThinFilmFresnelNV : ThinFilmFresnel(Surface, NoV);
+		Result = lerp(Result, Film * (ScaleBias.x + ScaleBias.y), Surface.ThinFilmWeight);
+	}
+
+	return Result;
+}
+
+// Indirect specular of a surface with any layers. RTRadiance is the traced radiance of
+// GetReflectionLobe(Surface), or zero without ray tracing. DiffuseScale gets what is left of the
+// base's indirect diffuse: what the coat lets through.
+float3 ApplyReflectionCapturesToSurface(float3 RTRadiance, float3 Position, BRDFData Surface, bool RTReflectionsAvailable, out float3 DiffuseScale)
+{
+	DiffuseScale = 1.0f;
+
+	const bool   Coat  = HasCoat(Surface);
+	const float  NoV   = saturate(dot(Surface.N, Surface.V));
+	const float3 BaseN = AnisotropicBentNormal(Surface);
+
+	// The base takes the traced lobe unless a coat does; then it reflects from captures only
+	bool HasCapture = false;
+	const float3 BaseRadiance = Coat
+		? EvaluateReflectionCaptureRadiance(Position, BaseN, Surface.V, Surface.Roughness, HasCapture)
+		: BlendReflectionRadiance(RTRadiance, Position, BaseN, Surface.V, Surface.Roughness, RTReflectionsAvailable);
+	const float3 BaseEnvBRDF = BaseSpecularEnvBRDF(Surface, NoV);
+	float3 Base = BaseRadiance * BaseEnvBRDF;
+
+	// MRM: the mirrored view reflects back along V, towards the viewer, which only captures see
+	if (Surface.Retroreflectivity > 0.0f)
+	{
+		const float3 RetroView     = RetroreflectedView(Surface.N, Surface.V);
+		const float3 RetroSpecular = EvaluateReflectionCaptureRadiance(Position, Surface.N, RetroView, Surface.Roughness, HasCapture) * BaseEnvBRDF;
+
+		Base = lerp(Base, RetroSpecular, Surface.Retroreflectivity);
+	}
+
+	if (!Coat)
+	{
+		return Base;
+	}
+
+	const float  CoatNoV      = saturate(dot(Surface.CoatN, Surface.V));
+	const float3 CoatSpecular = ApplyReflectionCaptures(RTRadiance, Position, Surface.CoatN, Surface.V, COAT_F0.xxx, Surface.CoatRoughness, RTReflectionsAvailable) * Surface.CoatWeight;
+
+	DiffuseScale = CoatTransmittance(Surface, CoatNoV);
+	return CoatSpecular + Base * DiffuseScale;
 }

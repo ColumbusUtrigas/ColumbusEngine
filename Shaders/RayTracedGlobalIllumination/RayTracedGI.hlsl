@@ -123,7 +123,7 @@ void RayGen()
 #if USE_SHARC
 		Radiance = payload.Emissive + payload.Colour;
 #else
-		BRDFData BRDF;
+		BRDFData BRDF = (BRDFData)0;
 		BRDF.Albedo    = payload.Colour;
 		BRDF.N         = payload.Normal;
 		BRDF.V         = -Direction;

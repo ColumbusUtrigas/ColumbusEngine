@@ -140,6 +140,7 @@ namespace Columbus
 			ShaderAccelerationStructure AccelerationStructure;
 			ShaderSampledTexture InputDepth { TextureBindingFlags::AspectDepth };
 			ShaderSampledTexture InputNormal;
+			ShaderSampledTexture VisBuffer; // material lookup: transmissive pixels are lit from behind
 			ShaderArray<ShaderStorageTexture> OutputShadows;
 			ShaderReadBuffer LightTiles;
 			ShaderConstants<RTShadowOutputModes> OutputModes{};
@@ -171,7 +172,7 @@ namespace Columbus
 				else
 				{
 					// Variable-count array: must be the highest binding of set 2.
-					Binder.Bind(Output, 2, Params.LightTiles.Ref != -1 ? 4 : 3, i);
+					Binder.Bind(Output, 2, Params.LightTiles.Ref != -1 ? 5 : 4, i);
 				}
 			}
 
@@ -179,6 +180,7 @@ namespace Columbus
 			{
 				Binder.Bind(Params.LightTiles, 2, 3);
 			}
+			Binder.Bind(Params.VisBuffer, 2, Params.LightTiles.Ref != -1 ? 4 : 3);
 
 			Binder.Bind(Params.Constants);
 		}
@@ -807,6 +809,7 @@ namespace Columbus
 		TraceParams.Scene.UseCombinedSampler = false;
 		TraceParams.InputDepth = Textures.GBufferDS;
 		TraceParams.InputNormal = Textures.GBufferNormal;
+		TraceParams.VisBuffer   = Textures.VisBuffer;
 		TraceParams.LightTiles = LightTiles;
 		TraceParams.DirectPacked = DirectPacked;
 		TraceParams.OutputModes.Value = OutputModes;

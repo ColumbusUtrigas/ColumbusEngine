@@ -23,8 +23,7 @@ struct RayPayload
 [[vk::binding(0, 2)]] RaytracingAccelerationStructure AccelerationStructure;
 [[vk::binding(1, 2)]] Texture2D<float> GBufferDepth;
 [[vk::binding(2, 2)]] Texture2D<float2> GBufferNormal;
-[[vk::binding(3, 2)]] Texture2D<float3> GBufferAlbedo;
-[[vk::binding(4, 2)]] Texture2D<float4> GBufferRoughnessMetallic;
+[[vk::binding(4, 2)]] Texture2D<float>  GBufferRoughness; // of the traced reflection lobe
 
 // Store unit-albedo diffuse lighting. Material colour is applied only to transport
 // through previously visited surfaces, never baked into the local cache entry.
@@ -78,12 +77,10 @@ void RayGen()
 	uint RngState = Random::Hash(Pixel.x + Pixel.y * Size.x + Random::Hash(Frame));
 	float3 Position = ReconstructWorldPositionFromDepth(Pixel, GBufferDepth[Pixel], Size, GPUScene::GPUSceneScene[0].CameraCur.InverseViewProjectionMatrix);
 	float3 Normal = NormalDecode(GBufferNormal[Pixel]);
-	BRDFData BRDF;
+	BRDFData BRDF = (BRDFData)0;
 	BRDF.N         = Normal;
 	BRDF.V         = normalize(RadianceCacheConfig.CameraPositionScale.xyz - Position);
-	BRDF.Albedo    = GBufferAlbedo[Pixel];
-	BRDF.Roughness = GBufferRoughnessMetallic[Pixel].x;
-	BRDF.Metallic  = GBufferRoughnessMetallic[Pixel].y;
+	BRDF.Roughness = GBufferRoughness[Pixel];
 
 	float3 Direction;
 	const bool ReflectionPath = RadianceCacheConfig.Flags.y != 0 && (RadianceCacheConfig.Flags.z == 0 || (DispatchRaysIndex().x + DispatchRaysIndex().y + Frame) % 2 == 0);

@@ -1379,6 +1379,7 @@ namespace
 			case TextureFormat::Depth24: case TextureFormat::Depth24Stencil8: V[0] = (Load<u32>(P) & 0xFFFFFF) / 16777215.0f; break;
 			case TextureFormat::R8UInt: V[0] = P[0]; break;
 			case TextureFormat::R32UInt: V[0] = float(Load<u32>(P)); break;
+			case TextureFormat::RG32UInt: V[0] = float(Load<u32>(P)); V[1] = float(Load<u32>(P + 4)); break;
 			default: return CLI::Invalid("Unsupported image conversion; use .bin for " + std::string(Info.FriendlyName));
 			}
 			if (Info.NumChannels == 1 || Info.HasDepth) V[1] = V[2] = V[0];

@@ -175,8 +175,7 @@ namespace Columbus::RadianceCache
 			ShaderAccelerationStructure AccelerationStructure;
 			ShaderSampledTexture Depth{ TextureBindingFlags::AspectDepth };
 			ShaderSampledTexture Normal;
-			ShaderSampledTexture Albedo;
-			ShaderSampledTexture RoughnessMetallic;
+			ShaderSampledTexture GBufferRoughness;
 			ShaderReadWriteBuffer HashEntries;
 			ShaderReadWriteBuffer Accumulation;
 			ShaderReadBuffer Resolved;
@@ -190,8 +189,7 @@ namespace Columbus::RadianceCache
 			Binder.Bind(Params.AccelerationStructure, 2, 0);
 			Binder.Bind(Params.Depth, 2, 1);
 			Binder.Bind(Params.Normal, 2, 2);
-			Binder.Bind(Params.Albedo, 2, 3);
-			Binder.Bind(Params.RoughnessMetallic, 2, 4);
+			Binder.Bind(Params.GBufferRoughness, 2, 4);
 			Binder.Bind(Params.HashEntries, 3, 0);
 			Binder.Bind(Params.Accumulation, 3, 1);
 			Binder.Bind(Params.Resolved, 3, 2);
@@ -292,8 +290,7 @@ namespace Columbus::RadianceCache
 		Update.Scene.UseCombinedSampler = false;
 		Update.Depth = Textures.GBufferDS;
 		Update.Normal = Textures.GBufferNormal;
-		Update.Albedo = Textures.GBufferAlbedo;
-		Update.RoughnessMetallic = Textures.GBufferRM;
+		Update.GBufferRoughness = Textures.GBufferRoughness;
 		Update.HashEntries = Buffers[0];
 		Update.Accumulation = Buffers[1];
 		Update.Resolved = Buffers[2];

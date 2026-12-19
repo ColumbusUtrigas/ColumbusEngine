@@ -19,7 +19,7 @@ struct VertexOutput
 VertexOutput VSMain(uint VertexId : SV_VertexID)
 {
 	GPUSceneMeshCompact Mesh     = GPUScene::GPUSceneMeshes[Parameters.ObjectId];
-	uint                Index    = GPUScene::FetchIndex(Parameters.ObjectId, VertexId);
+	uint                Index    = VertexId; // indexed draw: SV_VertexID is the vertex index
 	float3              Position = GPUScene::FetchVertexPositionFromMesh(Mesh, Index);
 	VertexOutput        Output;
 	Output.Position = mul(Parameters.WorldToClip, mul(Mesh.Transform, float4(Position, 1))) * float4(1, -1, 1, 1);

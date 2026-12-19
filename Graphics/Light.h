@@ -24,6 +24,7 @@ namespace Columbus
 		RayTracedShadow = 1 << 2, // Shadow enabled without this bit selects raster maps.
 		BakeMixed = 1 << 3, // indirect lighting is in the lightmaps
 		BakeBaked = 1 << 4, // direct and indirect lighting are in the lightmaps
+		ContactShadow = 1 << 5, // screen space contact shadows, see ContactShadows.cpp; cleared per frame for ray traced shadows
 	};
 	IMPLEMENT_ENUM_CLASS_BITOPS(ELightFlags);
 

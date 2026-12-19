@@ -4,6 +4,7 @@
 
 #include "SkyCommon.hlsli"
 #include "Common.hlsli"
+#include "MaterialLayers.hlsli"
 
 struct GPUViewCamera
 {
@@ -57,7 +58,7 @@ struct GPUSceneStruct
 	uint LightsCount;
 	uint DecalsCount;
 	
-    uint DebugFlags; // GPUSCENE_DEBUG_*
+    uint DebugFlags; // unused, reserved for debug views
     uint _pad[2];
 	
     SkySettings Sky;
@@ -89,15 +90,17 @@ struct GPULight
 	float ShadowSplitLambda;
 	float ShadowCascadeBlend;
 	float ShadowConeAngle;
+	float ContactShadowLength; // world units, with GPULIGHT_FLAG_CONTACT_SHADOW // 128
+	uint  _Pad0, _Pad1, _Pad2;
 };
 
-#define GPUSCENE_DEBUG_LIGHTMAP_DENSITY 1
 
 #define GPULIGHT_FLAG_TWOSIDED         1
 #define GPULIGHT_FLAG_SHADOW           2
 #define GPULIGHT_FLAG_RAYTRACED_SHADOW 4
 #define GPULIGHT_FLAG_BAKE_MIXED       8  // indirect lighting is baked into lightmaps
 #define GPULIGHT_FLAG_BAKE_BAKED       16 // direct and indirect lighting are baked into lightmaps
+#define GPULIGHT_FLAG_CONTACT_SHADOW   32 // screen space contact shadows, see ContactShadows.cpp
 
 float3x3 AreaLightBasis(GPULight Light)
 {
@@ -157,10 +160,38 @@ struct GPUSceneMaterialCompact
 	int Flags;
 	int ShadingMode; // 64
     float AlphaCutoff; // 68
-    int3 _pad; // 80
+
+    // layers, 0 when absent, see Material in Material.h
+    float CoatWeight;        // 72
+    float CoatRoughness;     // 76
+    float Retroreflectivity; // 80
+
+    float3 CoatColour;
+    float  OcclusionStrength; // 96
+    float3 TransmissionColour;
+    float  Transmission;      // 112
+    float  Anisotropy;
+    float  AnisotropyRotation; // radians
+    float  ThinFilmWeight;
+    float  ThinFilmIOR;        // 128
+    float  ThinFilmThicknessMin;
+    float  ThinFilmThicknessMax;
+    float  GlintWeight;
+    float  GlintDensity;       // 144
+    float  GlintRoughness;
+    int    AnisotropyId;
+    int    TransmissionColourId;
+    int    ThinFilmId;         // 160
+    int    CoatNormalId;
+    int    _Pad0, _Pad1, _Pad2; // 176
 };
 
-#define GPUMATERIAL_FLAG_NORMAL_RG 1
+#define GPUMATERIAL_FLAG_NORMAL_RG      1
+#define GPUMATERIAL_FLAG_TWO_SIDED      2
+#define GPUMATERIAL_FLAG_COAT_NORMAL_RG 4
+#define GPUMATERIAL_FLAG_TRANSMISSION   8
+#define GPUMATERIAL_FLAG_LAYERS         16 // coat, thin film or anisotropy: shading tier 1
+#define GPUMATERIAL_FLAG_GLINTS_RETRO   32 // glints or retroreflection: shading tier 2
 #define MATERIAL_SHADING_OPAQUE 0
 #define MATERIAL_SHADING_TRANSPARENT 1
 #define MATERIAL_SHADING_REFRACTIVE 2
@@ -177,7 +208,27 @@ struct GPUMaterialSampledData
     float  Alpha;
     int    ShadingMode;
     float  AlphaCutoff;
+    int    Flags;  // GPUMATERIAL_FLAG_*
+    MaterialLayers Layers; // see SetBRDFLayers
 };
+
+// Tangent-space normal from a normal map sample, BC5 (RG) or RGB
+float3 DecodeMaterialNormal(float4 Encoded, bool RG)
+{
+    float3 Normal;
+    if (RG)
+    {
+        float2 NormalXY = Encoded.rg * 2.0f - 1.0f;
+        NormalXY.y *= -1.0f; // OpenGL to DX convention
+        Normal = float3(NormalXY, sqrt(saturate(1.0f - dot(NormalXY, NormalXY))));
+    }
+    else
+    {
+        Normal = Encoded.rgb * 2.0f - 1.0f;
+        Normal.y *= -1.0f; // OpenGL to DX convention
+    }
+    return normalize(Normal);
+}
 
 // Cached diffuse lighting needs no normal map or ORM texture sample.
 struct GPUMaterialDiffuseData
@@ -294,11 +345,42 @@ namespace GPUScene
         return FetchVertexByIndex(ObjectId, index);
     }
 
+    // Texture coordinates for material sampling. Raster passes use the hardware derivatives;
+    // passes that rebuild a surface (visibility buffer resolve) pass analytic gradients.
+    // Define MATERIAL_SAMPLE_EXPLICIT_ONLY in compute shaders: implicit sampling is pixel-only.
+    struct MaterialCoords
+    {
+        float2 UV;
+        float2 Ddx;
+        float2 Ddy;
+        bool   Explicit;
+    };
+
+    MaterialCoords MaterialCoordsImplicit(float2 UV)
+    {
+        MaterialCoords Result;
+        Result.UV       = UV;
+        Result.Ddx      = 0;
+        Result.Ddy      = 0;
+        Result.Explicit = false;
+        return Result;
+    }
+
+    MaterialCoords MaterialCoordsGrad(float2 UV, float2 Ddx, float2 Ddy)
+    {
+        MaterialCoords Result;
+        Result.UV       = UV;
+        Result.Ddx      = Ddx;
+        Result.Ddy      = Ddy;
+        Result.Explicit = true;
+        return Result;
+    }
+
     float4 SampleTextureWithDefault(int TextureId, float2 UV, float4 Default)
     {
         if (TextureId != -1)
         {
-#if defined(MISS_SHADER) || defined(ANYHIT_SHADER) || defined(CLOSEST_HIT_SHADER) || defined(RAYGEN_SHADER)
+#if defined(MISS_SHADER) || defined(ANYHIT_SHADER) || defined(CLOSEST_HIT_SHADER) || defined(RAYGEN_SHADER) || defined(MATERIAL_SAMPLE_EXPLICIT_ONLY)
 			return Textures[NonUniformResourceIndex(TextureId)].SampleLevel(GPUSceneSampler, UV, 0);
 #else
             return Textures[NonUniformResourceIndex(TextureId)].Sample(GPUSceneSampler, UV);
@@ -309,6 +391,16 @@ namespace GPUScene
         {
             return Default;
         }
+    }
+
+    float4 SampleTextureWithDefault(int TextureId, MaterialCoords Coords, float4 Default)
+    {
+        if (TextureId != -1 && Coords.Explicit)
+        {
+            return Textures[NonUniformResourceIndex(TextureId)].SampleGrad(GPUSceneSampler, Coords.UV, Coords.Ddx, Coords.Ddy);
+        }
+
+        return SampleTextureWithDefault(TextureId, Coords.UV, Default);
     }
 	
     GPUMaterialDiffuseData SampleDiffuseMaterial(uint MaterialId, float2 UV)
@@ -332,40 +424,77 @@ namespace GPUScene
     }
 
     // Reuse an albedo sample when a raster pass has already tested its alpha.
-    GPUMaterialSampledData SampleMaterial(GPUSceneMaterialCompact Material, float2 UV, float4 AlbedoSample)
+    GPUMaterialSampledData SampleMaterial(GPUSceneMaterialCompact Material, MaterialCoords UV, float4 AlbedoSample)
     {
         GPUMaterialSampledData Result;
         Result.Albedo   = AlbedoSample.rgb * Material.AlbedoFactor.rgb;
         Result.Alpha    = AlbedoSample.a * Material.AlbedoFactor.a;
         Result.Emissive = SampleTextureWithDefault(Material.EmissiveId, UV, float4(1, 1, 1, 1)).rgb * Material.EmissiveFactor.rgb;
 
-        float4 EncodedNormal = SampleTextureWithDefault(Material.NormalId, UV, float4(0.5, 0.5, 1, 0));
-
-        if ((Material.Flags & GPUMATERIAL_FLAG_NORMAL_RG) != 0)
-        {
-            float2 NormalXY = EncodedNormal.rg * 2.0f - 1.0f;
-            NormalXY.y *= -1.0f; // OpenGL to DX convention
-            float NormalZ = sqrt(saturate(1.0f - dot(NormalXY, NormalXY)));
-            Result.Normal = normalize(float3(NormalXY, NormalZ));
-        }
-        else
-        {
-            Result.Normal = normalize(EncodedNormal.rgb * 2.0f - 1.0f);
-            Result.Normal.y *= -1.0f; // OpenGL to DX convention
-        }
+        Result.Normal = DecodeMaterialNormal(SampleTextureWithDefault(Material.NormalId, UV, float4(0.5, 0.5, 1, 0)), (Material.Flags & GPUMATERIAL_FLAG_NORMAL_RG) != 0);
 
         float3 ORM = SampleTextureWithDefault(Material.OrmId, UV, float4(1, Material.Roughness, Material.Metallic, 1)).rgb;
 
-        Result.Occlusion   = ORM.r;
+        Result.Occlusion   = lerp(1.0, ORM.r, Material.OcclusionStrength);
         Result.Roughness   = ORM.g;
         Result.Metallic    = ORM.b;
-        Result.ShadingMode = Material.ShadingMode;
-        Result.AlphaCutoff = Material.AlphaCutoff;
+        Result.ShadingMode   = Material.ShadingMode;
+        Result.AlphaCutoff   = Material.AlphaCutoff;
+        Result.Flags         = Material.Flags;
 
+        // Layers: textures are only sampled for layers that are present
+        MaterialLayers Layers    = DefaultMaterialLayers();
+        Layers.Retroreflectivity = Material.Retroreflectivity;
+
+        [branch] if (Material.CoatWeight > 0)
+        {
+            Layers.CoatWeight    = Material.CoatWeight;
+            Layers.CoatRoughness = Material.CoatRoughness;
+            Layers.CoatColour    = Material.CoatColour;
+            Layers.CoatNormal    = DecodeMaterialNormal(SampleTextureWithDefault(Material.CoatNormalId, UV, float4(0.5, 0.5, 1, 0)), (Material.Flags & GPUMATERIAL_FLAG_COAT_NORMAL_RG) != 0);
+        }
+
+        // KHR_materials_anisotropy: RG direction, B strength; the rotation turns the direction
+        [branch] if (Material.Anisotropy > 0)
+        {
+            const float3 Aniso    = SampleTextureWithDefault(Material.AnisotropyId, UV, float4(1, 0.5, 1, 1)).rgb;
+            const float2 Dir      = Aniso.rg * 2.0 - 1.0;
+            float Sin, Cos;
+            sincos(Material.AnisotropyRotation, Sin, Cos);
+            const float2 Rotated  = float2(Cos * Dir.x - Sin * Dir.y, Sin * Dir.x + Cos * Dir.y);
+            Layers.Anisotropy          = Material.Anisotropy * Aniso.b;
+            Layers.AnisotropyDirection = dot(Rotated, Rotated) > 1e-6 ? normalize(Rotated) : float2(1, 0);
+            Layers.AnisotropyDirection.y *= -1.0f; // bitangent flipped like the normal map, OpenGL to DX
+        }
+
+        [branch] if (Material.Transmission > 0)
+        {
+            Layers.Transmission       = Material.Transmission;
+            Layers.TransmissionColour = Material.TransmissionColour * SampleTextureWithDefault(Material.TransmissionColourId, UV, float4(1, 1, 1, 1)).rgb;
+        }
+
+        // KHR_materials_iridescence: thickness texture in G
+        [branch] if (Material.ThinFilmWeight > 0)
+        {
+            Layers.ThinFilmWeight    = Material.ThinFilmWeight;
+            Layers.ThinFilmIOR       = Material.ThinFilmIOR;
+            Layers.ThinFilmThickness = lerp(Material.ThinFilmThicknessMin, Material.ThinFilmThicknessMax, SampleTextureWithDefault(Material.ThinFilmId, UV, float4(1, 1, 1, 1)).g);
+        }
+
+        Layers.GlintWeight    = Material.GlintWeight;
+        Layers.GlintDensity   = Material.GlintDensity;
+        Layers.GlintRoughness = Material.GlintRoughness;
+
+        Result.Layers = Layers;
         return Result;
     }
 
-    GPUMaterialSampledData SampleMaterial(uint MaterialId, float2 UV)
+    GPUMaterialSampledData SampleMaterial(GPUSceneMaterialCompact Material, float2 UV, float4 AlbedoSample)
+    {
+        return SampleMaterial(Material, MaterialCoordsImplicit(UV), AlbedoSample);
+    }
+
+    GPUMaterialSampledData SampleMaterial(uint MaterialId, MaterialCoords UV)
     {
         if (MaterialId != -1)
         {
@@ -383,10 +512,17 @@ namespace GPUScene
         Result.Roughness   = 1;
         Result.Metallic    = 0;
         Result.Alpha       = 1;
-        Result.ShadingMode = MATERIAL_SHADING_OPAQUE;
-        Result.AlphaCutoff = 0.5;
+        Result.ShadingMode   = MATERIAL_SHADING_OPAQUE;
+        Result.AlphaCutoff   = 0.5;
+        Result.Flags         = 0;
+        Result.Layers        = DefaultMaterialLayers();
 
         return Result;
+    }
+
+    GPUMaterialSampledData SampleMaterial(uint MaterialId, float2 UV)
+    {
+        return SampleMaterial(MaterialId, MaterialCoordsImplicit(UV));
     }
 
     float SampleMaterialAlpha(GPUSceneMaterialCompact Material, float2 UV)

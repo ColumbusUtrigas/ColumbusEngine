@@ -1,0 +1,73 @@
+#pragma pack_matrix(row_major)
+
+// Thin GBuffer: what the passes before shading read per pixel and across neighbourhoods (ray
+// traced shadows, reflections, GI and their denoisers, TAA). Everything else the shading pass
+// rebuilds from the visibility buffer itself.
+//   Normal    RG16F  shading normal of the reflection lobe
+//   Roughness R8     roughness of the reflection lobe, see GetReflectionLobe
+//   Velocity  RGBA16F, see VisBufferVelocity
+//   GeometricNormal RG16F face normal, for RTGI (GEOMETRIC_NORMALS)
+
+#define MATERIAL_SAMPLE_EXPLICIT_ONLY 1
+
+#include "GPUScene.hlsli"
+#include "Common.hlsli"
+#include "BRDF.hlsli"
+#include "SH.hlsli"
+#include "Lightmaps/LightmapSH.hlsli"
+#include "VisibilityBuffer.hlsli"
+
+[[vk::push_constant]]
+struct _Params
+{
+    uint2 Size;
+} Parameters;
+
+[[vk::binding(0, 2)]] Texture2D<uint2> VisBuffer;
+[[vk::binding(1, 2)]] [[vk::image_format("rg16f")]]   RWTexture2D<float2> OutNormal;
+[[vk::binding(2, 2)]] [[vk::image_format("r8")]]      RWTexture2D<float>  OutRoughness;
+[[vk::binding(3, 2)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> OutVelocity;
+#if GEOMETRIC_NORMALS
+[[vk::binding(4, 2)]] [[vk::image_format("rg16f")]]   RWTexture2D<float2> OutGeometricNormal;
+#endif
+
+[numthreads(8, 8, 1)]
+void main(uint3 DispatchId : SV_DispatchThreadID)
+{
+    const uint2 Pixel = DispatchId.xy;
+    if (any(Pixel >= Parameters.Size))
+    {
+        return;
+    }
+
+    const uint2 Ids = VisBuffer[Pixel];
+    if (Ids.x == VISBUFFER_EMPTY)
+    {
+        OutNormal[Pixel]    = 0;
+        OutRoughness[Pixel] = 1; // not glossy: the FFX reflection denoiser passes test roughness, not depth
+                                 // (sky pixels read as mirrors used stale reproject outputs and fed NaNs into the history)
+        OutVelocity[Pixel]  = 0;
+#if GEOMETRIC_NORMALS
+        OutGeometricNormal[Pixel] = 0;
+#endif
+        return;
+    }
+
+    VisBufferSurface             Surface  = LoadVisBufferSurface(Ids, Pixel, float2(Parameters.Size));
+    const GPUMaterialSampledData Material = GPUScene::SampleMaterial(Surface.MaterialId, Surface.Uv1);
+
+    BRDFData BRDF  = (BRDFData)0;
+    BRDF.V         = normalize(GPUScene::GPUSceneScene[0].CameraCur.CameraPosition.xyz - Surface.Position);
+    BRDF.N         = VisBufferShadingNormal(Surface, Material.Normal, Material.Flags, BRDF.V);
+    BRDF.Roughness = Material.Roughness;
+    SetBRDFLayers(BRDF, Material.Layers, VisBufferTBN(Surface));
+
+    // the reflection lobe's normal: the coat's, or bent by anisotropy, see GetReflectionLobe
+    const BRDFData Lobe = GetReflectionLobe(BRDF);
+    OutNormal[Pixel]    = NormalEncode(Lobe.N);
+    OutRoughness[Pixel] = Lobe.Roughness;
+    OutVelocity[Pixel]  = VisBufferVelocity(Surface);
+#if GEOMETRIC_NORMALS
+    OutGeometricNormal[Pixel] = NormalEncode(Surface.FaceNormal);
+#endif
+}

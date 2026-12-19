@@ -40,7 +40,11 @@ namespace Columbus
 		"Tiled Lights",
 		"Lightmap Density",
 		"Lightmap Diffuse",
+		"Material AO",
+		"Shading Tiles",
 	};
+	static_assert(std::size(GVisualisationModes) == (size_t)EDeferredRenderVisualisationMode::ShadingTiles + 1,
+		"GVisualisationModes must name every EDeferredRenderVisualisationMode, in order");
 
 	static const char* const GGlobalIlluminationModes[] = { "None", "RTGI", "Irradiance Volumes" };
 

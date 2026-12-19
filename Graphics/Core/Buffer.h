@@ -48,6 +48,7 @@ namespace Columbus
 		uint32 MiscFlags = 0;
 		uint32 StructureByteStride = 0;
 		bool UsedInAccelerationStructure = false;
+		bool UsedAsIndexBuffer = false; // also bindable with vkCmdBindIndexBuffer
 		bool HostVisible = false; // TODO: should this be separated into a buffer type?
 
 		BufferDesc() {}

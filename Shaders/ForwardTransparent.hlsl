@@ -32,7 +32,7 @@ VS_TO_PS VSMain(uint VertexId : SV_VertexID)
     VS_TO_PS Out;
 
     GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[Parameters.ObjectId];
-    GPUScene::Vertex Vertex = GPUScene::FetchVertex(Parameters.ObjectId, VertexId);
+    GPUScene::Vertex Vertex = GPUScene::FetchVertexByIndex(Parameters.ObjectId, VertexId); // indexed draw
 
     float3x3 NormalMatrix = (float3x3) 0;
     NormalMatrix[0] = Mesh.NormalMatrix[0].xyz;
@@ -191,22 +191,17 @@ float4 PSMain(VS_TO_PS In) : SV_Target
     float3x3 TBN = float3x3(normalize(In.Tangent), normalize(In.Bitangent), normalize(In.Normal));
     float3 Normal = normalize(mul(Material.Normal, TBN));
 
-    BRDFData BRDF;
+    BRDFData BRDF = (BRDFData)0;
     BRDF.N = Normal;
     BRDF.V = -normalize(In.WorldPos - GPUScene::GPUSceneScene[0].CameraCur.CameraPosition.xyz);
     BRDF.Albedo = Material.Albedo;
     BRDF.Roughness = Material.Roughness;
     BRDF.Metallic = Material.Metallic;
+    SetBRDFLayers(BRDF, Material.Layers, TBN);
 
+    float3 DiffuseScale;
     float3 Lighting = EvaluateUnshadowedDirectLighting(BRDF, In.WorldPos);
-    Lighting += ApplyReflectionCaptures(
-        0.0.xxx,
-        In.WorldPos,
-        BRDF.N,
-        BRDF.V,
-        BRDFF0(BRDF),
-        BRDF.Roughness,
-        false);
+    Lighting += ApplyReflectionCapturesToSurface(0.0.xxx, In.WorldPos, BRDF, false, DiffuseScale) * SpecularOcclusion(saturate(dot(BRDF.N, BRDF.V)), Material.Occlusion, BRDF.Roughness);
     Lighting += Material.Emissive;
 
     if (Material.ShadingMode == MATERIAL_SHADING_REFRACTIVE)

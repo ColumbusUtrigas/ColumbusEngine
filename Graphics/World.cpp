@@ -36,7 +36,7 @@ IMPLEMENT_CPU_PROFILING_COUNTER("Transforms Update", "SceneCPU", CpuCounter_Scen
 namespace Columbus
 {
 
-	Buffer* CreateMeshBuffer(SPtr<DeviceVulkan> device, size_t size, bool usedInAS, const void* data);
+	Buffer* CreateMeshBuffer(SPtr<DeviceVulkan> device, size_t size, bool usedInAS, const void* data, bool indexBuffer = false);
 	struct HMeshMorphVertexDelta
 	{
 		Vector3 Position;
@@ -1150,7 +1150,7 @@ namespace Columbus
 			GPUMesh.Normals = CreateMeshBuffer(Device, sizeof(Vector3) * CPUMesh.Normals.size(), true, CPUMesh.Normals.data());
 			GPUMesh.Tangents = CreateMeshBuffer(Device, sizeof(Vector4) * CPUMesh.Tangents.size(), true, CPUMesh.Tangents.data());
 			GPUMesh.UV1 = CreateMeshBuffer(Device, sizeof(Vector2) * CPUMesh.UV1.size(), true, CPUMesh.UV1.data());
-			GPUMesh.Indices = CreateMeshBuffer(Device, sizeof(u32) * CPUMesh.Indices.size(), true, CPUMesh.Indices.data());
+			GPUMesh.Indices = CreateMeshBuffer(Device, sizeof(u32) * CPUMesh.Indices.size(), true, CPUMesh.Indices.data(), true);
 
 			if (!CPUMesh.UV2.empty())
 				GPUMesh.UV2 = CreateMeshBuffer(Device, sizeof(Vector2) * CPUMesh.UV2.size(), true, CPUMesh.UV2.data());
@@ -1595,12 +1595,13 @@ namespace Columbus
 		SceneGPU = nullptr;
 	}
 
-	Buffer* CreateMeshBuffer(SPtr<DeviceVulkan> device, size_t size, bool usedInAS, const void* data)
+	Buffer* CreateMeshBuffer(SPtr<DeviceVulkan> device, size_t size, bool usedInAS, const void* data, bool indexBuffer)
 	{
 		BufferDesc desc;
 		desc.BindFlags = BufferType::UAV;
 		desc.Size = size;
 		desc.UsedInAccelerationStructure = usedInAS;
+		desc.UsedAsIndexBuffer = indexBuffer;
 		Buffer* result = device->CreateBuffer(desc, data);
 		AddProfilingMemory(MemoryCounter_SceneMeshes, result->GetSize());
 		return result;
@@ -2046,6 +2047,10 @@ namespace Columbus
 		{
 			GL.Flags = GL.Flags | ELightFlags::RayTracedShadow;
 		}
+		if (ContactShadows)
+		{
+			GL.Flags = GL.Flags | ELightFlags::ContactShadow;
+		}
 		if (BakeMode == ELightBakeMode::Mixed)
 		{
 			GL.Flags = GL.Flags | ELightFlags::BakeMixed;
@@ -2065,6 +2070,7 @@ namespace Columbus
 		GL.ShadowSplitLambda  = Math::Clamp(ShadowSplitLambda, 0.0f, 1.0f);
 		GL.ShadowCascadeBlend = Math::Clamp(ShadowCascadeBlend, 0.0f, 0.5f);
 		GL.ShadowConeAngle    = Math::Clamp(ShadowConeAngle, 1.0f, 175.0f);
+		GL.ContactShadowLength = Math::Clamp(ContactShadowLength, 0.0f, 100.0f);
 
 		switch (Type)
 		{
@@ -2706,6 +2712,32 @@ CREFLECT_STRUCT_BEGIN(Material, "")
 	CREFLECT_STRUCT_FIELD_ASSETREF(Texture2, Emissive, "")
 	CREFLECT_STRUCT_FIELD(float, Roughness, "SliderMin(0.0) SliderMax(1.0)")
 	CREFLECT_STRUCT_FIELD(float, Metallic, "SliderMin(0.0) SliderMax(1.0)")
+	CREFLECT_STRUCT_FIELD(float, OcclusionStrength, "SliderMin(0.0) SliderMax(1.0) Tooltip(How much the Orm red channel darkens indirect light; 0 when it holds no occlusion)")
+	CREFLECT_STRUCT_FIELD(bool,  TwoSided, "Tooltip(Draw back faces too, lit with flipped normals: leaves, cloth, paper)")
+
+	CREFLECT_STRUCT_FIELD(float,   CoatWeight,        "SliderMin(0.0) SliderMax(1.0)")
+	CREFLECT_STRUCT_FIELD(float,   CoatRoughness,     "SliderMin(0.0) SliderMax(1.0)")
+	CREFLECT_STRUCT_FIELD(Vector3, CoatColour,        "Colour Tooltip(Tints everything seen through the coat)")
+	CREFLECT_STRUCT_FIELD_ASSETREF(Texture2, CoatNormal, "")
+	CREFLECT_STRUCT_FIELD(float,   Retroreflectivity, "SliderMin(0.0) SliderMax(1.0)")
+
+	CREFLECT_STRUCT_FIELD(float, Anisotropy,         "SliderMin(0.0) SliderMax(1.0) Tooltip(Brushed metal: stretches the highlight along the tangent)")
+	CREFLECT_STRUCT_FIELD(float, AnisotropyRotation, "SliderMin(-3.14159) SliderMax(3.14159) Tooltip(Radians, rotates the brushing direction from the tangent)")
+	CREFLECT_STRUCT_FIELD_ASSETREF(Texture2, AnisotropyTexture, "")
+
+	CREFLECT_STRUCT_FIELD(float,   Transmission,       "SliderMin(0.0) SliderMax(1.0) Tooltip(Thin diffuse transmission: leaves and paper lit from behind)")
+	CREFLECT_STRUCT_FIELD(Vector3, TransmissionColour, "Colour")
+	CREFLECT_STRUCT_FIELD_ASSETREF(Texture2, TransmissionColourTexture, "")
+
+	CREFLECT_STRUCT_FIELD(float, ThinFilmWeight,       "SliderMin(0.0) SliderMax(1.0) Tooltip(Thin film iridescence over the base)")
+	CREFLECT_STRUCT_FIELD(float, ThinFilmIOR,          "SliderMin(1.0) SliderMax(2.5)")
+	CREFLECT_STRUCT_FIELD(float, ThinFilmThicknessMin, "SliderMin(0.0) SliderMax(1500.0) Tooltip(Nanometres)")
+	CREFLECT_STRUCT_FIELD(float, ThinFilmThicknessMax, "SliderMin(0.0) SliderMax(1500.0) Tooltip(Nanometres)")
+	CREFLECT_STRUCT_FIELD_ASSETREF(Texture2, ThinFilmTexture, "")
+
+	CREFLECT_STRUCT_FIELD(float, GlintWeight,    "SliderMin(0.0) SliderMax(1.0) Tooltip(Sparkling flakes in the base specular)")
+	CREFLECT_STRUCT_FIELD(float, GlintDensity,   "SliderMin(5.0) SliderMax(40.0) Tooltip(Log of flakes per unit UV area)")
+	CREFLECT_STRUCT_FIELD(float, GlintRoughness, "SliderMin(0.001) SliderMax(0.2) Tooltip(Spread of one flake's reflection: lower is sparser and brighter)")
 CREFLECT_STRUCT_END()
 
 CREFLECT_ENUM_BEGIN(MaterialShadingMode, "")
@@ -2818,6 +2850,8 @@ CREFLECT_STRUCT_BEGIN(ALight, "")
 	CREFLECT_STRUCT_FIELD(float, ShadowSplitLambda,  "")
 	CREFLECT_STRUCT_FIELD(float, ShadowCascadeBlend, "")
 	CREFLECT_STRUCT_FIELD(float, ShadowConeAngle,    "")
+	CREFLECT_STRUCT_FIELD(bool,  ContactShadows,      "")
+	CREFLECT_STRUCT_FIELD(float, ContactShadowLength, "")
 
 	CREFLECT_STRUCT_FIELD(bool, AffectVolumetricFog, "")
 	CREFLECT_STRUCT_FIELD(float, VolumetricIntensity, "")

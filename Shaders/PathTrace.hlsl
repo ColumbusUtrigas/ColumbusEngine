@@ -1,5 +1,7 @@
 #pragma pack_matrix(row_major)
 
+#include "MaterialLayers.hlsli"
+
 struct RayPayload
 {
 	float3 Colour;
@@ -12,10 +14,15 @@ struct RayPayload
 	float  Alpha;
 	int    ShadingMode;
 	float  AlphaCutoff;
+	MaterialLayers Layers; // see SetBRDFLayers
+	float3 Tangent;        // surface frame the layers are in, flipped with the normal
+	float3 Bitangent;
+	float3 VertexNormal;
 };
 
 #define PAYLOAD_HAS_GEOMETRIC_NORMAL 1
 #define PAYLOAD_HAS_ALPHA_MASK 1
+#define PAYLOAD_HAS_LAYERS 1
 
 #include "GPUScene.hlsli"
 #include "RayTracingShadowVisibility.hlsli"

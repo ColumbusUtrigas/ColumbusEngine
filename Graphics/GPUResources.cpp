@@ -1,5 +1,6 @@
 #include "GPUResources.h"
 #include "Core/Assert.h"
+#include "Math/MathUtil.h"
 #include "System/Log.h"
 
 #include <algorithm>
@@ -172,11 +173,27 @@ namespace Columbus
 			return Texture != nullptr ? Slot(Texture->GPU) : InvalidSlot;
 		};
 
-		int Flags = 0;
-		if (const Texture2* Normal = Mat.Normal.Get(); Normal != nullptr && Normal->GetDesc().Format == TextureFormat::BC5)
+		const auto IsBC5 = [](const AssetRef<Texture2>& Ref)
 		{
-			Flags |= GPUMATERIAL_FLAG_NORMAL_RG;
-		}
+			const Texture2* Texture = Ref.Get();
+			return Texture != nullptr && Texture->GetDesc().Format == TextureFormat::BC5;
+		};
+
+		const auto Saturate = [](float Value) { return Math::Clamp(Value, 0.0f, 1.0f); };
+		const auto SaturateColour = [](const Vector3& Value)
+		{
+			return Vector3(Math::Clamp(Value.X, 0.0f, 1.0f), Math::Clamp(Value.Y, 0.0f, 1.0f), Math::Clamp(Value.Z, 0.0f, 1.0f));
+		};
+
+		int Flags = 0;
+		if (IsBC5(Mat.Normal))     Flags |= GPUMATERIAL_FLAG_NORMAL_RG;
+		if (IsBC5(Mat.CoatNormal)) Flags |= GPUMATERIAL_FLAG_COAT_NORMAL_RG;
+		if (Mat.TwoSided)          Flags |= GPUMATERIAL_FLAG_TWO_SIDED;
+		if (Mat.Transmission > 0)  Flags |= GPUMATERIAL_FLAG_TRANSMISSION;
+		if (Mat.CoatWeight > 0 || Mat.ThinFilmWeight > 0 || Mat.Anisotropy > 0) Flags |= GPUMATERIAL_FLAG_LAYERS;
+		if (Mat.GlintWeight > 0 || Mat.Retroreflectivity > 0)                    Flags |= GPUMATERIAL_FLAG_GLINTS_RETRO;
+
+		const float ThinFilmMin = Math::Max(Mat.ThinFilmThicknessMin, 0.0f);
 
 		return GPUMaterialCompact{
 			.AlbedoFactor   = Mat.AlbedoFactor,
@@ -190,6 +207,27 @@ namespace Columbus
 			.Flags          = Flags,
 			.ShadingMode    = (int)Mat.ShadingMode,
 			.AlphaCutoff    = Mat.AlphaCutoff,
+			.CoatWeight        = Math::Clamp(Mat.CoatWeight, 0.0f, 1.0f),
+			.CoatRoughness     = Math::Clamp(Mat.CoatRoughness, 0.0f, 1.0f),
+			.Retroreflectivity = Math::Clamp(Mat.Retroreflectivity, 0.0f, 1.0f),
+			.CoatColour           = SaturateColour(Mat.CoatColour),
+			.OcclusionStrength    = Saturate(Mat.OcclusionStrength),
+			.TransmissionColour   = SaturateColour(Mat.TransmissionColour),
+			.Transmission         = Saturate(Mat.Transmission),
+			.Anisotropy           = Saturate(Mat.Anisotropy),
+			.AnisotropyRotation   = Mat.AnisotropyRotation,
+			.ThinFilmWeight       = Saturate(Mat.ThinFilmWeight),
+			.ThinFilmIOR          = Math::Max(Mat.ThinFilmIOR, 1.0f),
+			.ThinFilmThicknessMin = ThinFilmMin,
+			.ThinFilmThicknessMax = Math::Max(Mat.ThinFilmThicknessMax, ThinFilmMin),
+			.GlintWeight          = Saturate(Mat.GlintWeight),
+			.GlintDensity         = Math::Clamp(Mat.GlintDensity, 0.0f, 50.0f),
+			.GlintRoughness       = Math::Clamp(Mat.GlintRoughness, 0.0001f, 1.0f),
+			.AnisotropyId         = TextureSlot(Mat.AnisotropyTexture),
+			.TransmissionColourId = TextureSlot(Mat.TransmissionColourTexture),
+			.ThinFilmId           = TextureSlot(Mat.ThinFilmTexture),
+			.CoatNormalId         = TextureSlot(Mat.CoatNormal),
+			._Pad                 = {},
 		};
 	}
 

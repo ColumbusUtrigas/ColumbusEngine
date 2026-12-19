@@ -10,6 +10,12 @@
 // https://graphicrants.blogspot.com/2013/08/specular-brdf-reference.html
 // https://computergraphics.stackexchange.com/questions/4979/what-is-importance-sampling
 
+#include "MaterialLayers.hlsli"
+
+static const float COAT_F0  = 0.04f; // IOR 1.5
+static const float COAT_IOR = 1.5f;
+
+// Zero-initialise ((BRDFData)0) and fill what is known: zeroed layers are absent.
 struct BRDFData
 {
 	float3 N; // normal
@@ -19,7 +25,162 @@ struct BRDFData
 	float3 Albedo;
 	float  Roughness;
 	float  Metallic;
+
+	// Layers, OpenPBR style: each has a weight, any combination is valid, 0 is absent.
+	// See MaterialLayers and Material in Material.h.
+	float  CoatWeight;        // dielectric coat over the base
+	float  CoatRoughness;
+	float3 CoatColour;        // tints what is seen through the coat
+	float3 CoatN;             // the coat's own normal
+
+	float  Retroreflectivity; // blend of the base specular towards its retroreflected (MRM) form
+
+	float  Anisotropy;        // base specular, rougher along T (KHR_materials_anisotropy)
+	float3 T;                 // anisotropy direction, orthogonal to N
+	float3 B;
+
+	float  Transmission;      // thin diffuse transmission, lit from behind
+	float3 TransmissionColour;
+
+	float  ThinFilmWeight;    // thin film interference over the base specular
+	float  ThinFilmThickness; // nm
+	float  ThinFilmIOR;
+	float3 ThinFilmFresnelNV; // the film's reflectance at N.V, shared by every light, see PrecomputeThinFilm; negative until then
+
+	// Glints replace the base specular distribution where the pixel footprint is known,
+	// see SetBRDFGlintFootprint; without one (ray tracing) the smooth distribution stays.
+	float  GlintWeight;
+	float  GlintDensity;
+	float  GlintRoughness;
+	float2 GlintUV;
+	float2 GlintUVDx;
+	float2 GlintUVDy;
 };
+
+// Moves the material's layers to world space. N must already be the shading normal; TBN is the
+// interpolated surface frame (tangent, bitangent, geometry normal) the material's tangent-space
+// directions are in.
+void SetBRDFLayers(inout BRDFData Data, MaterialLayers Layers, float3x3 TBN)
+{
+	Data.CoatWeight        = Layers.CoatWeight;
+	Data.CoatRoughness     = Layers.CoatRoughness;
+	Data.CoatColour        = Layers.CoatColour;
+	Data.CoatN             = Data.N;
+	if (Layers.CoatWeight > 0.0f)
+	{
+		Data.CoatN = normalize(mul(Layers.CoatNormal, TBN));
+	}
+
+	Data.Retroreflectivity = Layers.Retroreflectivity;
+
+	// tangent frame around the shading normal, turned to the anisotropy direction
+	const float3 Direction = mul(float3(Layers.AnisotropyDirection, 0), TBN);
+	const float3 T         = Direction - Data.N * dot(Data.N, Direction);
+	Data.T          = dot(T, T) > 1e-8f ? normalize(T) : ComputeTangentsFromVector(Data.N)[0];
+	Data.B          = cross(Data.N, Data.T);
+	Data.Anisotropy = Layers.Anisotropy;
+
+	Data.Transmission       = Layers.Transmission;
+	Data.TransmissionColour = Layers.TransmissionColour;
+
+	Data.ThinFilmWeight    = Layers.ThinFilmWeight;
+	Data.ThinFilmThickness = Layers.ThinFilmThickness;
+	Data.ThinFilmIOR       = Layers.ThinFilmIOR;
+	Data.ThinFilmFresnelNV = -1.0f;
+
+	Data.GlintWeight    = Layers.GlintWeight;
+	Data.GlintDensity   = Layers.GlintDensity;
+	Data.GlintRoughness = Layers.GlintRoughness;
+	Data.GlintUV        = 0;
+	Data.GlintUVDx      = 0;
+	Data.GlintUVDy      = 0;
+
+	// Shading tiers compile the features a tile has none of out of the shading pass: with their
+	// weights constant 0 the compiler drops their code and registers, see ShadingPass.hlsl
+#if BRDF_NO_LAYERS
+	Data.CoatWeight     = 0.0f;
+	Data.ThinFilmWeight = 0.0f;
+	Data.Anisotropy     = 0.0f;
+#endif
+#if BRDF_NO_GLINTS_RETRO
+	Data.GlintWeight       = 0.0f;
+	Data.Retroreflectivity = 0.0f;
+#endif
+}
+
+// Material UV and its screen-space gradients: lets glints count the flakes under the pixel
+void SetBRDFGlintFootprint(inout BRDFData Data, float2 UV, float2 Ddx, float2 Ddy)
+{
+	Data.GlintUV   = UV;
+	Data.GlintUVDx = Ddx;
+	Data.GlintUVDy = Ddy;
+}
+
+bool HasCoat(BRDFData Data)
+{
+	return Data.CoatWeight > 0.0f;
+}
+
+bool HasGlints(BRDFData Data)
+{
+	return Data.GlintWeight > 0.0f && (any(Data.GlintUVDx != 0.0f) || any(Data.GlintUVDy != 0.0f));
+}
+
+// What the coat leaves of the light passing through it, both ways
+float3 CoatTint(BRDFData Data)
+{
+	return lerp(1.0f.xxx, Data.CoatColour, Data.CoatWeight);
+}
+
+// The normal an isotropic lobe reflects about to stand in for the anisotropic one: bent towards
+// the brushing so reflections stretch along it (glTF sample viewer, after Revie 2011).
+float3 AnisotropicBentNormal(BRDFData Data)
+{
+	if (Data.Anisotropy <= 0.0f)
+	{
+		return Data.N;
+	}
+
+	const float3 Tangent    = cross(Data.B, Data.V);
+	const float3 Normal     = cross(Tangent, Data.B);
+	const float  Bend       = 1.0f - Data.Anisotropy * (1.0f - saturate(Data.Roughness));
+	const float  Bend2      = Bend * Bend;
+	return normalize(lerp(Normal, Data.N, Bend2 * Bend2));
+}
+
+// The single lobe that ray traced reflections trace and denoise: the coat when there is one
+// (the base then reflects from captures only), the base specular otherwise. Anisotropy is
+// approximated by an isotropic lobe about the bent normal.
+BRDFData GetReflectionLobe(BRDFData Data)
+{
+	if (HasCoat(Data))
+	{
+		Data.N         = Data.CoatN;
+		Data.Roughness = Data.CoatRoughness;
+		Data.Metallic  = 0.0f;
+		Data.Albedo    = 0.0f; // F0 = COAT_F0
+	}
+	else
+	{
+		Data.N = AnisotropicBentNormal(Data);
+	}
+
+	Data.CoatWeight        = 0.0f;
+	Data.Retroreflectivity = 0.0f;
+	Data.Anisotropy        = 0.0f;
+	Data.Transmission      = 0.0f;
+	Data.ThinFilmWeight    = 0.0f;
+	Data.GlintWeight       = 0.0f;
+	return Data;
+}
+
+// The Minimal Retroreflective Microfacet model (Portsmouth, Raab, Belcour, Liu, JCGT 2026):
+// any microfacet BRDF becomes retroreflective by evaluating it with the view direction mirrored
+// about the normal. N.V' = N.V, so albedo, the split-sum LUT and pdfs carry over unchanged.
+float3 RetroreflectedView(float3 N, float3 V)
+{
+	return 2.0f * dot(N, V) * N - V;
+}
 
 struct BRDFSample
 {
@@ -382,6 +543,13 @@ float GeometryGGX(float a, float ndotl, float ndotv)
 	return 0.5f / max(gv + gl, 0.001f);
 }
 
+// Specular occlusion from material AO (Lagarde and de Rousiers 2014, Moving Frostbite to PBR):
+// a cavity hides less of a sharp lobe seen head-on than of a rough one seen at grazing angles.
+float SpecularOcclusion(float NdotV, float AO, float Roughness)
+{
+	return saturate(pow(NdotV + AO, exp2(-16.0 * Roughness - 1.0)) - 1.0 + AO);
+}
+
 float3 BRDFF0(BRDFData Data)
 {
     return lerp(float3(0.04, 0.04, 0.04), Data.Albedo, Data.Metallic);
@@ -392,23 +560,272 @@ float3 FresnelSchlick(float CosTheta, float3 F0)
     return F0 + (1.0.xxx - F0) * pow(1.0 - saturate(CosTheta), 5.0);
 }
 
-float3 EvaluateSpecularBRDF(BRDFData Data)
-{
-	float3 H = normalize(Data.V + Data.L);
+///////////////////////////////////////////////////////////////////////////////
+// Thin film interference (Belcour and Barla 2017, A Practical Extension to Microfacet Theory for
+// the Modeling of Varying Iridescence), as in KHR_materials_iridescence and its sample viewer.
 
-	float NdotV = saturate(dot(Data.N, Data.V));
-	float NdotL = saturate(dot(Data.N, Data.L));
-	float VdotH = saturate(dot(Data.V, H));
+float3 ThinFilmIorToFresnel0(float3 TransmittedIor, float IncidentIor)
+{
+	const float3 R = (TransmittedIor - IncidentIor) / (TransmittedIor + IncidentIor);
+	return R * R;
+}
+
+float ThinFilmIorToFresnel0(float TransmittedIor, float IncidentIor)
+{
+	const float R = (TransmittedIor - IncidentIor) / (TransmittedIor + IncidentIor);
+	return R * R;
+}
+
+float3 ThinFilmFresnel0ToIor(float3 F0)
+{
+	const float3 SqrtF0 = sqrt(F0);
+	return (1.0f + SqrtF0) / (1.0f - SqrtF0);
+}
+
+// Fourier transform of the CIE 1931 colour matching functions, evaluated at an optical path
+// difference (nm) and phase shift, to linear Rec.709 (Belcour and Barla, supplemental)
+float3 ThinFilmSensitivity(float OPD, float3 Shift)
+{
+	const float  Phase = 2.0f * PI * OPD * 1.0e-9f;
+	const float3 Val   = float3(5.4856e-13f, 4.4201e-13f, 5.2481e-13f);
+	const float3 Pos   = float3(1.6810e+06f, 1.7953e+06f, 2.2084e+06f);
+	const float3 Var   = float3(4.3278e+09f, 9.3046e+09f, 6.6121e+09f);
+
+	float3 XYZ = Val * sqrt(2.0f * PI * Var) * cos(Pos * Phase + Shift) * exp(-Phase * Phase * Var);
+	XYZ.x += 9.7470e-14f * sqrt(2.0f * PI * 4.5282e+09f) * cos(2.2399e+06f * Phase + Shift.x) * exp(-4.5282e+09f * Phase * Phase);
+	XYZ /= 1.0685e-7f;
+
+	return float3(
+		 3.2404542f * XYZ.x - 1.5371385f * XYZ.y - 0.4985314f * XYZ.z,
+		-0.9692660f * XYZ.x + 1.8760108f * XYZ.y + 0.0415560f * XYZ.z,
+		 0.0556434f * XYZ.x - 0.2040259f * XYZ.y + 1.0572252f * XYZ.z);
+}
+
+// Reflectance of a film of FilmIor and Thickness (nm) over a base of reflectance BaseF0, seen
+// from a medium of OutsideIor at CosTheta1
+float3 ThinFilmFresnel(float OutsideIor, float FilmIor, float CosTheta1, float Thickness, float3 BaseF0)
+{
+	// the film fades out as it gets thinner than visible wavelengths can resolve
+	const float Ior = lerp(OutsideIor, FilmIor, smoothstep(0.0f, 0.03f, Thickness));
+
+	// cosine inside the film (Snell), total internal reflection reflects everything
+	const float SinTheta2Sq = (OutsideIor / Ior) * (OutsideIor / Ior) * (1.0f - CosTheta1 * CosTheta1);
+	const float CosTheta2Sq = 1.0f - SinTheta2Sq;
+	if (CosTheta2Sq < 0.0f)
+	{
+		return 1.0f.xxx;
+	}
+	const float CosTheta2 = sqrt(CosTheta2Sq);
+
+	// first interface
+	const float R0   = ThinFilmIorToFresnel0(Ior, OutsideIor);
+	const float R12  = FresnelSchlick(CosTheta1, R0.xxx).x;
+	const float T121 = 1.0f - R12;
+	const float Phi12 = Ior < OutsideIor ? PI : 0.0f;
+	const float Phi21 = PI - Phi12;
+
+	// second interface
+	const float3 BaseIor = ThinFilmFresnel0ToIor(clamp(BaseF0, 0.0f, 0.9999f));
+	const float3 R1      = ThinFilmIorToFresnel0(BaseIor, Ior);
+	const float3 R23     = FresnelSchlick(CosTheta2, R1);
+	const float3 Phi23   = float3(BaseIor.x < Ior ? PI : 0.0f, BaseIor.y < Ior ? PI : 0.0f, BaseIor.z < Ior ? PI : 0.0f);
+
+	// phase shift
+	const float  OPD = 2.0f * Ior * Thickness * CosTheta2;
+	const float3 Phi = Phi21 + Phi23;
+
+	// compound terms
+	const float3 R123 = clamp(R12 * R23, 1e-5f, 0.9999f);
+	const float3 r123 = sqrt(R123);
+	const float3 Rs   = T121 * T121 * R23 / (1.0f - R123);
+
+	// m = 0, then pairs of diracs for m > 0
+	float3 Result = R12 + Rs;
+	float3 Cm     = Rs - T121;
+	[unroll] for (int m = 1; m <= 2; m++)
+	{
+		Cm *= r123;
+		Result += Cm * 2.0f * ThinFilmSensitivity(m * OPD, m * Phi);
+	}
+
+	return max(Result, 0.0f);
+}
+
+float3 ThinFilmFresnel(BRDFData Data, float CosTheta)
+{
+	const float OutsideIor = HasCoat(Data) ? COAT_IOR : 1.0f;
+	return ThinFilmFresnel(OutsideIor, Data.ThinFilmIOR, CosTheta, Data.ThinFilmThickness, BRDFF0(Data));
+}
+
+// The film's reflectance once per pixel at N.V instead of per light at V.H, as the glTF sample
+// viewer does: the film costs the same with any number of lights. Needs N and V; without this
+// call (the path tracer) every light evaluates the film exactly.
+void PrecomputeThinFilm(inout BRDFData Data)
+{
+	[branch] if (Data.ThinFilmWeight > 0.0f)
+	{
+		Data.ThinFilmFresnelNV = ThinFilmFresnel(Data, saturate(dot(Data.N, Data.V)));
+	}
+}
+
+// Fresnel of the base specular, through the thin film when there is one
+float3 BaseSpecularFresnel(BRDFData Data, float CosTheta)
+{
+	const float3 F0 = BRDFF0(Data);
+	float3 F = FresnelSchlick(CosTheta, F0);
+
+	[branch] if (Data.ThinFilmWeight > 0.0f)
+	{
+		const float3 Film = Data.ThinFilmFresnelNV.x >= 0.0f ? Data.ThinFilmFresnelNV : ThinFilmFresnel(Data, CosTheta);
+		F = lerp(F, Film, Data.ThinFilmWeight);
+	}
+
+	return F;
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Anisotropic GGX (Burley 2012; KHR_materials_anisotropy parameterisation)
+
+// (alpha along T, alpha along B)
+float2 AnisotropicAlpha(float Roughness, float Anisotropy)
+{
+	const float R = ClampGGXRoughness(Roughness);
+	const float A = R * R;
+	return float2(lerp(A, 1.0f, Anisotropy * Anisotropy), A);
+}
+
+float DistributionGGXAnisotropic(float ToH, float BoH, float NoH, float2 Alpha)
+{
+	const float3 V  = float3(Alpha.y * ToH, Alpha.x * BoH, Alpha.x * Alpha.y * NoH);
+	const float  V2 = dot(V, V);
+	const float  W2 = Alpha.x * Alpha.y / V2;
+	return Alpha.x * Alpha.y * W2 * W2 * ONE_OVER_PI;
+}
+
+// Height-correlated Smith visibility, G / (4 N.L N.V)
+float VisibilityGGXAnisotropic(float ToV, float BoV, float ToL, float BoL, float NoV, float NoL, float2 Alpha)
+{
+	const float LambdaV = NoL * length(float3(Alpha.x * ToV, Alpha.y * BoV, NoV));
+	const float LambdaL = NoV * length(float3(Alpha.x * ToL, Alpha.y * BoL, NoL));
+	return 0.5f / max(LambdaV + LambdaL, 1e-5f);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// Glints: the shading pass defines BRDF_GLINTS and binds the noise texture, see Glints.hlsli
+
+#if BRDF_GLINTS
+#include "Glints.hlsli"
+#endif
+
+// The base specular distribution D(H), through glints where they apply
+float BaseSpecularDistribution(BRDFData Data, float3 H, float NoH)
+{
+	float D;
+	float MaxD;
+	if (Data.Anisotropy > 0.0f)
+	{
+		const float2 Alpha = AnisotropicAlpha(Data.Roughness, Data.Anisotropy);
+		D    = DistributionGGXAnisotropic(dot(Data.T, H), dot(Data.B, H), NoH, Alpha);
+		MaxD = ONE_OVER_PI / (Alpha.x * Alpha.y);
+	}
+	else
+	{
+		const float R = ClampGGXRoughness(Data.Roughness);
+		D    = DistributionGGX(Data.N, H, R);
+		MaxD = ONE_OVER_PI / (R * R * R * R);
+	}
+
+#if BRDF_GLINTS
+	[branch] if (HasGlints(Data))
+	{
+		const float3 LocalH = float3(dot(Data.T, H), dot(Data.B, H), NoH);
+		const float  Glints = SampleGlints2023NDF(LocalH, D, MaxD, Data.GlintUV, Data.GlintUVDx, Data.GlintUVDy, Data.GlintDensity, Data.GlintRoughness);
+		D = lerp(D, Glints, Data.GlintWeight);
+	}
+#endif
+
+	return D;
+}
+
+// The base GGX lobe, D * F * Vis, anisotropic and through the thin film as the surface is
+float3 EvaluateBaseSpecularLobe(BRDFData Data, float3 V, float3 L)
+{
+	const float3 H = normalize(V + L);
+
+	const float NdotV = saturate(dot(Data.N, V));
+	const float NdotL = saturate(dot(Data.N, L));
+	const float NdotH = saturate(dot(Data.N, H));
+	const float VdotH = saturate(dot(V, H));
 
 	if (NdotV <= 0.0 || NdotL <= 0.0)
 		return 0.0.xxx;
 
-	float Roughness = ClampGGXRoughness(Data.Roughness);
-	float3 F = FresnelSchlick(VdotH, BRDFF0(Data));
-	float D = DistributionGGX(Data.N, H, Roughness);
-	float Vis = GeometryGGX(Roughness * Roughness, NdotL, NdotV);
+	float Vis;
+	if (Data.Anisotropy > 0.0f)
+	{
+		const float2 Alpha = AnisotropicAlpha(Data.Roughness, Data.Anisotropy);
+		Vis = VisibilityGGXAnisotropic(dot(Data.T, V), dot(Data.B, V), dot(Data.T, L), dot(Data.B, L), NdotV, NdotL, Alpha);
+	}
+	else
+	{
+		const float R = ClampGGXRoughness(Data.Roughness);
+		Vis = GeometryGGX(R * R, NdotL, NdotV);
+	}
+
+	return BaseSpecularDistribution(Data, H, NdotH) * Vis * BaseSpecularFresnel(Data, VdotH);
+}
+
+// GGX D * F * Vis for one isotropic lobe
+float3 EvaluateGGXLobe(float3 N, float3 V, float3 L, float3 F0, float Roughness)
+{
+	float3 H = normalize(V + L);
+
+	float NdotV = saturate(dot(N, V));
+	float NdotL = saturate(dot(N, L));
+	float VdotH = saturate(dot(V, H));
+
+	if (NdotV <= 0.0 || NdotL <= 0.0)
+		return 0.0.xxx;
+
+	Roughness = ClampGGXRoughness(Roughness);
+	float3 F   = FresnelSchlick(VdotH, F0);
+	float  D   = DistributionGGX(N, H, Roughness);
+	float  Vis = GeometryGGX(Roughness * Roughness, NdotL, NdotV);
 
 	return D * F * Vis;
+}
+
+// Base specular, blended towards its retroreflective (MRM) form on retroreflective surfaces
+float3 EvaluateSpecularBRDF(BRDFData Data)
+{
+	const float3 Specular = EvaluateBaseSpecularLobe(Data, Data.V, Data.L);
+
+	if (Data.Retroreflectivity <= 0.0f)
+		return Specular;
+
+	const float3 Retro = EvaluateBaseSpecularLobe(Data, RetroreflectedView(Data.N, Data.V), Data.L);
+	return lerp(Specular, Retro, Data.Retroreflectivity);
+}
+
+// Fraction of light the coat reflects at the given cosine: what it takes away from the base
+float CoatFresnel(BRDFData Data, float CosTheta)
+{
+	if (!HasCoat(Data))
+		return 0.0f;
+
+	return FresnelSchlick(CosTheta, COAT_F0.xxx).x * Data.CoatWeight;
+}
+
+// What reaches the base through the coat, seen at CosTheta: the coat's Fresnel and its colour
+float3 CoatTransmittance(BRDFData Data, float CosTheta)
+{
+	return (1.0f - CoatFresnel(Data, CosTheta)) * CoatTint(Data);
+}
+
+// Thin diffuse transmission (KHR_materials_diffuse_transmission): Lambertian, from behind
+float3 EvaluateTransmissionBTDF(BRDFData Data)
+{
+	return Data.TransmissionColour * (Data.Transmission * (1.0f - Data.Metallic) * ONE_OVER_PI);
 }
 
 float3 EvaluateBRDF(BRDFData Data)
@@ -421,15 +838,34 @@ float3 EvaluateBRDF(BRDFData Data)
 	if (NdotV <= 0.0 || NdotL <= 0.0)
 		return 0.0.xxx;
 
-	float3 F = FresnelSchlick(VdotH, BRDFF0(Data));
-	float3 DiffuseFactor = (1.0.xxx - F) * (1.0 - Data.Metallic);
+	float3 F = BaseSpecularFresnel(Data, VdotH);
+	float3 DiffuseFactor = (1.0.xxx - F) * ((1.0 - Data.Metallic) * (1.0 - Data.Transmission));
 
-	return DiffuseFactor * EvaluateDiffuseBRDF(Data) + EvaluateSpecularBRDF(Data);
+	float3 Result = DiffuseFactor * EvaluateDiffuseBRDF(Data) + EvaluateSpecularBRDF(Data);
+
+	// Coat: the layer reflects Fc and passes the rest, tinted, to the base (Filament's approximation)
+	if (HasCoat(Data))
+	{
+		const float3 Coat = EvaluateGGXLobe(Data.CoatN, Data.V, Data.L, COAT_F0.xxx, Data.CoatRoughness) * Data.CoatWeight;
+		Result = Result * CoatTransmittance(Data, VdotH) + Coat;
+	}
+
+	return Result;
 }
 
+// BRDF * |N.L|: lights behind the surface reach it only through thin transmission
 float3 EvaluateBRDFCos(BRDFData Data)
 {
-	return EvaluateBRDF(Data) * saturate(dot(Data.N, Data.L));
+	const float NdotL = dot(Data.N, Data.L);
+	if (NdotL < 0.0f)
+	{
+		if (Data.Transmission <= 0.0f || dot(Data.N, Data.V) <= 0.0f)
+			return 0.0.xxx;
+
+		return EvaluateTransmissionBTDF(Data) * CoatTransmittance(Data, saturate(dot(Data.N, Data.V))) * -NdotL;
+	}
+
+	return EvaluateBRDF(Data) * NdotL;
 }
 
 float DiffusePDF(BRDFData Data, float3 L)
@@ -585,7 +1021,81 @@ float3 EvaluateReflectionBRDF(BRDFData Data)
     return F * Vis * NdotL * (4.0 * VdotH / NdotH);
 }
 
-// TODO: EvaluateIndirectBRDF()
+// Anisotropic GGX visible normals (Heitz 2018, Sampling the GGX Distribution of Visible Normals),
+// in the local frame (T, B, N)
+float3 SampleGGXVNDFAnisotropic(float3 Ve, float2 Alpha, float2 U)
+{
+	const float3 Vh    = normalize(float3(Alpha.x * Ve.x, Alpha.y * Ve.y, Ve.z));
+	const float  LenSq = Vh.x * Vh.x + Vh.y * Vh.y;
+	const float3 T1    = LenSq > 0.0f ? float3(-Vh.y, Vh.x, 0.0f) * rsqrt(LenSq) : float3(1.0f, 0.0f, 0.0f);
+	const float3 T2    = cross(Vh, T1);
+
+	const float R   = sqrt(U.x);
+	const float Phi = TWO_PI * U.y;
+	const float P1  = R * cos(Phi);
+	const float S   = 0.5f * (1.0f + Vh.z);
+	const float P2  = lerp(sqrt(max(0.0f, 1.0f - P1 * P1)), R * sin(Phi), S);
+
+	const float3 Nh = P1 * T1 + P2 * T2 + sqrt(max(0.0f, 1.0f - P1 * P1 - P2 * P2)) * Vh;
+	return normalize(float3(Alpha.x * Nh.x, Alpha.y * Nh.y, max(0.0f, Nh.z)));
+}
+
+// pdf of a reflected direction: G1(V) D(H) / (4 N.V)
+float AnisotropicGGXPdf(BRDFData Data, float3 V, float3 L)
+{
+	const float3 H     = normalize(V + L);
+	const float  NoV   = max(dot(Data.N, V), 1e-5f);
+	const float2 Alpha = AnisotropicAlpha(Data.Roughness, Data.Anisotropy);
+	const float  D     = DistributionGGXAnisotropic(dot(Data.T, H), dot(Data.B, H), max(dot(Data.N, H), 0.0f), Alpha);
+	const float  Root  = length(float3(Alpha.x * dot(Data.T, V), Alpha.y * dot(Data.B, V), NoV));
+	return D / (2.0f * (NoV + Root));
+}
+
+// Samples the base specular lobe of Data (V as given), anisotropic or not
+BRDFSample SampleBaseSpecular(BRDFData Data, float2 Xi)
+{
+	if (Data.Anisotropy <= 0.0f)
+	{
+		return SampleBRDF_GGX(Data, Xi);
+	}
+
+	const float3 Ve = float3(dot(Data.V, Data.T), dot(Data.V, Data.B), dot(Data.V, Data.N));
+	const float3 Hl = SampleGGXVNDFAnisotropic(Ve, AnisotropicAlpha(Data.Roughness, Data.Anisotropy), Xi);
+	const float3 H  = Hl.x * Data.T + Hl.y * Data.B + Hl.z * Data.N;
+
+	BRDFSample Sample;
+	Sample.Dir = reflect(-Data.V, H);
+	Sample.Pdf = AnisotropicGGXPdf(Data, Data.V, Sample.Dir);
+	return Sample;
+}
+
+// Cosine-weighted about -N: thin diffuse transmission
+BRDFSample SampleTransmission(BRDFData Data, float2 Xi)
+{
+	float Pdf;
+	BRDFSample Sample;
+	Sample.Dir = Random::RandomDirectionHemisphereCosine(Xi, -Data.N, Pdf);
+	Sample.Pdf = Pdf;
+	return Sample;
+}
+
+float TransmissionPdf(BRDFData Data, float3 L)
+{
+	return saturate(-dot(Data.N, L)) * ONE_OVER_PI;
+}
+
+
+float BRDFCalcPDF(BRDFData Data);
+
+// pdf of the base specular lobe for Data.L
+float BaseSpecularPdf(BRDFData Data)
+{
+	if (Data.Anisotropy > 0.0f)
+	{
+		return AnisotropicGGXPdf(Data, Data.V, Data.L);
+	}
+	return BRDFCalcPDF(Data);
+}
 
 float BRDFCalcPDF(BRDFData Data)
 {

@@ -46,7 +46,7 @@ void main(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint MipCount = (uint)max(Params.MipCount, 1);
 	float Roughness = MipCount <= 1u ? 0.0 : float(Params.TargetMip) / float(MipCount - 1u);
 
-	BRDFData BRDF;
+	BRDFData BRDF = (BRDFData)0;
 	BRDF.N = Direction;
 	BRDF.V = Direction;
 	BRDF.L = Direction;

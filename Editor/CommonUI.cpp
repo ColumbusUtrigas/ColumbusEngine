@@ -86,6 +86,7 @@ namespace Columbus::Editor
 		float Max = 0.0f;
 		std::string Units;   // Units(dB): shown after the value
 		std::string Tooltip; // Tooltip(text): on the label; the text cannot hold ')'
+		std::string ShowIf;  // ShowIf(Field=Value): shown only while the sibling enum or bool Field has Value
 	};
 
 	// The text inside Name(...) in Meta, where Name starts a word ("Min(" is not found in "SliderMin(").
@@ -121,6 +122,8 @@ namespace Columbus::Editor
 			MetaText.erase(At, MetaText.find(')', At) - At + 1);
 		}
 		const char* Meta = MetaText.c_str();
+
+		FindFieldMetadataArgument(MetaText, "ShowIf(", Result.ShowIf);
 
 		std::string Argument;
 		if (FindFieldMetadataArgument(MetaText, "Min(", Argument))
@@ -2692,13 +2695,56 @@ namespace Columbus::Editor
 		return false;
 	}
 
+	// ShowIf(Field=Value): Value is an enum entry name without its type ("Clearcoat") or true/false.
+	// A condition naming no enum or bool field of Struct shows the field.
+	static bool IsShowIfConditionMet(const char* Object, const Reflection::Struct* Struct, const std::string& Condition)
+	{
+		const size_t Equals = Condition.find('=');
+		if (Equals == std::string::npos)
+			return true;
+
+		const std::string FieldName = Condition.substr(0, Equals);
+		const std::string Value     = Condition.substr(Equals + 1);
+
+		for (const auto& Field : Struct->Fields)
+		{
+			if (FieldName != Field.Name)
+				continue;
+
+			if (Field.Type == Reflection::FieldType::Bool)
+			{
+				const bool FieldValue = *(const bool*)(Object + Field.Offset);
+				return FieldValue == (Value == "true");
+			}
+
+			if (Field.Type == Reflection::FieldType::Enum && Field.Enum != nullptr)
+			{
+				const Reflection::EnumField* Entry = Field.Enum->FindFieldByValue(*(const int*)(Object + Field.Offset));
+				if (Entry == nullptr)
+					return false;
+
+				const char* Separator = strrchr(Entry->Name, ':');
+				const char* EntryName = Separator != nullptr ? Separator + 1 : Entry->Name;
+				return Value == EntryName;
+			}
+
+			return true;
+		}
+
+		return true;
+	}
+
 	bool Reflection_EditStructContents(char* Object, const Reflection::Struct* Struct, int Depth, const Reflection::Struct* EditableFieldsFrom)
 	{
 		bool AnyFieldChanged = false;
 
 		for (const auto& Field : Struct->Fields)
 		{
-			if (ParseFieldMetadata(Field.Meta).Hidden)
+			const FieldUIMetadata Meta = ParseFieldMetadata(Field.Meta);
+			if (Meta.Hidden)
+				continue;
+
+			if (!Meta.ShowIf.empty() && !IsShowIfConditionMet(Object, Struct, Meta.ShowIf))
 				continue;
 
 			const bool bReadOnly = EditableFieldsFrom != nullptr && !StructHasFieldNamed(EditableFieldsFrom, Field.Name);

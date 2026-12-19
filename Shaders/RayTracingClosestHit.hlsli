@@ -66,6 +66,12 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
 #ifdef PAYLOAD_HAS_GEOMETRIC_NORMAL
     payload.GeometricNormal = Normal;
 #endif
+#ifdef PAYLOAD_HAS_LAYERS
+    payload.Layers       = DefaultMaterialLayers();
+    payload.Tangent      = ComputeTangentsFromVector(Normal)[0];
+    payload.Bitangent    = ComputeTangentsFromVector(Normal)[1];
+    payload.VertexNormal = Normal;
+#endif
     return;
 #else
 
@@ -94,6 +100,8 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
         geometricNormal = -geometricNormal;
         normal = -normal;
         shadingNormal = -shadingNormal;
+        tangent = -tangent;
+        bitangent = -bitangent;
     }
 
     if (dot(shadingNormal, geometricNormal) < 0.0)
@@ -114,6 +122,12 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
     payload.Alpha = Material.Alpha;
     payload.ShadingMode = Material.ShadingMode;
     payload.AlphaCutoff = Material.AlphaCutoff;
+#endif
+#ifdef PAYLOAD_HAS_LAYERS
+    payload.Layers       = Material.Layers;
+    payload.Tangent      = tangent;
+    payload.Bitangent    = bitangent;
+    payload.VertexNormal = normal;
 #endif
     
 #ifdef CLOSEST_HIT_REPORT_FACE

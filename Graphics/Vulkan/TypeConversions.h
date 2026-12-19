@@ -108,6 +108,7 @@ namespace Columbus
 
 			case TextureFormat::R8UInt:  return VK_FORMAT_R8_UINT;
 			case TextureFormat::R32UInt: return VK_FORMAT_R32_UINT;
+			case TextureFormat::RG32UInt: return VK_FORMAT_R32G32_UINT;
 
 			case TextureFormat::R8SRGB: return VK_FORMAT_R8_SRGB;
 			case TextureFormat::RG8SRGB: return VK_FORMAT_R8G8_SRGB;

@@ -886,6 +886,8 @@ namespace Columbus
 		}
 	}
 
+	void ResolveContactShadowLights(std::vector<GPULightCompact>& Lights); // ContactShadows.cpp
+
 	static void PrepareFrameLights(RenderGraph& Graph, ShadowRenderState& State)
 	{
 		const int Mode = CVar_ShadowMode.GetValue();
@@ -921,6 +923,8 @@ namespace Columbus
 
 		ReleaseObsoleteAllocations(State, RasterKeys);
 		ReleaseObsoleteRTHistories(Graph, State, RTKeys);
+
+		ResolveContactShadowLights(Lights);
 	}
 
 	static void CullFrameLights(ShadowFrameData& Frame, const ShadowVisibility& Visibility)
@@ -1069,6 +1073,8 @@ namespace Columbus
 		u32    ObjectId;
 	};
 
+	IMPLEMENT_COUNTING_PROFILING_COUNTER("Shadow Triangles", "Shadows", CounterShadowTriangles, true);
+
 	struct ShadowDepthShader
 	{
 		static constexpr const char* Path = "./PrecompiledShaders/ShadowDepth.csd";
@@ -1153,7 +1159,9 @@ namespace Columbus
 
 			ShadowDrawConstants Constants{ View.RasterWorldToClip, ObjectId };
 			Context.CommandBuffer->PushConstantsGraphics(Pipeline, ShaderType::Vertex, 0, sizeof(Constants), &Constants);
-			Context.CommandBuffer->Draw(Mesh.MeshResource->IndicesCount, 1, 0, 0);
+			Context.CommandBuffer->BindIndexBuffer(Mesh.MeshResource->Indices, 0);
+			Context.CommandBuffer->DrawIndexed(Mesh.MeshResource->IndicesCount, 1, 0, 0, 0);
+			AddProfilingCount(CounterShadowTriangles, Mesh.MeshResource->IndicesCount / 3);
 		}
 
 		*View.RenderedRevision = View.Revision;

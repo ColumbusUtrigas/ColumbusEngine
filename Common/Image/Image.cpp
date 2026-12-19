@@ -35,6 +35,7 @@ namespace Columbus
 		TextureFormatInfo { "RGBA32F",          TextureFormat::RGBA32F,          128,  0,         4,       1,    0,          0,     0 },
 		TextureFormatInfo { "R8UInt",           TextureFormat::R8UInt,           8,    0,         1,       0,    0,          0,     0 },
 		TextureFormatInfo { "R32UInt",          TextureFormat::R32UInt,          32,   0,         1,       0,    0,          0,     0 },
+		TextureFormatInfo { "RG32UInt",         TextureFormat::RG32UInt,         64,   0,         2,       0,    0,          0,     0 },
 		TextureFormatInfo { "R8SRGB",           TextureFormat::R8SRGB,           8,    0,         1,       0,    0,          0,     0 },
 		TextureFormatInfo { "RG8SRGB",          TextureFormat::RG8SRGB,          16,   0,         2,       0,    0,          0,     0 },
 		TextureFormatInfo { "RGB8SRGB",         TextureFormat::RGB8SRGB,         24,   0,         3,       0,    0,          0,     0 },
@@ -82,6 +83,7 @@ namespace Columbus
 
 		CMP_FORMAT_R_8,     // R8UInt
 		CMP_FORMAT_Unknown, // R32UInt
+		CMP_FORMAT_Unknown, // RG32UInt
 
 		CMP_FORMAT_Unknown, // R8SRGB,
 		CMP_FORMAT_Unknown, // RG8SRGB,
