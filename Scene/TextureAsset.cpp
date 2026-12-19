@@ -312,7 +312,46 @@ namespace Columbus
 			return RuntimeTexture;
 		}
 
-		static Texture2* LoadTextureAssetBinaryInternal(SPtr<DeviceVulkan> Device, const char* Path)
+		enum class ETextureLoad { Editing, Runtime, RuntimeStreamed };
+
+		// Runtime: the cooked pixels from FirstMip on (all of them when 0), read from the file into a
+		// texture; no pixels stay on the CPU.
+		static Texture2* CreateRuntimeTextureFromFile(SPtr<DeviceVulkan> Device, DataStream& Stream, const Texture2& TextureData, u32 FirstMip)
+		{
+			const TextureStoredPixels& Cooked = TextureData.Cooked;
+			if (!Cooked.Pixels.IsInFile())
+				return nullptr;
+
+			Image Full;
+			TextureUtils::SetBorrowedImageViewFromStoredPixels(Full, Cooked);
+			const u64 Offset = FirstMip > 0 ? Full.GetOffset(0, FirstMip) : 0;
+			if (Offset >= Cooked.Pixels.FileSize)
+				return nullptr;
+
+			std::vector<u8> Bytes((size_t)(Cooked.Pixels.FileSize - Offset));
+			Stream.SeekSet(Cooked.Pixels.FileOffset + Offset);
+			if (!Stream.ReadBytes(Bytes.data(), Bytes.size()))
+				return nullptr;
+
+			Image Part;
+			Part.Width   = std::max(1u, Full.Width >> FirstMip);
+			Part.Height  = std::max(1u, Full.Height >> FirstMip);
+			Part.Depth   = std::max(1u, Full.Depth >> FirstMip);
+			Part.MipMaps = Full.MipMaps - FirstMip;
+			Part.Format  = Full.Format;
+			Part.Type    = Full.Type;
+			Part.Exist   = true;
+			Part.Size    = Bytes.size();
+			Part.Data    = Bytes.data();
+
+			Texture2* RuntimeTexture = Device->CreateTexture(Part, TextureDesc2{});
+			Part.Data = nullptr; // borrowed
+			if (RuntimeTexture)
+				RuntimeTexture->CopyAssetFieldsFrom(TextureData); // pixel blobs stay in the file
+			return RuntimeTexture;
+		}
+
+		static Texture2* LoadTextureAssetBinaryInternal(SPtr<DeviceVulkan> Device, const char* Path, ETextureLoad Mode)
 		{
 			DataStream Stream = DataStream::CreateFromFile(Path, "rb");
 			if (!Stream.IsValid())
@@ -322,13 +361,28 @@ namespace Columbus
 			}
 
 			Texture2 TextureData;
+			if (Mode != ETextureLoad::Editing)
+			{
+				// the GPU needs only the cooked pixels, read below; the source is for re-importing
+				TextureData.Source.Pixels.bDeferred = true;
+				TextureData.Cooked.Pixels.bDeferred = true;
+			}
 			if (!Reflection_DeserialiseStructBinary(Stream, TextureData))
 			{
 				Log::Error("Couldn't deserialize texture asset %s", Path);
 				return nullptr;
 			}
 
-			Texture2* RuntimeTexture = CreateRuntimeTextureFromCookedData(Device, TextureData);
+			Texture2* RuntimeTexture = nullptr;
+			if (Mode == ETextureLoad::Editing)
+			{
+				RuntimeTexture = CreateRuntimeTextureFromCookedData(Device, TextureData);
+			}
+			else
+			{
+				const u32 FirstMip = Mode == ETextureLoad::RuntimeStreamed ? GetTextureTailFirstMip(TextureData.Cooked, TextureData.ImportSettings.MinResidentSize) : 0;
+				RuntimeTexture = CreateRuntimeTextureFromFile(Device, Stream, TextureData, FirstMip);
+			}
 			if (RuntimeTexture)
 			{
 				Device->SetDebugName(RuntimeTexture, std::filesystem::path(Path).filename().string().c_str());
@@ -362,15 +416,37 @@ namespace Columbus
 		}
 	}
 
-	Texture2* LoadTextureAssetForRuntime(SPtr<DeviceVulkan> Device, const char* Path)
+	Texture2* LoadTextureAssetForRuntime(SPtr<DeviceVulkan> Device, const char* Path, bool bStream)
 	{
 		const std::string Extension = ToLowerCopy(std::filesystem::path(Path).extension().string());
 		if (Extension == ".cas")
 		{
-			return LoadTextureAssetBinaryInternal(Device, Path);
+			return LoadTextureAssetBinaryInternal(Device, Path, bStream ? ETextureLoad::RuntimeStreamed : ETextureLoad::Runtime);
 		}
 
 		return LoadLegacyTextureAssetInternal(Device, Path);
+	}
+
+	Texture2* LoadTextureAssetForEditing(SPtr<DeviceVulkan> Device, const char* Path)
+	{
+		const std::string Extension = ToLowerCopy(std::filesystem::path(Path).extension().string());
+		if (Extension == ".cas")
+		{
+			return LoadTextureAssetBinaryInternal(Device, Path, ETextureLoad::Editing);
+		}
+
+		return LoadLegacyTextureAssetInternal(Device, Path);
+	}
+
+	u32 GetTextureTailFirstMip(const TextureStoredPixels& Cooked, int MinResidentSize)
+	{
+		if (MinResidentSize <= 0 || Cooked.Mips <= 1 || Cooked.Depth > 1 || ImageTypeFromString(Cooked.Type) != ImageType::Image2D)
+			return 0;
+
+		u32 First = 0;
+		while (First + 1 < (u32)Cooked.Mips && std::max(std::max(1, Cooked.Width >> First), std::max(1, Cooked.Height >> First)) > MinResidentSize)
+			First++;
+		return First;
 	}
 
 	Texture2* ImportTextureAssetFromImage(const Image& SourceImage, const char* SourcePath)

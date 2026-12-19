@@ -3,6 +3,7 @@
 #include "BakedLighting.h"
 #include "Lightmaps.h"
 #include "Core/Asset.h"
+#include "Graphics/StreamingSystem.h"
 #include "Core/SmartPointer.h"
 #include "Core/Types.h"
 
@@ -64,6 +65,10 @@ namespace Columbus
 	//
 	// EngineWorld::BakeLighting runs the same steps to completion, for tools without a frame
 	// loop.
+	//
+	// A bake must not depend on what texture streaming happens to have resident: it pins every
+	// streamed texture at full detail while it runs, and traces nothing until they are resident
+	// (or cannot be: a failed read, or the hard cap; then it warns and bakes with what there is).
 	class LightingBakeSystem
 	{
 	public:
@@ -153,5 +158,12 @@ namespace Columbus
 		std::chrono::steady_clock::time_point StartTime;
 		bool LastSaved = false;
 		std::string LastError;
+
+		// Every streamed texture at full detail while the bake runs, see StreamingSystem
+		HTexturePin TexturePin;
+		bool TexturesReady = false;
+		StreamingSystem::HPinProgress TextureProgress;
+		void ReleaseTexturePin();
+		bool WaitForTextures();
 	};
 }

@@ -179,7 +179,6 @@ namespace Columbus
 
 		{
 			VolumetricFogInjectShader::Parameters InjectParams;
-			InjectParams.Scene.UseCombinedSampler = false;
 			InjectParams.OutputFroxels = FroxelScattering;
 			InjectParams.HistoryFroxels = FroxelHistoryTexture;
 			InjectParams.Constants.Value = {

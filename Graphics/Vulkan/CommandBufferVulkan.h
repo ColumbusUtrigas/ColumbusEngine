@@ -66,6 +66,8 @@ namespace Columbus
 		void TransitionImageLayout(Texture2* Texture, VkImageLayout NewLayout);
 		void CopyImage(const Texture2* Src, const Texture2* Dst, iVector3 SrcOffset, iVector3 DstOffset, iVector3 Size, TextureViewDesc SrcRange = {}, TextureViewDesc DstRange = {});
 		void CopyImageToBuffer(const Texture2* Src, const Buffer* Dst, iVector3 SrcOffset, iVector3 Size, u64 DstOffset, VkImageAspectFlags Aspect = 0, TextureViewDesc Range = {});
+		// Tightly packed texels of one whole mip of one layer, from SrcOffset; Dst must be in TRANSFER_DST.
+		void CopyBufferToImageMip(const Buffer* Src, u64 SrcOffset, const Texture2* Dst, u32 Mip, u32 Layer = 0);
 		// copies every mip of every layer/face, tightly packed and layer-major
 		// (all mips of layer 0, then layer 1, ...), matching the engine Image memory layout
 		void CopyImageToBufferAllSubresources(const Texture2* Src, const Buffer* Dst);

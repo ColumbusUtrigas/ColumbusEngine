@@ -320,15 +320,15 @@ namespace Columbus
 	{
 		if (CurrentMode == Mode::BindCompute)
 		{
-			Context->BindGPUScene(Compute, Scene.UseCombinedSampler);
+			Context->BindGPUScene(Compute);
 		}
 		else if (CurrentMode == Mode::BindGraphics)
 		{
-			Context->BindGPUScene(Graphics, Scene.UseCombinedSampler);
+			Context->BindGPUScene(Graphics);
 		}
 		else if (CurrentMode == Mode::BindRayTracing)
 		{
-			Context->BindGPUScene(RayTracing, Scene.UseCombinedSampler);
+			Context->BindGPUScene(RayTracing);
 		}
 	}
 

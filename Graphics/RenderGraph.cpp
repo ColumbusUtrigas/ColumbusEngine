@@ -112,26 +112,26 @@ namespace Columbus
 		return GetDescriptorSetCached<RayTracingPipeline, RayTracingPipelineVulkan>(RenderData, Device, Pipeline, Index);
 	}
 
-	void RenderGraphContext::BindGPUScene(const ComputePipeline* Pipeline, bool UseCombinedSampler)
+	void RenderGraphContext::BindGPUScene(const ComputePipeline* Pipeline)
 	{
 		// set 0: the device's shared bindless textures, set 1: the scene's own
-		const VkDescriptorSet TextureSet = Device->Resources->GetTextureSet(UseCombinedSampler);
+		const VkDescriptorSet TextureSet = Device->Resources->GetTextureSet();
 		CommandBuffer->BindDescriptorSetsCompute(Pipeline, 0, 1, &TextureSet);
 		CommandBuffer->BindDescriptorSetsCompute(Pipeline, 1, 1, &Scene->SceneSet);
 	}
 
-	void RenderGraphContext::BindGPUScene(const GraphicsPipeline* Pipeline, bool UseCombinedSampler)
+	void RenderGraphContext::BindGPUScene(const GraphicsPipeline* Pipeline)
 	{
 		// set 0: the device's shared bindless textures, set 1: the scene's own
-		const VkDescriptorSet TextureSet = Device->Resources->GetTextureSet(UseCombinedSampler);
+		const VkDescriptorSet TextureSet = Device->Resources->GetTextureSet();
 		CommandBuffer->BindDescriptorSetsGraphics(Pipeline, 0, 1, &TextureSet);
 		CommandBuffer->BindDescriptorSetsGraphics(Pipeline, 1, 1, &Scene->SceneSet);
 	}
 
-	void RenderGraphContext::BindGPUScene(const RayTracingPipeline* Pipeline, bool UseCombinedSampler)
+	void RenderGraphContext::BindGPUScene(const RayTracingPipeline* Pipeline)
 	{
 		// set 0: the device's shared bindless textures, set 1: the scene's own
-		const VkDescriptorSet TextureSet = Device->Resources->GetTextureSet(UseCombinedSampler);
+		const VkDescriptorSet TextureSet = Device->Resources->GetTextureSet();
 		CommandBuffer->BindDescriptorSetsRayTracing(Pipeline, 0, 1, &TextureSet);
 		CommandBuffer->BindDescriptorSetsRayTracing(Pipeline, 1, 1, &Scene->SceneSet);
 	}

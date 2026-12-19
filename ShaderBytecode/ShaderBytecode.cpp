@@ -388,11 +388,10 @@ static void ReflectCompiledShaderBytecode(CompiledShaderBytecode& Bytecode, SPtr
 
 				VkDescriptorBindingFlags bindingFlag = 0;
 
-				// If it is an array of descriptors, we assume that it's size is variable and access is non-uniform
-				if (binding->array.dims_count > 0)
+				// The last array of descriptors in a set is taken as variable-size with non-uniform access
+				// (bindless); an array before it has its fixed size (GPUResources' sampler array).
+				if (binding->array.dims_count > 0 && b == (sets[i]->binding_count - 1))
 				{
-					assert(b == (sets[i]->binding_count - 1)); // Variable descriptor must be the last in the set
-
 					setInfo.VariableCountMax = binding->count;
 
 					bindingFlag |= VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;

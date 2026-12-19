@@ -536,7 +536,6 @@ namespace Columbus
 			RenderPassParameters Parameters;
 
 			RayTracedReflectionsShader::Parameters TraceParams;
-			TraceParams.Scene.UseCombinedSampler = false;
 			TraceParams.Cache = Textures.RadianceCache.Query;
 			TraceParams.Cache.Enabled = UseRadianceCache;
 			TraceParams.Output = RTReflectionRadiance;

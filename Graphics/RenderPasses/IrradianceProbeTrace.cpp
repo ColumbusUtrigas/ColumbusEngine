@@ -236,7 +236,6 @@ namespace Columbus
 		auto AddFixedRayTracePass = [&](const char* Name, int ProbeOffset, int ProbeCount)
 		{
 			IrradianceVolumeTraceShader::TraceParameters TraceParams;
-			TraceParams.Scene.UseCombinedSampler = false;
 			TraceParams.IrradianceProbes = ProbesBuffer;
 			TraceParams.IrradianceFixedRayDataBuffer = FixedRayBuffer;
 			TraceParams.Constants.Value = {
@@ -308,7 +307,6 @@ namespace Columbus
 		auto AddVisibilityTracePass = [&](int ProbeOffset, int ProbeCount)
 		{
 			IrradianceVolumeTraceShader::TraceParameters TraceParams;
-			TraceParams.Scene.UseCombinedSampler = false;
 			TraceParams.IrradianceProbes = ProbesBuffer;
 			TraceParams.IrradianceFixedRayDataBuffer = FixedRayBuffer;
 			TraceParams.Constants.Value = {
@@ -376,7 +374,6 @@ namespace Columbus
 		auto AddAmbientTracePass = [&](int ProbeOffset, int ProbeCount, int SampleOffset, int SamplesThisPass)
 		{
 			IrradianceVolumeTraceShader::AmbientParameters AmbientParams;
-			AmbientParams.Scene.UseCombinedSampler = false;
 			AmbientParams.IrradianceProbes = ProbesBuffer;
 			AmbientParams.IrradianceFixedRayDataBuffer = FixedRayBuffer;
 			AmbientParams.Constants.Value = {

@@ -105,7 +105,6 @@ namespace Columbus
 		RenderPassParameters Parameters;
 
 		PathTraceShader::Parameters TraceParams;
-		TraceParams.Scene.UseCombinedSampler = false;
 		TraceParams.Output = RTImage;
 		TraceParams.History = HistoryTexture;
 

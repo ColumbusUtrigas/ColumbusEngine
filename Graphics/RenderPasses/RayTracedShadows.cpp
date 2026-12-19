@@ -806,7 +806,6 @@ namespace Columbus
 		}
 
 		RTShadowTraceShader::Parameters TraceParams;
-		TraceParams.Scene.UseCombinedSampler = false;
 		TraceParams.InputDepth = Textures.GBufferDS;
 		TraceParams.InputNormal = Textures.GBufferNormal;
 		TraceParams.VisBuffer   = Textures.VisBuffer;

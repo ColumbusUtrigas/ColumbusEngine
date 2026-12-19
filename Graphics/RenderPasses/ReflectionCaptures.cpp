@@ -169,7 +169,6 @@ namespace Columbus
 		for (int ChunkOffset = SampleOffset; ChunkOffset < SampleEnd; ChunkOffset += SampleChunk)
 		{
 			ReflectionCaptureBakeShader::Parameters BakeParams;
-			BakeParams.Scene.UseCombinedSampler = false;
 			BakeParams.RadianceMip0 = MipViews[0];
 			BakeParams.Constants.Value = {
 				.CapturePosition = Vector4(Capture.Position, 0.0f),

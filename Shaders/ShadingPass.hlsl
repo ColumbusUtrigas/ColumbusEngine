@@ -433,7 +433,7 @@ float3 ApplyDecals(float3 Albedo, VisBufferSurface Surface)
 		const float2 Ddx = mul((float3x3)Decal.ModelInverse, Surface.PositionDdx).xz;
 		const float2 Ddy = mul((float3x3)Decal.ModelInverse, Surface.PositionDdy).xz;
 
-		const float4 Sample = GPUScene::Textures[NonUniformResourceIndex(Decal.TextureId)].SampleGrad(GPUScene::GPUSceneSampler, UV, Ddx, Ddy);
+		const float4 Sample = GPUScene::Textures[NonUniformResourceIndex(Decal.TextureId)].SampleGrad(GPUScene::TextureSampler(Decal.TextureId), UV, Ddx, Ddy);
 		Albedo = lerp(Albedo, Sample.rgb, Sample.a);
 	}
 

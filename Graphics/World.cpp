@@ -7,6 +7,7 @@
 #include <Core/Serialisation.h>
 #include <Scene/Project.h>
 #include <Scene/TextureAsset.h>
+#include <Graphics/StreamingSystem.h>
 #include <Scene/MeshAsset.h>
 #include <Scene/LevelLightingAsset.h>
 #include <Scene/ThingsPhysics.h>
@@ -98,7 +99,9 @@ namespace Columbus
 
 			Assets.AssetLoaderFunctions[Reflection::FindStruct<Texture2>()] = [this](const char* Path, void* Previous) -> void*
 			{
-				Texture2* tex = LoadTextureAssetForRuntime(Device, Path);
+				StreamingSystem* Streaming = Device->Streaming;
+				const bool bStream = Streaming != nullptr && StreamingSystem::IsTextureStreamingEnabled();
+				Texture2* tex = LoadTextureAssetForRuntime(Device, Path, bStream);
 				if (!tex)
 					return nullptr;
 				AddProfilingMemory(MemoryCounter_SceneTextures, tex->GetSize());
@@ -114,11 +117,17 @@ namespace Columbus
 				{
 					tex->GPU = Device->Resources->AddTexture(tex);
 				}
+
+				// loaded with only its tail mips: the rest stream in
+				if (bStream && tex->GetDesc().Mips < (u32)tex->Cooked.Mips)
+					Streaming->RegisterTexture(tex, Path);
 				return tex;
 			};
 			Assets.AssetUnloaderFunctions[Reflection::FindStruct<Texture2>()] = [this](void* Asset)
 			{
 				Texture2* Texture = static_cast<Texture2*>(Asset);
+				if (Device->Streaming)
+					Device->Streaming->UnregisterTexture(Texture);
 				Device->Resources->RemoveTexture(Texture->GPU);
 				RemoveProfilingMemory(MemoryCounter_SceneTextures, Texture->GetSize());
 				Device->DestroyTextureDeferred(Texture);
@@ -749,6 +758,12 @@ namespace Columbus
 			Device->QueueWaitIdle();
 			LightingBake.PostExecute(*this);
 			Device->EndFrame();
+
+			// No frame loop here: advance the frame, so texture streaming reads what the bake
+			// waits for (it pins every texture at full detail)
+			GFrameNumber++;
+			if (Device->Streaming)
+				Device->Streaming->Update();
 		}
 
 		if (!LightingBake.GetLastError().empty())
@@ -1586,6 +1601,10 @@ namespace Columbus
 	{
 		// Assets loading in the background whose files are in (AssetRef::LoadAsync)
 		Assets.Update();
+
+		// After the frame's rendering is submitted: uploads land before the next frame's work
+		if (Device && Device->Streaming)
+			Device->Streaming->Update();
 
 		HAudioListener Listener;
 		Listener.Position = MainView.CameraCur.Pos;
@@ -2617,6 +2636,7 @@ CREFLECT_STRUCT_BEGIN(TextureImportSettings, "")
 	CREFLECT_STRUCT_FIELD(MipGenMode, MipGen, "")
 	CREFLECT_STRUCT_FIELD(TextureAddressMode, AddressMode, "")
 	CREFLECT_STRUCT_FIELD(int, MaxSize, "EnterCommits")
+	CREFLECT_STRUCT_FIELD(int, MinResidentSize, "EnterCommits Tooltip(Streaming: mips up to this size, in texels, are always resident; finer ones stream in when wanted. 0 = always fully resident. Needs no recook.)")
 CREFLECT_STRUCT_END()
 
 CREFLECT_STRUCT_BEGIN(TextureStoredPixels, "")

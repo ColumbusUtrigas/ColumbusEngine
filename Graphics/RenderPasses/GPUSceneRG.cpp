@@ -1,4 +1,5 @@
 #include "Core/CVar.h"
+#include "Graphics/StreamingSystem.h"
 #include "RenderPasses.h"
 #include "Graphics/ShaderCache.h"
 #include "Graphics/GPUResources.h"
@@ -282,6 +283,9 @@ namespace Columbus
 		// Scene
 		{
 			GPUSceneCompact Compact = Graph.Scene->CreateCompact(View);
+			u32 FeedbackEnabled = 0;
+			Graph.Device->Streaming->GetFeedbackFrame(Compact.TextureFeedbackFrame, FeedbackEnabled);
+			Compact.TextureFeedbackAnisotropy = FeedbackEnabled != 0 ? Graph.Device->GetMaterialAnisotropy() : 0;
 			if (!Graph.Scene->FoliageFrame.Draws.empty())
 			{
 				Compact.FoliageInstances  = Graph.Scene->FoliageInstancesBuffer->GetDeviceAddress();

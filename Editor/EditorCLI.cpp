@@ -110,7 +110,7 @@ namespace
 			"\nedit-texture changes the same settings on an existing Texture2 .cas asset.\n"
 			"Paths follow inspect. It recooks from embedded source pixels, without needing\n"
 			"the original image, and preserves settings not mentioned in --set. AddressMode\n"
-			"alone does not recook pixels. The new file is verified before replacing the old\n"
+			"and MinResidentSize (streaming) alone do not recook pixels. The new file is verified before replacing the old\n"
 			"one; failed edits preserve the original. Stdout contains the updated inspection.\n"
 			"\nimport-gltf uses DataSrc/ for relative sources and Data/ for relative output\n"
 			"folders, with the project defaulting to the working directory. The destination\n"
@@ -730,7 +730,7 @@ namespace
 			if (Value != After.at(Name))
 			{
 				std::fprintf(stderr, "[edit-texture] %s: %s -> %s\n", Name.c_str(), Value.dump().c_str(), After.at(Name).dump().c_str());
-				NeedsRecook |= Name != "AddressMode";
+				NeedsRecook |= Name != "AddressMode" && Name != "MinResidentSize"; // runtime settings
 			}
 		}
 		if (NeedsRecook)

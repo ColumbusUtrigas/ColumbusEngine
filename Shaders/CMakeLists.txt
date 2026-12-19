@@ -79,6 +79,7 @@ compile_shader_hlsl(UI.hlsl Vertex:vs,Pixel:ps SHADER_BINARIES)
 compile_shader_hlsl_permutation_ranges(Visualisation.hlsl Vertex:vs,Pixel:ps SHADER_BINARIES TILED_LIGHTS 0 1)
 compile_shader_hlsl(ContactShadows/ContactShadowsSun.hlsl main:cs SHADER_BINARIES)
 compile_shader_hlsl_permutation_ranges(ShadingClassify.hlsl main:cs SHADER_BINARIES USE_TILED_LIGHTS 0 1)
+compile_shader_hlsl(TextureFeedback.hlsl main:cs SHADER_BINARIES)
 compile_shader_hlsl_permutation_ranges(ShadingPass.hlsl main:cs SHADER_BINARIES USE_TILED_LIGHTS 0 1 SHADING_TIER 0 2 HEAVY_LIGHTS 0 1)
 compile_shader_hlsl(PathTrace.hlsl   RayGen:rgen,Miss:rmiss,ClosestHit:rchit SHADER_BINARIES)
 

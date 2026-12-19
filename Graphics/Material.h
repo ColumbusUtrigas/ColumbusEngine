@@ -68,9 +68,8 @@ namespace Columbus
 		offsetof(GPUMaterialCompact, GlintRoughness) == 144 && offsetof(GPUMaterialCompact, CoatNormalId) == 160,
 		"GPUMaterialCompact float3 members must sit on 16 byte boundaries, as in GPUScene.hlsli");
 
-	static constexpr int GPUMATERIAL_FLAG_NORMAL_RG      = 1 << 0;
+	// bits 0 and 2 are free (two channel normals moved to the texture info, see GPUResources)
 	static constexpr int GPUMATERIAL_FLAG_TWO_SIDED      = 1 << 1; // back faces are drawn, with flipped normals
-	static constexpr int GPUMATERIAL_FLAG_COAT_NORMAL_RG = 1 << 2;
 	static constexpr int GPUMATERIAL_FLAG_TRANSMISSION   = 1 << 3; // lit from behind too, see Material::Transmission
 	// Shading tiers, see ShadingClassify.hlsl: tier 0 is the base and transmission, these raise it
 	static constexpr int GPUMATERIAL_FLAG_LAYERS         = 1 << 4; // coat, thin film or anisotropy: tier 1

@@ -1,4 +1,5 @@
 #include "GPUScene.h"
+#include "Graphics/StreamingSystem.h"
 #include "GPUResources.h"
 #include "ShadowMaps.h"
 #include "Core/Hash.h"
@@ -165,7 +166,7 @@ namespace Columbus
 			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 1 lights
 			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 2 meshes
 			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 3 materials (GPUResources)
-			VK_DESCRIPTOR_TYPE_SAMPLER,        // 4 scene sampler
+			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 4 texture streaming feedback (StreamingSystem)
 		};
 
 		VkDescriptorSetLayoutBinding Bindings[std::size(Types)];
@@ -1052,7 +1053,7 @@ namespace Columbus
 			Device->UpdateDescriptorSet(Scene->SceneSet, 1, 0, Scene->LightsBuffer);
 			Device->UpdateDescriptorSet(Scene->SceneSet, 2, 0, Scene->MeshesBuffer);
 			Device->UpdateDescriptorSet(Scene->SceneSet, 3, 0, Device->Resources->GetMaterialsBuffer());
-			Device->UpdateDescriptorSet(Scene->SceneSet, 4, 0, Device->GetStaticSampler<TextureFilter2::Linear, TextureAddressMode::Repeat>());
+			Device->UpdateDescriptorSet(Scene->SceneSet, 4, 0, Device->Streaming->GetFeedbackBuffer());
 		}
 
 		// populate LTC look up tables

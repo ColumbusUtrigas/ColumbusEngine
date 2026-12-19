@@ -371,6 +371,33 @@ namespace Columbus
 		vkCmdCopyImageToBuffer(_CmdBuf, srcvk->_Image, srcvk->GetLayout(), dstvk->_Buffer, 1, &Copy);
 	}
 
+	void CommandBufferVulkan::CopyBufferToImageMip(const Buffer* Src, u64 SrcOffset, const Texture2* Dst, u32 Mip, u32 Layer)
+	{
+		auto srcvk = static_cast<const BufferVulkan*>(Src);
+		auto dstvk = static_cast<const TextureVulkan*>(Dst);
+		const TextureDesc2& Desc = Dst->GetDesc();
+
+		VkBufferImageCopy Copy {
+			.bufferOffset = SrcOffset,
+			.bufferRowLength = 0,
+			.bufferImageHeight = 0,
+			.imageSubresource = VkImageSubresourceLayers{
+				.aspectMask = TextureFormatToAspectMaskVk(Desc.Format),
+				.mipLevel = Mip,
+				.baseArrayLayer = Layer,
+				.layerCount = 1,
+			},
+			.imageOffset = VkOffset3D{0, 0, 0},
+			.imageExtent = VkExtent3D{
+				std::max(1u, Desc.Width >> Mip),
+				std::max(1u, Desc.Height >> Mip),
+				Desc.Type == TextureType::Texture3D ? std::max(1u, Desc.Depth >> Mip) : 1u
+			},
+		};
+
+		vkCmdCopyBufferToImage(_CmdBuf, srcvk->_Buffer, dstvk->_Image, dstvk->GetLayout(), 1, &Copy);
+	}
+
 	void CommandBufferVulkan::CopyImageToBufferAllSubresources(const Texture2* Src, const Buffer* Dst)
 	{
 		auto srcvk = static_cast<const TextureVulkan*>(Src);

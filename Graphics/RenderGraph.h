@@ -224,9 +224,9 @@ namespace Columbus
 		// will return a managed filled constant buffer
 		Buffer* CreateConstantBuffer(u32 Size, void* Data);
 
-		void BindGPUScene(const ComputePipeline* Pipeline, bool UseCombinedSampler = true);
-		void BindGPUScene(const GraphicsPipeline* Pipeline, bool UseCombinedSampler = true);
-		void BindGPUScene(const RayTracingPipeline* Pipeline, bool UseCombinedSampler = true);
+		void BindGPUScene(const ComputePipeline* Pipeline);
+		void BindGPUScene(const GraphicsPipeline* Pipeline);
+		void BindGPUScene(const RayTracingPipeline* Pipeline);
 
 		template <typename TShader, typename TParameters>
 		void BindComputePipeline(const ComputePipeline* Pipeline, const TParameters& Parameters);

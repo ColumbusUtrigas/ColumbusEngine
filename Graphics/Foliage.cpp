@@ -205,7 +205,7 @@ namespace Columbus
 
 		struct Parameters
 		{
-			ShaderGPUScene Scene { .UseCombinedSampler = false };
+			ShaderGPUScene Scene;
 		};
 
 		static void Bind(ShaderBinder& Binder, const Parameters& Params)
@@ -703,7 +703,7 @@ namespace Columbus
 
 		struct Parameters
 		{
-			ShaderGPUScene    Scene { .UseCombinedSampler = false };
+			ShaderGPUScene    Scene;
 			ShaderWriteBuffer Counters;
 			ShaderWriteBuffer Args;
 		};

@@ -332,7 +332,8 @@ namespace Columbus
 		u32 DecalsCount;
 
 		u32 DebugFlags; // unused, reserved for debug views
-		u32 _pad[2]; // 1136
+		u32 TextureFeedbackFrame      = 0; // texture streaming feedback, see StreamingSystem
+		u32 TextureFeedbackAnisotropy = 0; // 0: no feedback, else the material sampler's anisotropy; 1136
 
 		HSkySettings Sky;
 		GPUVolumetricFogSettings VolumetricFog;

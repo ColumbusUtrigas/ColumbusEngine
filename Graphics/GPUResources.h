@@ -25,6 +25,15 @@ namespace Columbus
 	//   frames that could read it have finished
 	// - whoever adds an entry removes it; the table never owns textures
 	// - changes reach the GPU on Flush(); nothing is re-uploaded unless it changed
+	//
+	// Set 0 (must match Shaders/GPUScene.hlsli):
+	// - binding 0: SamplerState[3], the material samplers by TextureAddressMode (repeat, mirror,
+	//   clamp), anisotropic from r.Anisotropy (DeviceVulkan::GetMaterialSampler)
+	// - binding 1: the texture info table, a byte per slot (GPUTEXTURE_INFO_*): what the shader
+	//   needs to know about the texture besides its image, owned by the texture
+	// - binding 2: Texture2D[MaxTextures], the bindless images (last: variable count)
+	// One copy of the set per frame in flight, rewritten when its frame starts (image swaps,
+	// sampler changes); the info table is one buffer, updated in command order.
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// shared GPU tables
@@ -34,6 +43,10 @@ namespace Columbus
 	public:
 		// must match Textures[] in Shaders/GPUScene.hlsli
 		static constexpr int MaxTextures  = 2000;
+
+		// texture info byte, must match GPUTEXTURE_INFO_* in Shaders/GPUScene.hlsli
+		static constexpr u8 TextureInfoAddressMask = 0x3; // TextureAddressMode, the sampler index
+		static constexpr u8 TextureInfoNormalRG    = 0x4; // two channel normal map (BC5): z rebuilt
 		static constexpr int MaxMaterials = 8192;
 
 		static constexpr int InvalidSlot = -1;
@@ -46,6 +59,9 @@ namespace Columbus
 		// slot (streaming, video, render targets); materials using the slot follow.
 		HGPUTexture AddTexture(Texture2* Texture);
 		void        UpdateTexture(HGPUTexture Handle, Texture2* Texture);
+		// The texture behind the slot changed its image (DeviceVulkan::SwapTextureImages) or its
+		// settings: rewrite the slot, frame by frame like UpdateTexture, and its info byte.
+		void        RefreshTexture(HGPUTexture Handle);
 		void        RemoveTexture(HGPUTexture Handle);
 
 		// Materials: Add and Update pack the material (factors and its textures' slots) into
@@ -63,15 +79,15 @@ namespace Columbus
 		const TStableSparseArray<GPUMaterialCompact>& GetMaterialTable() const { return Materials; }
 
 		// Frame boundary, called by the device: retires removed slots and applies texture
-		// swaps to the descriptor set copy of the frame that starts.
+		// swaps and sampler changes to the descriptor set copy of the frame that starts.
 		void BeginFrame();
 
-		// Writes new slots into the descriptor sets and schedules dirty materials on the
-		// upload ring. Called by every scene upload before the ring is flushed.
+		// Writes new slots into the descriptor sets and schedules dirty materials and texture
+		// info on the upload ring. Called by every scene upload before the ring is flushed.
 		void Flush();
 
 		// What renderers bind: set 0 (bindless textures) and the materials buffer.
-		VkDescriptorSet GetTextureSet(bool bCombinedSampler) const;
+		VkDescriptorSet GetTextureSet() const { return TextureSets[CurrentCopy]; }
 		Buffer*         GetMaterialsBuffer() const { return MaterialsBuffer; }
 
 	private:
@@ -85,18 +101,24 @@ namespace Columbus
 
 		GPUMaterialCompact PackMaterial(const Material& Mat) const;
 		void WriteTextureSlot(int Copy, HGPUTexture Handle);
+		void WriteSamplers(int Copy);
+		void UpdateTextureInfo(HGPUTexture Handle);
 
 		DeviceVulkan* Device = nullptr;
 
 		TStableSparseArray<Texture2*>          Textures;
 		TStableSparseArray<GPUMaterialCompact> Materials; // packed copies, as uploaded
 
-		// one descriptor set copy per frame in flight, combined and non-combined
-		VkDescriptorSetLayout TextureLayout            = VK_NULL_HANDLE;
-		VkDescriptorSetLayout TextureLayoutNonCombined = VK_NULL_HANDLE;
-		VkDescriptorSet TextureSets           [MaxFramesInFlight]{};
-		VkDescriptorSet TextureSetsNonCombined[MaxFramesInFlight]{};
+		// one descriptor set copy per frame in flight
+		VkDescriptorSetLayout TextureLayout = VK_NULL_HANDLE;
+		VkDescriptorSet TextureSets[MaxFramesInFlight]{};
+		u32 SamplerAnisotropy[MaxFramesInFlight]{}; // what each copy's samplers were made with
 		int CurrentCopy = 0;
+
+		// a byte per slot, as uploaded; changed words go up on Flush
+		Buffer*          TextureInfoBuffer = nullptr;
+		u8               TextureInfo[MaxTextures]{};
+		std::vector<u32> DirtyTextureInfoWords;
 
 		// new slots: written into every copy on Flush (a slot nobody reads is safe to write)
 		std::vector<HGPUTexture> NewTextures;

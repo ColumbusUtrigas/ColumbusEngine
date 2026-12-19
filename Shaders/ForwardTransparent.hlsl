@@ -1,5 +1,7 @@
 #pragma pack_matrix(row_major)
 
+#define TEXTURE_FEEDBACK 1 // reports what detail the sampled textures need, see GPUScene.hlsli
+
 #include "BRDF.hlsli"
 #include "GPUScene.hlsli"
 
@@ -186,6 +188,7 @@ float3 SampleRoughRefraction(float2 ScreenUV, float3 TangentNormal, float Roughn
 
 float4 PSMain(VS_TO_PS In) : SV_Target
 {
+    GPUScene::TextureFeedbackBegin((uint2)In.Pos.xy);
     GPUMaterialSampledData Material = GPUScene::SampleMaterial(In.MaterialId, In.Uv);
 
     float3x3 TBN = float3x3(normalize(In.Tangent), normalize(In.Bitangent), normalize(In.Normal));

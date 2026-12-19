@@ -287,7 +287,6 @@ namespace Columbus::RadianceCache
 		BeginFrame(Graph, Buffers, Clear);
 
 		UpdateShader::Parameters Update;
-		Update.Scene.UseCombinedSampler = false;
 		Update.Depth = Textures.GBufferDS;
 		Update.Normal = Textures.GBufferNormal;
 		Update.GBufferRoughness = Textures.GBufferRoughness;

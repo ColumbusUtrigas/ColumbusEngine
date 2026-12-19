@@ -289,7 +289,7 @@ namespace Columbus
 				const std::string RelativePath = AssetSystem::Get().MakePathRelativeToBakedFolder(Path);
 				if (Host.Find(RelativePath) == nullptr)
 				{
-					Texture2* LoadedTexture = LoadTextureAssetForRuntime(World.Device, Path);
+					Texture2* LoadedTexture = LoadTextureAssetForEditing(World.Device, Path);
 					if (LoadedTexture != nullptr)
 					{
 						HTextureEditorState& Document = Host.Create();
@@ -534,7 +534,7 @@ namespace Columbus
 	bool OpenTextureAsset(HTextureEditorState& TextureState, SPtr<DeviceVulkan> Device, const std::string& RelativePath)
 	{
 		const std::filesystem::path AbsolutePath = std::filesystem::path(GCurrentProject->DataPath) / RelativePath;
-		Texture2* LoadedTexture = LoadTextureAssetForRuntime(Device, AbsolutePath.string().c_str());
+		Texture2* LoadedTexture = LoadTextureAssetForEditing(Device, AbsolutePath.string().c_str());
 		if (LoadedTexture == nullptr)
 		{
 			return false;

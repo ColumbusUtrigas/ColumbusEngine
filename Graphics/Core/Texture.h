@@ -168,6 +168,9 @@ namespace Columbus
 		MipGenMode MipGen = MipGenMode::Default;
 		TextureAddressMode AddressMode = TextureAddressMode::Repeat;
 		int MaxSize = 0;
+		// Streaming (no recook): mips no larger than this, in texels on the larger side, are always
+		// resident; finer ones stream in when wanted. 0 keeps every mip resident (UI, always sharp).
+		int MinResidentSize = 64;
 	};
 
 	struct TextureStoredPixels
@@ -186,6 +189,10 @@ namespace Columbus
 	// Slot of a texture in the shared bindless table, see GPUResources.
 	using HGPUTexture = TStableSparseArray<Texture2*>::Handle;
 
+	// A texture's entry in the streaming system, see StreamingSystem.
+	struct HStreamedTextureState;
+	using HStreamedTexture = TStableSparseArray<HStreamedTextureState*>::Handle;
+
 	class Texture2
 	{
 	private:
@@ -201,9 +208,10 @@ namespace Columbus
 		TextureImportSettings ImportSettings;
 		TextureStoredPixels Source;
 		TextureStoredPixels Cooked;
-
 		// Bindless slot, set by whoever added the texture to GPUResources (the asset loader for assets).
 		HGPUTexture GPU;
+		// Streaming entry, set by the asset loader when the texture streams.
+		HStreamedTexture Streaming;
 
 		const TextureDesc2& GetDesc() const { return _Desc; }
 		u64 GetSize() const { return Size; }
@@ -252,6 +260,7 @@ namespace Columbus
 
 	protected:
 		TextureView(Texture2* Texture, const TextureViewDesc& Desc) : Texture(Texture), Desc(Desc) {}
+		friend class DeviceVulkan; // SwapTextureImages moves views between textures
 
 	public:
 		Texture2* GetTexture() const { return Texture; }

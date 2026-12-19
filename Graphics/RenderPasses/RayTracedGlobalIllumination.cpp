@@ -587,7 +587,6 @@ namespace Columbus
 		};
 
 		RayTracedGIShader::Parameters Trace;
-		Trace.Scene.UseCombinedSampler = false;
 		Trace.Cache = Textures.RadianceCache.Query;
 		Trace.Cache.Enabled = UseRadianceCache;
 

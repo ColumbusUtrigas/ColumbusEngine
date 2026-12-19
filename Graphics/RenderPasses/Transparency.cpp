@@ -373,7 +373,6 @@ namespace Columbus
 
 		TransparencyPassData PassData;
 		PassData.ReflectionCaptures = Context.BakedLighting.ReflectionCaptures;
-		PassData.MeshPassParams.Scene.UseCombinedSampler = false;
 		PassData.MeshPassParams.RefractionPyramid = Pyramid;
 		ReflectionCaptures::SetShaderResources(PassData.MeshPassParams.ReflectionCaptures, PassData.ReflectionCaptures, Graph.Scene->BRDF_LUT);
 		Dependencies.Bind<ForwardTransparentShader>(PassData.MeshPassParams);

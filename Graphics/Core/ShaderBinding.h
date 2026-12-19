@@ -65,9 +65,9 @@ namespace Columbus
 		ShaderType Stages = ShaderType::AllGraphics;
 	};
 
+	// Binds the device's GPUResources set (0) and the scene set (1), see Shaders/GPUScene.hlsli
 	struct ShaderGPUScene
 	{
-		bool UseCombinedSampler = true;
 	};
 
 	struct ShaderStaticSampler

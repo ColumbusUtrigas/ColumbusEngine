@@ -91,7 +91,18 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
 
     int matid = Mesh.MaterialId;
 
+#ifdef PAYLOAD_HAS_RAY_CONE
+    // texture detail from the ray's footprint (GPUScene.hlsli MaterialCoordsRayCone); without a cone
+    // (GI, probes) the finest resident mip, and no streaming feedback
+    GPUScene::TextureFeedbackSet(payload.Feedback != 0);
+    const float3x4 ObjectToWorld = ObjectToWorld3x4();
+    GPUScene::MaterialCoords Coords = GPUScene::MaterialCoordsRayCone(uv, payload.ConeWidth + payload.ConeSpread * RayTCurrent(), WorldRayDirection(),
+        mul(ObjectToWorld, float4(vert1.Position, 1)), mul(ObjectToWorld, float4(vert2.Position, 1)), mul(ObjectToWorld, float4(vert3.Position, 1)),
+        vert1.UV, vert2.UV, vert3.UV);
+    GPUMaterialSampledData Material = GPUScene::SampleMaterial(matid, Coords);
+#else
     GPUMaterialSampledData Material = GPUScene::SampleMaterial(matid, uv);
+#endif
     float3x3 TBN = float3x3(tangent, bitangent, normal);
     float3 shadingNormal = normalize(mul(Material.Normal, TBN));
 

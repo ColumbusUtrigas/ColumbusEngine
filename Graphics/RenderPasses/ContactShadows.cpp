@@ -87,7 +87,7 @@ namespace Columbus
 
 		struct Parameters
 		{
-			ShaderGPUScene       Scene { .UseCombinedSampler = false };
+			ShaderGPUScene       Scene;
 			ShaderSampledTexture Depth { TextureBindingFlags::AspectDepth };
 			ShaderStorageTexture Output;
 			ShaderPushConstants<ContactShadowsSunParameters> Constants { {}, ShaderType::Compute };

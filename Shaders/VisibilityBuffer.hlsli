@@ -66,10 +66,10 @@ float4 InterpolateVis(float3 W, float4 A0, float4 A1, float4 A2) { return A0 * W
 // One tile of SampleLightmapSH: four bilinear taps at the B-spline tap centres H0/H1, weighted G0/G1
 float3 SampleLightmapSHTile(int Texture, float2 Offset, float2 InvTextureSize, float2 H0, float2 H1, float2 G0, float2 G1)
 {
-    const float3 S00 = GPUScene::Textures[NonUniformResourceIndex(Texture)].SampleLevel(GPUScene::GPUSceneSampler, (Offset + float2(H0.x, H0.y)) * InvTextureSize, 0).rgb;
-    const float3 S10 = GPUScene::Textures[NonUniformResourceIndex(Texture)].SampleLevel(GPUScene::GPUSceneSampler, (Offset + float2(H1.x, H0.y)) * InvTextureSize, 0).rgb;
-    const float3 S01 = GPUScene::Textures[NonUniformResourceIndex(Texture)].SampleLevel(GPUScene::GPUSceneSampler, (Offset + float2(H0.x, H1.y)) * InvTextureSize, 0).rgb;
-    const float3 S11 = GPUScene::Textures[NonUniformResourceIndex(Texture)].SampleLevel(GPUScene::GPUSceneSampler, (Offset + float2(H1.x, H1.y)) * InvTextureSize, 0).rgb;
+    const float3 S00 = GPUScene::Textures[NonUniformResourceIndex(Texture)].SampleLevel(GPUScene::TextureSampler(Texture), (Offset + float2(H0.x, H0.y)) * InvTextureSize, 0).rgb;
+    const float3 S10 = GPUScene::Textures[NonUniformResourceIndex(Texture)].SampleLevel(GPUScene::TextureSampler(Texture), (Offset + float2(H1.x, H0.y)) * InvTextureSize, 0).rgb;
+    const float3 S01 = GPUScene::Textures[NonUniformResourceIndex(Texture)].SampleLevel(GPUScene::TextureSampler(Texture), (Offset + float2(H0.x, H1.y)) * InvTextureSize, 0).rgb;
+    const float3 S11 = GPUScene::Textures[NonUniformResourceIndex(Texture)].SampleLevel(GPUScene::TextureSampler(Texture), (Offset + float2(H1.x, H1.y)) * InvTextureSize, 0).rgb;
     return G0.y * (G0.x * S00 + G1.x * S10) + G1.y * (G0.x * S01 + G1.x * S11);
 }
 

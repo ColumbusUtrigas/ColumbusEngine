@@ -41,6 +41,7 @@ namespace Columbus
 
 	class DeviceVulkan;
 	class GPUResources;
+	class StreamingSystem;
 	class ShaderCache;
 	struct ShaderHotReload;
 	class ComputePipelineVulkan;
@@ -203,6 +204,8 @@ namespace Columbus
 		// Textures and materials shared by every scene and renderer on this device, see
 		// Graphics/GPUResources.h. Created with the device by InstanceVulkan::CreateDevice.
 		GPUResources* Resources = nullptr;
+		// Streams resources (texture mips) in and out within budgets; see StreamingSystem.
+		StreamingSystem* Streaming = nullptr;
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR _AccelerationStructureFeatures;
 
 		VkPhysicalDeviceRayTracingPipelinePropertiesKHR _RayTracingProperties;
@@ -308,12 +311,21 @@ namespace Columbus
 		void      UploadTextureMipData(Texture2* Tex, int Mip, int Layer, const void* Data);
 		void      DestroyTexture(Texture2* Tex);
 		void      DestroyTextureDeferred(Texture2* Tex);
+		// Swaps the images (with their memory, layout, views, desc and size) of two textures, so a
+		// texture can change its image (streaming more or fewer mips) without changing identity.
+		void      SwapTextureImages(Texture2* A, Texture2* B);
 
 		Sampler* CreateSampler(const SamplerDesc& Desc);
 		void     DestroySampler(Sampler* Sam);
 
 		// creates a sampler only once
 		Sampler* GetStaticSampler(const SamplerDesc& Desc);
+
+		// What material textures sample with (GPUResources set 0, one per address mode): linear,
+		// anisotropic filtering from r.Anisotropy, clamped to what the device supports. A static
+		// sampler, so a change of the setting gives another one: holders compare and rewrite.
+		Sampler* GetMaterialSampler(TextureAddressMode AddressMode);
+		u32      GetMaterialAnisotropy() const;
 
 		// helper to create a static sampler with template args
 		template <TextureFilter2 Filter=TextureFilter2::Linear, TextureAddressMode Address = TextureAddressMode::ClampToEdge>

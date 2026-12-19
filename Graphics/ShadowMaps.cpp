@@ -1175,7 +1175,6 @@ namespace Columbus
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
 		ShadowDepthShader::Parameters ShaderParams;
-		ShaderParams.Scene.UseCombinedSampler = false;
 		Dependencies.Bind<ShadowDepthShader>(ShaderParams);
 
 		char Name[64];

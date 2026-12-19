@@ -1,10 +1,17 @@
-// Starts occluded; only the miss shader marks the ray as lit.
+// Starts occluded; only the miss shader marks the ray as lit. The cone (see GPUScene.hlsli
+// MaterialCoordsRayCone) picks the alpha mip of masked casters, and reports it as texture
+// streaming feedback when the pixel is one that reports. Soft shadows would allow a wider cone;
+// this one stays sharp.
 struct Payload
 {
 	float Visibility;
+	float ConeWidth;  // at the origin
+	float ConeSpread; // per unit of distance
+	uint  Feedback;
 };
 
 #define PAYLOAD_TYPE Payload
+#define TEXTURE_FEEDBACK 1
 
 #include "../GPUScene.hlsli"
 
@@ -124,7 +131,7 @@ bool LightCanContribute(GPULight Light, float3 Origin, float3 N, bool Transmissi
 	}
 }
 
-float TraceLightShadow(GPULight Light, float3 Origin, float RayBias, uint RngState)
+float TraceLightShadow(GPULight Light, float3 Origin, float RayBias, uint RngState, uint2 Pixel)
 {
 	RayTracedLightSample LightSample = SampleRayTracedLight(Light, Origin, Random::UniformDistrubition2d(RngState));
 
@@ -143,8 +150,14 @@ float TraceLightShadow(GPULight Light, float3 Origin, float RayBias, uint RngSta
 
 	// Any intersection occludes, so stop at the first accepted one. Opaque instances skip
 	// any-hit entirely; alpha-masked instances are FORCE_NO_OPAQUE and filtered in AnyHit.
+	// A shadow pixel needs its casters resolved to a pixel's width at the receiver: rays to the sun
+	// are parallel, so it stays; rays to a local light narrow to it.
+	GPUScene::TextureFeedbackBegin(Pixel);
 	Payload ShadowPayload;
 	ShadowPayload.Visibility = 0.0;
+	ShadowPayload.ConeWidth  = GPUScene::PixelFootprint(Origin, (float)GPUScene::GPUSceneScene[0].RenderSize.y);
+	ShadowPayload.ConeSpread = Light.Type == GPULIGHT_DIRECTIONAL ? 0.0 : -ShadowPayload.ConeWidth / max(LightSample.Distance, 1e-3);
+	ShadowPayload.Feedback   = GPUScene::TextureFeedbackActive() ? 1u : 0u;
 	TraceRay(AccelerationStructure, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, RT_INSTANCE_MASK_SHADOW_CASTER, 0, 0, 0, Ray, ShadowPayload);
 	return ShadowPayload.Visibility;
 }
@@ -227,7 +240,7 @@ void ShadeShadowPixel(GPULight Light, uint OutputIndex, uint LightId, ShadowPixe
 		return;
 	}
 
-	WriteShadow(OutputIndex, P.Pixel, TraceLightShadow(Light, P.Origin, P.RayBias, Random::Hash(P.RngState + Random::Hash(LightId))));
+	WriteShadow(OutputIndex, P.Pixel, TraceLightShadow(Light, P.Origin, P.RayBias, Random::Hash(P.RngState + Random::Hash(LightId)), P.Pixel));
 }
 
 // One light for a thread's pixels. Without checkerboarding only A is used. With it, A is the
@@ -243,7 +256,7 @@ void ShadeShadowLight(GPULight Light, uint OutputIndex, uint LightId, ShadowPixe
 			return;
 		}
 
-		const float Visibility = TraceLightShadow(Light, A.Origin, A.RayBias, Random::Hash(A.RngState + Random::Hash(LightId)));
+		const float Visibility = TraceLightShadow(Light, A.Origin, A.RayBias, Random::Hash(A.RngState + Random::Hash(LightId)), A.Pixel);
 		WriteShadow(OutputIndex, A.Pixel, Visibility);
 		WriteShadow(OutputIndex, B.Pixel, Visibility);
 		return;
@@ -346,7 +359,9 @@ void AnyHit(inout Payload payload, BuiltInTriangleIntersectionAttributes attrib)
 {
 	const float3 Barycentrics = float3(1.0f - attrib.barycentrics.x - attrib.barycentrics.y, attrib.barycentrics.x, attrib.barycentrics.y);
 
-	if (GPUScene::ShouldIgnoreAlphaMaskedHit(InstanceID(), PrimitiveIndex(), Barycentrics))
+	GPUScene::TextureFeedbackSet(payload.Feedback != 0);
+	const float ConeWidth = payload.ConeWidth + payload.ConeSpread * RayTCurrent();
+	if (GPUScene::ShouldIgnoreAlphaMaskedHit(InstanceID(), PrimitiveIndex(), Barycentrics, ConeWidth, WorldRayDirection()))
 	{
 		IgnoreHit();
 	}

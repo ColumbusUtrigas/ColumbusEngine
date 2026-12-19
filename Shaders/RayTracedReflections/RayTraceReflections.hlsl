@@ -6,7 +6,14 @@ struct RayPayload
 	float3 Normal;
 	uint   ObjectId;
 	float2 RoughnessMetallic;
+	// Ray cone for the hit's texture detail and streaming feedback, see GPUScene.hlsli
+	// MaterialCoordsRayCone. The spread is the pixel's: roughness and curvature would widen it.
+	float ConeWidth;
+	float ConeSpread;
+	uint  Feedback;
 };
+#define PAYLOAD_HAS_RAY_CONE 1
+#define TEXTURE_FEEDBACK 1
 
 #if USE_SHARC
 #define SHARC_UPDATE 0
@@ -110,6 +117,10 @@ void RayGen()
 	const float MaxDistance = 5000.0f;
 
 	RayPayload payload;
+	GPUScene::TextureFeedbackBegin(pixel);
+	payload.ConeWidth  = GPUScene::PixelFootprint(WP, (float)launchDim.y);
+	payload.ConeSpread = GPUScene::PixelSpreadAngle((float)launchDim.y);
+	payload.Feedback   = GPUScene::TextureFeedbackActive() ? 1u : 0u;
 	
 	const float3 RayOrigin = WP + Normal * 0.03f;
 

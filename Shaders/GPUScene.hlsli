@@ -59,7 +59,8 @@ struct GPUSceneStruct
 	uint DecalsCount;
 	
     uint DebugFlags; // unused, reserved for debug views
-    uint _pad[2];
+    uint TextureFeedbackFrame;      // texture streaming feedback, see WriteTextureFeedback
+    uint TextureFeedbackAnisotropy; // 0: no feedback, else the scene sampler's anisotropy
 	
     SkySettings Sky;
 	GPUVolumetricFogSettings VolumetricFog;
@@ -200,9 +201,7 @@ struct GPUSceneMaterialCompact
     int    _Pad0, _Pad1, _Pad2; // 176
 };
 
-#define GPUMATERIAL_FLAG_NORMAL_RG      1
 #define GPUMATERIAL_FLAG_TWO_SIDED      2
-#define GPUMATERIAL_FLAG_COAT_NORMAL_RG 4
 #define GPUMATERIAL_FLAG_TRANSMISSION   8
 #define GPUMATERIAL_FLAG_LAYERS         16 // coat, thin film or anisotropy: shading tier 1
 #define GPUMATERIAL_FLAG_GLINTS_RETRO   32 // glints or retroreflection: shading tier 2
@@ -257,13 +256,42 @@ namespace GPUScene
 	#define GPUSCENE_TEXTURES_SET 0
 	#define GPUSCENE_SCENE_SET 1
 	
-	[[vk::binding(0, GPUSCENE_TEXTURES_SET)]] Texture2D    Textures[2000];
+	// Set 0 is GPUResources (see its header): the material samplers by address mode, a byte of
+	// info per texture, the bindless images
+	[[vk::binding(0, GPUSCENE_TEXTURES_SET)]] SamplerState      TextureSamplers[3];
+	[[vk::binding(1, GPUSCENE_TEXTURES_SET)]] ByteAddressBuffer TextureInfo;
+	[[vk::binding(2, GPUSCENE_TEXTURES_SET)]] Texture2D         Textures[2000];
+
+	#define GPUTEXTURE_INFO_ADDRESS_MASK 0x3 // TextureAddressMode: repeat, mirrored repeat, clamp
+	#define GPUTEXTURE_INFO_NORMAL_RG    0x4 // two channel normal map (BC5)
 
 	[[vk::binding(0, GPUSCENE_SCENE_SET)]] StructuredBuffer<GPUSceneStruct>          GPUSceneScene;
 	[[vk::binding(1, GPUSCENE_SCENE_SET)]] StructuredBuffer<GPULight>                GPUSceneLights;
 	[[vk::binding(2, GPUSCENE_SCENE_SET)]] StructuredBuffer<GPUSceneMeshCompact>     GPUSceneMeshes;
 	[[vk::binding(3, GPUSCENE_SCENE_SET)]] StructuredBuffer<GPUSceneMaterialCompact> GPUSceneMaterials;
-    [[vk::binding(4, GPUSCENE_SCENE_SET)]] SamplerState                              GPUSceneSampler;
+	// Texture streaming feedback (Graphics/StreamingSystem.h): a uint per bindless slot
+	[[vk::binding(4, GPUSCENE_SCENE_SET)]] RWByteAddressBuffer                       GPUSceneTextureFeedback;
+
+	// The texture's info byte (GPUTEXTURE_INFO_*), 0 for no texture
+	uint GetTextureInfo(int TextureId)
+	{
+		if (TextureId < 0)
+		{
+			return 0;
+		}
+		return (TextureInfo.Load(TextureId & ~3) >> ((TextureId & 3) * 8)) & 0xFF;
+	}
+
+	// The material sampler for the texture: its own address mode, anisotropic filtering
+	SamplerState TextureSampler(int TextureId)
+	{
+		return TextureSamplers[NonUniformResourceIndex(GetTextureInfo(TextureId) & GPUTEXTURE_INFO_ADDRESS_MASK)];
+	}
+
+	bool IsTextureNormalRG(int TextureId)
+	{
+		return (GetTextureInfo(TextureId) & GPUTEXTURE_INFO_NORMAL_RG) != 0;
+	}
 	
     uint GetLightsCount()
     {
@@ -477,14 +505,153 @@ namespace GPUScene
         return Result;
     }
 
+#if defined(TEXTURE_FEEDBACK) && !defined(GPU_SCENE_NO_BINDINGS)
+    // Texture streaming feedback: passes that define TEXTURE_FEEDBACK and call TextureFeedbackBegin
+    // per pixel report, for a rotating 1 in 16 pixel tiles, how finely each texture they sample is needed
+    // (the visible surfaces from TextureFeedback.hlsl, forward transparent, shadow maps, rays):
+    // the largest log2 of texels per UV unit along the texture's longer side, (x + 8) * 32 as a uint
+    // per bindless slot (0 = unseen). The streaming system turns it into a mip with the texture's
+    // full size. It is the hardware's mip choice with the scene sampler: each axis of the UV change
+    // in texels; without anisotropy the longer change picks the mip, with anisotropic filtering N
+    // (up to N samples along the longer change) max(shorter, longer / N) does. Mips keep the aspect,
+    // so the resident size gives each axis's share of the longer side.
+    static bool GTextureFeedback = false;
+
+    // The rotation is over 8x8 pixel tiles, one in each 4x4 of tiles per frame: a tile is one to a
+    // few waves (64 lanes; 32 on NVIDIA, 8 to 32 on Intel), so whole waves report or skip (a pixel
+    // pattern puts a few reporting lanes in every wave, and the wave runs the reporting code for
+    // them). Only the speed depends on how lanes map to tiles. Each pixel reports every 16 frames.
+    #define TEXTURE_FEEDBACK_TILE 8u
+    bool IsTextureFeedbackTile(uint2 Pixel, uint Frame)
+    {
+        const uint2 Tile = Pixel / TEXTURE_FEEDBACK_TILE;
+        return ((Tile.x & 3u) | ((Tile.y & 3u) << 2)) == (Frame & 15u);
+    }
+
+    void TextureFeedbackBegin(uint2 Pixel)
+    {
+        const uint Frame = GPUSceneScene[0].TextureFeedbackFrame;
+        GTextureFeedback = GPUSceneScene[0].TextureFeedbackAnisotropy != 0 && IsTextureFeedbackTile(Pixel, Frame);
+    }
+
+    // The encoded value for the texture (see above)
+    uint EncodeTextureFeedback(int TextureId, float2 Ddx, float2 Ddy)
+    {
+        uint Width, Height;
+        Textures[NonUniformResourceIndex(TextureId)].GetDimensions(Width, Height);
+        const float2 Aspect    = float2(Width, Height) / (float)max(max(Width, Height), 1u);
+        const float  RhoX      = length(Ddx * Aspect);
+        const float  RhoY      = length(Ddy * Aspect);
+        const float  MaxAniso  = (float)max(GPUSceneScene[0].TextureFeedbackAnisotropy, 1u);
+        const float  Rho       = max(max(min(RhoX, RhoY), max(RhoX, RhoY) / MaxAniso), 1e-8);
+        const float Log2Texels = -log2(Rho);
+        return (uint)clamp((Log2Texels + 8.0) * 32.0, 1.0, 65535.0);
+    }
+
+#if defined(PIXEL_SHADER)
+    // Vulkan lets helper lanes (quad padding for derivatives) take part in wave operations, but
+    // their writes are discarded: one must never be the lane that writes a merged report
+    [[vk::ext_builtin_input(/* HelperInvocation */ 23)]] static const bool GTextureFeedbackHelperLane;
+#endif
+
+    void RaiseTextureFeedback(int TextureId, uint Encoded)
+    {
+        uint Previous;
+        GPUSceneTextureFeedback.InterlockedMax((uint)TextureId * 4u, Encoded, Previous);
+    }
+
+    // Lanes reporting the same texture merge their values first, so a texture costs one atomic per
+    // wave, not one per lane: lanes of a wave mostly see the same few textures, and atomics on one
+    // address are serialised (contention). Wave operations are on the active lanes, so the call may
+    // be divergent, and nothing depends on the wave size (8 to 128 lanes). Ray tracing stages write
+    // per lane: their lanes are grouped by the hardware.
+    void WriteTextureFeedback(int TextureId, float2 Ddx, float2 Ddy)
+    {
+#if defined(MISS_SHADER) || defined(ANYHIT_SHADER) || defined(CLOSEST_HIT_SHADER) || defined(RAYGEN_SHADER)
+        if (!GTextureFeedback || TextureId < 0)
+            return;
+        RaiseTextureFeedback(TextureId, EncodeTextureFeedback(TextureId, Ddx, Ddy));
+#else
+        bool Pending = GTextureFeedback && TextureId >= 0;
+#if defined(PIXEL_SHADER)
+        Pending = Pending && !GTextureFeedbackHelperLane;
+#endif
+        const uint Encoded = Pending ? EncodeTextureFeedback(TextureId, Ddx, Ddy) : 0;
+        while (WaveActiveAnyTrue(Pending))
+        {
+            if (Pending)
+            {
+                const int  First = WaveReadLaneFirst(TextureId);
+                if (TextureId == First)
+                {
+                    const uint Merged = WaveActiveMax(Encoded);
+                    if (WaveIsFirstLane())
+                    {
+                        RaiseTextureFeedback(First, Merged);
+                    }
+                    Pending = false;
+                }
+            }
+        }
+#endif
+    }
+
+    // Ray tracing: the ray generation decides (TextureFeedbackBegin) and passes it in the payload;
+    // hit shaders set it from there.
+    bool TextureFeedbackActive() { return GTextureFeedback; }
+    void TextureFeedbackSet(bool Enabled) { GTextureFeedback = Enabled; }
+#else
+    void TextureFeedbackBegin(uint2 Pixel) {}
+    void WriteTextureFeedback(int TextureId, float2 Ddx, float2 Ddy) {}
+    bool TextureFeedbackActive() { return false; }
+    void TextureFeedbackSet(bool Enabled) {}
+#endif
+
+    // Ray cones (Akenine-Moller et al., "Texture Level of Detail Strategies for Real-Time Ray
+    // Tracing", Ray Tracing Gems ch. 20): a ray carries the width of its footprint, which changes
+    // by a spread per unit of distance. At a hit the width and the triangle's UV per world unit give
+    // the UV footprint, passed on as explicit gradients: the sampler then picks the matching mip of
+    // what is resident (the finest resident one when that mip is not), and the feedback reports it.
+    // Like the hardware with the scene sampler (no anisotropy), the footprint is isotropic.
+    float PixelSpreadAngle(float TraceHeight)
+    {
+        return 2.0 / (abs(GPUSceneScene[0].CameraCur.ProjectionMatrix[1][1]) * TraceHeight);
+    }
+
+    // Width of a pixel at a visible world position, for rays starting there
+    float PixelFootprint(float3 WorldPosition, float TraceHeight)
+    {
+        const float ViewDepth = dot(WorldPosition - GPUSceneScene[0].CameraCur.CameraPosition.xyz, GPUSceneScene[0].CameraCur.CameraForward.xyz);
+        return max(ViewDepth, 0.0) * PixelSpreadAngle(TraceHeight);
+    }
+
+    MaterialCoords MaterialCoordsRayCone(float2 UV, float ConeWidth, float3 RayDirection, float3 P0, float3 P1, float3 P2, float2 UV0, float2 UV1, float2 UV2)
+    {
+        const float3 Normal    = cross(P1 - P0, P2 - P0);
+        const float  WorldArea = max(length(Normal), 1e-12);
+        const float2 E1        = UV1 - UV0;
+        const float2 E2        = UV2 - UV0;
+        const float  UVArea    = abs(E1.x * E2.y - E1.y * E2.x);
+        const float  CosTheta  = max(abs(dot(Normal / WorldArea, RayDirection)), 0.01);
+        const float  Rho       = max(ConeWidth, 0.0) * sqrt(UVArea / WorldArea) / CosTheta;
+        return MaterialCoordsGrad(UV, float2(Rho, 0), float2(0, Rho));
+    }
+
     float4 SampleTextureWithDefault(int TextureId, float2 UV, float4 Default)
     {
         if (TextureId != -1)
         {
+#if defined(TEXTURE_FEEDBACK) && !(defined(MISS_SHADER) || defined(ANYHIT_SHADER) || defined(CLOSEST_HIT_SHADER) || defined(RAYGEN_SHADER) || defined(MATERIAL_SAMPLE_EXPLICIT_ONLY))
+            // the sample uses the gradients the feedback reports, so the mip it picks is the one asked for
+            const float2 Ddx = ddx(UV);
+            const float2 Ddy = ddy(UV);
+            WriteTextureFeedback(TextureId, Ddx, Ddy);
+            return Textures[NonUniformResourceIndex(TextureId)].SampleGrad(TextureSampler(TextureId), UV, Ddx, Ddy);
+#endif
 #if defined(MISS_SHADER) || defined(ANYHIT_SHADER) || defined(CLOSEST_HIT_SHADER) || defined(RAYGEN_SHADER) || defined(MATERIAL_SAMPLE_EXPLICIT_ONLY)
-			return Textures[NonUniformResourceIndex(TextureId)].SampleLevel(GPUSceneSampler, UV, 0);
+			return Textures[NonUniformResourceIndex(TextureId)].SampleLevel(TextureSampler(TextureId), UV, 0);
 #else
-            return Textures[NonUniformResourceIndex(TextureId)].Sample(GPUSceneSampler, UV);
+            return Textures[NonUniformResourceIndex(TextureId)].Sample(TextureSampler(TextureId), UV);
 #endif
 			
         }
@@ -498,7 +665,8 @@ namespace GPUScene
     {
         if (TextureId != -1 && Coords.Explicit)
         {
-            return Textures[NonUniformResourceIndex(TextureId)].SampleGrad(GPUSceneSampler, Coords.UV, Coords.Ddx, Coords.Ddy);
+            WriteTextureFeedback(TextureId, Coords.Ddx, Coords.Ddy);
+            return Textures[NonUniformResourceIndex(TextureId)].SampleGrad(TextureSampler(TextureId), Coords.UV, Coords.Ddx, Coords.Ddy);
         }
 
         return SampleTextureWithDefault(TextureId, Coords.UV, Default);
@@ -532,7 +700,7 @@ namespace GPUScene
         Result.Alpha    = AlbedoSample.a * Material.AlbedoFactor.a;
         Result.Emissive = SampleTextureWithDefault(Material.EmissiveId, UV, float4(1, 1, 1, 1)).rgb * Material.EmissiveFactor.rgb;
 
-        Result.Normal = DecodeMaterialNormal(SampleTextureWithDefault(Material.NormalId, UV, float4(0.5, 0.5, 1, 0)), (Material.Flags & GPUMATERIAL_FLAG_NORMAL_RG) != 0);
+        Result.Normal = DecodeMaterialNormal(SampleTextureWithDefault(Material.NormalId, UV, float4(0.5, 0.5, 1, 0)), IsTextureNormalRG(Material.NormalId));
 
         float3 ORM = SampleTextureWithDefault(Material.OrmId, UV, float4(1, Material.Roughness, Material.Metallic, 1)).rgb;
 
@@ -552,7 +720,7 @@ namespace GPUScene
             Layers.CoatWeight    = Material.CoatWeight;
             Layers.CoatRoughness = Material.CoatRoughness;
             Layers.CoatColour    = Material.CoatColour;
-            Layers.CoatNormal    = DecodeMaterialNormal(SampleTextureWithDefault(Material.CoatNormalId, UV, float4(0.5, 0.5, 1, 0)), (Material.Flags & GPUMATERIAL_FLAG_COAT_NORMAL_RG) != 0);
+            Layers.CoatNormal    = DecodeMaterialNormal(SampleTextureWithDefault(Material.CoatNormalId, UV, float4(0.5, 0.5, 1, 0)), IsTextureNormalRG(Material.CoatNormalId));
         }
 
         // KHR_materials_anisotropy: RG direction, B strength; the rotation turns the direction
@@ -631,7 +799,8 @@ namespace GPUScene
         return SampleTextureWithDefault(Material.AlbedoId, UV, float4(1,1,1,1)).a * Material.AlbedoFactor.a;
     }
 
-    bool SampleAlphaMaskHit(uint ObjectId, uint PrimitiveIndexValue, float3 Barycentrics, out float Alpha, out int ShadingMode, out float AlphaCutoff)
+    // ConeWidth: the ray's footprint at the hit, see MaterialCoordsRayCone
+    bool SampleAlphaMaskHit(uint ObjectId, uint PrimitiveIndexValue, float3 Barycentrics, float ConeWidth, float3 RayDirection, out float Alpha, out int ShadingMode, out float AlphaCutoff)
     {
         Alpha = 1.0f;
         ShadingMode = MATERIAL_SHADING_OPAQUE;
@@ -656,17 +825,21 @@ namespace GPUScene
         Vertex Vert2 = FetchVertex(NonUniformResourceIndex(ObjectId), NonUniformResourceIndex(PrimitiveIndexValue * 3 + 1));
         Vertex Vert3 = FetchVertex(NonUniformResourceIndex(ObjectId), NonUniformResourceIndex(PrimitiveIndexValue * 3 + 2));
 
+        const float3 P0 = mul(Mesh.Transform, float4(Vert1.Position, 1)).xyz;
+        const float3 P1 = mul(Mesh.Transform, float4(Vert2.Position, 1)).xyz;
+        const float3 P2 = mul(Mesh.Transform, float4(Vert3.Position, 1)).xyz;
         float2 UV = Vert1.UV * Barycentrics.x + Vert2.UV * Barycentrics.y + Vert3.UV * Barycentrics.z;
-        Alpha = SampleMaterialAlpha(Material, UV);
+        MaterialCoords Coords = MaterialCoordsRayCone(UV, ConeWidth, RayDirection, P0, P1, P2, Vert1.UV, Vert2.UV, Vert3.UV);
+        Alpha = SampleTextureWithDefault(Material.AlbedoId, Coords, float4(1, 1, 1, 1)).a * Material.AlbedoFactor.a;
         return true;
     }
 
-    bool ShouldIgnoreAlphaMaskedHit(uint ObjectId, uint PrimitiveIndexValue, float3 Barycentrics)
+    bool ShouldIgnoreAlphaMaskedHit(uint ObjectId, uint PrimitiveIndexValue, float3 Barycentrics, float ConeWidth, float3 RayDirection)
     {
         float Alpha;
         int ShadingMode;
         float AlphaCutoff;
-        SampleAlphaMaskHit(ObjectId, PrimitiveIndexValue, Barycentrics, Alpha, ShadingMode, AlphaCutoff);
+        SampleAlphaMaskHit(ObjectId, PrimitiveIndexValue, Barycentrics, ConeWidth, RayDirection, Alpha, ShadingMode, AlphaCutoff);
         return ShadingMode == MATERIAL_SHADING_MASKED && Alpha < AlphaCutoff;
     }
 #endif // GPU_SCENE_NO_BINDINGS

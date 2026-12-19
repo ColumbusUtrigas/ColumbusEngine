@@ -25,31 +25,34 @@ namespace Columbus
 		std::erase_if(Handles, [Handle](HandleType Other) { return SameHandle(Other, Handle); });
 	}
 
-	// Bindless texture array layout; must match the layout reflected from Textures[] in
-	// GPUScene.hlsli (see ReflectCompiledShaderBytecode), binding flags included.
-	static VkDescriptorSetLayout CreateTextureSetLayout(DeviceVulkan* Device, VkDescriptorType Type, u32 Count)
+	// Set 0 layout (see the header); must match the layout reflected from GPUScene.hlsli (see
+	// ReflectCompiledShaderBytecode), binding flags included: only the last array is variable.
+	static constexpr u32 TextureSetSamplers = 3; // one per TextureAddressMode
+
+	static VkDescriptorSetLayout CreateTextureSetLayout(DeviceVulkan* Device, u32 MaxTextures)
 	{
-		const VkDescriptorBindingFlags BindingFlags =
-			VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT |
-			VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
-			VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+		const VkDescriptorBindingFlags BindingFlags[] = {
+			0,
+			0,
+			VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT,
+		};
+
+		const VkDescriptorSetLayoutBinding Bindings[] = {
+			{ 0, VK_DESCRIPTOR_TYPE_SAMPLER,        TextureSetSamplers, VK_SHADER_STAGE_ALL, nullptr },
+			{ 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,                  VK_SHADER_STAGE_ALL, nullptr },
+			{ 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  MaxTextures,        VK_SHADER_STAGE_ALL, nullptr },
+		};
 
 		VkDescriptorSetLayoutBindingFlagsCreateInfo BindingFlagsInfo{};
 		BindingFlagsInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-		BindingFlagsInfo.bindingCount  = 1;
-		BindingFlagsInfo.pBindingFlags = &BindingFlags;
-
-		VkDescriptorSetLayoutBinding Binding{};
-		Binding.binding         = 0;
-		Binding.descriptorType  = Type;
-		Binding.descriptorCount = Count;
-		Binding.stageFlags      = VK_SHADER_STAGE_ALL;
+		BindingFlagsInfo.bindingCount  = (u32)std::size(BindingFlags);
+		BindingFlagsInfo.pBindingFlags = BindingFlags;
 
 		VkDescriptorSetLayoutCreateInfo LayoutInfo{};
 		LayoutInfo.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
 		LayoutInfo.pNext        = &BindingFlagsInfo;
-		LayoutInfo.bindingCount = 1;
-		LayoutInfo.pBindings    = &Binding;
+		LayoutInfo.bindingCount = (u32)std::size(Bindings);
+		LayoutInfo.pBindings    = Bindings;
 
 		VkDescriptorSetLayout Layout = VK_NULL_HANDLE;
 		VK_CHECK(vkCreateDescriptorSetLayout(Device->_Device, &LayoutInfo, nullptr, &Layout));
@@ -61,13 +64,18 @@ namespace Columbus
 
 	GPUResources::GPUResources(DeviceVulkan* InDevice) : Device(InDevice)
 	{
-		TextureLayout            = CreateTextureSetLayout(Device, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MaxTextures);
-		TextureLayoutNonCombined = CreateTextureSetLayout(Device, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MaxTextures);
+		BufferDesc InfoDesc;
+		InfoDesc.Size      = sizeof(TextureInfo);
+		InfoDesc.BindFlags = BufferType::UAV;
+		TextureInfoBuffer = Device->CreateBuffer(InfoDesc, TextureInfo);
+		Device->SetDebugName(TextureInfoBuffer, "GPUResources.TextureInfo");
 
+		TextureLayout = CreateTextureSetLayout(Device, MaxTextures);
 		for (int Copy = 0; Copy < MaxFramesInFlight; Copy++)
 		{
-			TextureSets[Copy]            = Device->CreateDescriptorSetUnbounded(TextureLayout, MaxTextures);
-			TextureSetsNonCombined[Copy] = Device->CreateDescriptorSetUnbounded(TextureLayoutNonCombined, MaxTextures);
+			TextureSets[Copy] = Device->CreateDescriptorSetUnbounded(TextureLayout, MaxTextures);
+			Device->UpdateDescriptorSet(TextureSets[Copy], 1, 0, TextureInfoBuffer);
+			WriteSamplers(Copy);
 		}
 
 		BufferDesc Desc;
@@ -82,12 +90,11 @@ namespace Columbus
 		for (int Copy = 0; Copy < MaxFramesInFlight; Copy++)
 		{
 			Device->FreeDescriptorSet(TextureSets[Copy]);
-			Device->FreeDescriptorSet(TextureSetsNonCombined[Copy]);
 		}
 
 		vkDestroyDescriptorSetLayout(Device->_Device, TextureLayout, nullptr);
-		vkDestroyDescriptorSetLayout(Device->_Device, TextureLayoutNonCombined, nullptr);
 
+		Device->DestroyBuffer(TextureInfoBuffer);
 		Device->DestroyBuffer(MaterialsBuffer);
 	}
 
@@ -127,6 +134,22 @@ namespace Columbus
 		{
 			Swapped.push_back(Handle);
 		}
+		UpdateTextureInfo(Handle);
+	}
+
+	void GPUResources::RefreshTexture(HGPUTexture Handle)
+	{
+		if (!Textures.IsValid(Handle))
+		{
+			return;
+		}
+
+		for (std::vector<HGPUTexture>& Swapped : SwappedTextures)
+		{
+			EraseHandle(Swapped, Handle);
+			Swapped.push_back(Handle);
+		}
+		UpdateTextureInfo(Handle);
 	}
 
 	void GPUResources::RemoveTexture(HGPUTexture Handle)
@@ -154,12 +177,42 @@ namespace Columbus
 			return;
 		}
 
-		Texture2*    Texture     = *Entry;
-		TextureView* View        = Device->GetDefaultTextureView(Texture);
-		Sampler*     SlotSampler = Device->GetStaticSampler(SamplerDesc::Create(TextureFilter2::Linear, Texture->ImportSettings.AddressMode));
+		Device->UpdateDescriptorSet(TextureSets[Copy], 2, Handle.index, Device->GetDefaultTextureView(*Entry));
+	}
 
-		Device->UpdateDescriptorSet(TextureSets[Copy], 0, Handle.index, View, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SlotSampler);
-		Device->UpdateDescriptorSet(TextureSetsNonCombined[Copy], 0, Handle.index, View);
+	void GPUResources::WriteSamplers(int Copy)
+	{
+		static constexpr TextureAddressMode Modes[TextureSetSamplers] = {
+			TextureAddressMode::Repeat, TextureAddressMode::MirroredRepeat, TextureAddressMode::ClampToEdge,
+		};
+
+		for (u32 i = 0; i < TextureSetSamplers; i++)
+		{
+			Device->UpdateDescriptorSet(TextureSets[Copy], 0, i, Device->GetMaterialSampler(Modes[i]));
+		}
+		SamplerAnisotropy[Copy] = Device->GetMaterialAnisotropy();
+	}
+
+	void GPUResources::UpdateTextureInfo(HGPUTexture Handle)
+	{
+		Texture2** Entry = Textures.Get(Handle);
+		if (Entry == nullptr || Handle.index >= (u32)MaxTextures)
+		{
+			return;
+		}
+
+		const Texture2* Texture = *Entry;
+		u8 Info = (u8)Texture->ImportSettings.AddressMode & TextureInfoAddressMask;
+		if (Texture->GetDesc().Format == TextureFormat::BC5)
+		{
+			Info |= TextureInfoNormalRG;
+		}
+
+		if (TextureInfo[Handle.index] != Info)
+		{
+			TextureInfo[Handle.index] = Info;
+			DirtyTextureInfoWords.push_back(Handle.index / 4);
+		}
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
@@ -173,12 +226,6 @@ namespace Columbus
 			return Texture != nullptr ? Slot(Texture->GPU) : InvalidSlot;
 		};
 
-		const auto IsBC5 = [](const AssetRef<Texture2>& Ref)
-		{
-			const Texture2* Texture = Ref.Get();
-			return Texture != nullptr && Texture->GetDesc().Format == TextureFormat::BC5;
-		};
-
 		const auto Saturate = [](float Value) { return Math::Clamp(Value, 0.0f, 1.0f); };
 		const auto SaturateColour = [](const Vector3& Value)
 		{
@@ -186,8 +233,6 @@ namespace Columbus
 		};
 
 		int Flags = 0;
-		if (IsBC5(Mat.Normal))     Flags |= GPUMATERIAL_FLAG_NORMAL_RG;
-		if (IsBC5(Mat.CoatNormal)) Flags |= GPUMATERIAL_FLAG_COAT_NORMAL_RG;
 		if (Mat.TwoSided)          Flags |= GPUMATERIAL_FLAG_TWO_SIDED;
 		if (Mat.Transmission > 0)  Flags |= GPUMATERIAL_FLAG_TRANSMISSION;
 		if (Mat.CoatWeight > 0 || Mat.ThinFilmWeight > 0 || Mat.Anisotropy > 0) Flags |= GPUMATERIAL_FLAG_LAYERS;
@@ -325,6 +370,11 @@ namespace Columbus
 		}
 		SwappedTextures[CurrentCopy].clear();
 
+		if (SamplerAnisotropy[CurrentCopy] != Device->GetMaterialAnisotropy())
+		{
+			WriteSamplers(CurrentCopy);
+		}
+
 		RunRetired(Textures, RetiredTextures);
 		RunRetired(Materials, RetiredMaterials);
 	}
@@ -337,8 +387,18 @@ namespace Columbus
 			{
 				WriteTextureSlot(Copy, Handle);
 			}
+			UpdateTextureInfo(Handle);
 		}
 		NewTextures.clear();
+
+		// a removed slot keeps its stale byte until reused: nothing reads it meanwhile
+		std::sort(DirtyTextureInfoWords.begin(), DirtyTextureInfoWords.end());
+		DirtyTextureInfoWords.erase(std::unique(DirtyTextureInfoWords.begin(), DirtyTextureInfoWords.end()), DirtyTextureInfoWords.end());
+		for (u32 Word : DirtyTextureInfoWords)
+		{
+			Device->UploadRing.UploadBuffer(TextureInfo + Word * 4, 4, Word * 4, TextureInfoBuffer);
+		}
+		DirtyTextureInfoWords.clear();
 
 		for (HGPUMaterial Handle : DirtyMaterials)
 		{
@@ -348,11 +408,6 @@ namespace Columbus
 			}
 		}
 		DirtyMaterials.clear();
-	}
-
-	VkDescriptorSet GPUResources::GetTextureSet(bool bCombinedSampler) const
-	{
-		return bCombinedSampler ? TextureSets[CurrentCopy] : TextureSetsNonCombined[CurrentCopy];
 	}
 
 }

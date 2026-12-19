@@ -1,3 +1,4 @@
+#define TEXTURE_FEEDBACK 1 // shadows need their casters' alpha detail too, see GPUScene.hlsli
 #include "GPUScene.hlsli"
 
 [[vk::push_constant]]
@@ -33,6 +34,7 @@ VertexOutput VSMain(uint VertexId : SV_VertexID)
 #if ALPHA_MASKED
 void PSMain(VertexOutput Input)
 {
+	GPUScene::TextureFeedbackBegin((uint2)Input.Position.xy);
 	GPUSceneMaterialCompact Material = GPUScene::GPUSceneMaterials[Input.MaterialId];
 	clip(GPUScene::SampleMaterialAlpha(Material, Input.UV) - Material.AlphaCutoff);
 }

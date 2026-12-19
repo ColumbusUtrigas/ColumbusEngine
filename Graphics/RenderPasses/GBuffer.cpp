@@ -25,6 +25,7 @@ namespace Columbus
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingPass);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterGBufferOverdrawStats);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingClassify);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterTextureFeedback);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterVBufferMeshes);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterVBufferFoliage);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0);
@@ -39,6 +40,7 @@ namespace Columbus
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading pass", "RenderGraphGPU", GpuCounterShadingPass);
 	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer Overdraw Stats", "RenderGraphGPU", GpuCounterGBufferOverdrawStats);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading Classify", "RenderGraphGPU", GpuCounterShadingClassify);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Texture Feedback", "RenderGraphGPU", GpuCounterTextureFeedback);
 	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer Meshes", "RenderGraphGPU", GpuCounterVBufferMeshes);   // within VBuffer
 	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer Foliage", "RenderGraphGPU", GpuCounterVBufferFoliage); // within VBuffer
 	// the tier dispatches may overlap on the GPU, so their times can add up to more than the pass
@@ -126,7 +128,7 @@ namespace Columbus
 
 		struct Parameters
 		{
-			ShaderGPUScene       Scene { .UseCombinedSampler = false };
+			ShaderGPUScene       Scene;
 			ShaderStorageTexture StatsDepth;
 			ShaderStorageTexture StatsShaded;
 			ShaderStorageTexture StatsQuadLanes;
@@ -168,7 +170,7 @@ namespace Columbus
 
 		struct Parameters
 		{
-			ShaderGPUScene       Scene { .UseCombinedSampler = false };
+			ShaderGPUScene       Scene;
 			ShaderSampledTexture VisBuffer;
 			ShaderStorageTexture Normal;
 			ShaderStorageTexture Roughness;
@@ -232,6 +234,27 @@ namespace Columbus
 	static constexpr u32 ShadingBinCount   = 6; // 3 tiers, with and without heavy lights
 	static constexpr u32 ShadingArgsStride = 3 * sizeof(u32);
 
+	// Texture streaming feedback of the visible surfaces, see TextureFeedback.hlsl
+	struct TextureFeedbackShader
+	{
+		static constexpr const char* Path = "./PrecompiledShaders/TextureFeedback.csd";
+
+		struct Permutation {};
+		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder) {}
+
+		struct Parameters
+		{
+			ShaderGPUScene       Scene;
+			ShaderSampledTexture VisBuffer;
+		};
+
+		static void Bind(ShaderBinder& Binder, const Parameters& Params)
+		{
+			Binder.Bind(Params.Scene);
+			Binder.Bind(Params.VisBuffer, 2, 0);
+		}
+	};
+
 	struct ShadingClassifyShader
 	{
 		static constexpr const char* Path = "./PrecompiledShaders/ShadingClassify.csd";
@@ -248,7 +271,7 @@ namespace Columbus
 
 		struct Parameters
 		{
-			ShaderGPUScene       Scene { .UseCombinedSampler = false };
+			ShaderGPUScene       Scene;
 			ShaderSampledTexture VisBuffer;
 			ShaderReadBuffer     LightTiles;
 			ShaderWriteBuffer    Tiles;
@@ -289,7 +312,7 @@ namespace Columbus
 
 		struct Parameters
 		{
-			ShaderGPUScene       Scene { .UseCombinedSampler = false };
+			ShaderGPUScene       Scene;
 			ShaderSampledTexture VisBuffer;
 			ShaderSampledTexture GBufferDepth { TextureBindingFlags::AspectDepth };
 			ShaderSampledTexture GBufferReflections;
@@ -749,6 +772,28 @@ namespace Columbus
 		return Lists;
 	}
 
+	// A thread per 4x4 block, for the block's pixel of this frame's feedback rotation; the shader
+	// returns at once when the feedback is off (GPUSceneCompact.TextureFeedbackAnisotropy == 0).
+	static void RenderTextureFeedback(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures)
+	{
+		TextureFeedbackShader::Parameters Params;
+		Params.VisBuffer = Textures.VisBuffer;
+
+		RenderPassDependencies Dependencies(Graph.Allocator);
+		Dependencies.Bind<TextureFeedbackShader>(Params);
+
+		const iVector2 Groups = (View.RenderSize + 31) / 32;
+		Graph.AddPass("TextureFeedback", RenderGraphPassType::Compute, {}, Dependencies, [Params, Groups](RenderGraphContext& Context)
+		{
+			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterTextureFeedback, Context);
+
+			ComputePipeline* Pipeline = GetComputePipeline<TextureFeedbackShader>(Context, {});
+			Context.CommandBuffer->BindComputePipeline(Pipeline);
+			Context.BindComputeParameters<TextureFeedbackShader>(Pipeline, Params);
+			Context.CommandBuffer->Dispatch(u32(Groups.X), u32(Groups.Y), 1);
+		});
+	}
+
 	RenderGraphTextureRef RenderShadingPass(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext)
 	{
 		static constexpr uint32_t MaxShadowTextures = RTShadowMaskDescriptorCount;
@@ -871,6 +916,7 @@ namespace Columbus
 		PassData.Params.ShadowAtlases.Set(PassData.ShadowAtlases.data(), (u32)PassData.ShadowAtlases.size());
 
 		const ShadingTileLists TileLists = ClassifyShadingTiles(Graph, View, Textures, DeferredContext);
+		RenderTextureFeedback(Graph, View, Textures);
 		PassData.Params.ShadingTiles = TileLists.Tiles;
 		if (TileLists.Args != -1)
 		{

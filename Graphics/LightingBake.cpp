@@ -117,7 +117,7 @@ namespace Columbus
 			struct Parameters
 			{
 				ELightmapBakeMode Mode = ELightmapBakeMode::ClearTexels;
-				ShaderGPUScene Scene { false }; // Texture2D + separate GPUSceneSampler: the non-combined texture set
+				ShaderGPUScene Scene;
 				ShaderWriteBuffer TexelsWrite;
 				ShaderReadBuffer TexelsRead;
 				ShaderReadBuffer Triangles;
@@ -183,6 +183,7 @@ namespace Columbus
 
 	LightingBakeSystem::~LightingBakeSystem()
 	{
+		ReleaseTexturePin();
 		// GPUScene owns the display texture; only bake buffers are ours.
 		if (Device)
 		{
@@ -260,6 +261,11 @@ namespace Columbus
 		StartTime = std::chrono::steady_clock::now();
 		Active = true;
 
+		ReleaseTexturePin();
+		TexturesReady = Device->Streaming == nullptr;
+		if (Device->Streaming != nullptr)
+			TexturePin = Device->Streaming->PinAllTextures(0);
+
 		Log::Message("Lighting bake started: %i lightmap atlas(es), %i irradiance volume(s), %i reflection capture(s), %i light(s) in the scene",
 			GetStageItemCount(ELightingBakeStage::Lightmaps), (int)IrradianceVolumeGuids.size(), (int)ReflectionCaptureGuids.size(), (int)World.SceneGPU->Lights.Size());
 		return true;
@@ -276,6 +282,7 @@ namespace Columbus
 		SamplesDone = 0;
 		Active = false;
 		StepPending = false;
+		ReleaseTexturePin();
 		Log::Message("Lighting bake cancelled");
 
 		// The bake wrote into live GPUScene resources (lightmap atlases, probe buffers,
@@ -301,9 +308,34 @@ namespace Columbus
 			World.SceneGPU->ClearLightmapAtlases();
 	}
 
+	void LightingBakeSystem::ReleaseTexturePin()
+	{
+		if (Device && Device->Streaming)
+			Device->Streaming->UnpinTexture(TexturePin);
+		TexturePin = {};
+	}
+
+	// Before the first trace: every streamed texture resident at full detail.
+	bool LightingBakeSystem::WaitForTextures()
+	{
+		if (TexturesReady)
+			return true;
+
+		TextureProgress = Device->Streaming->GetPinProgress(TexturePin);
+		if (!TextureProgress.IsSettled())
+			return false;
+
+		if (TextureProgress.Blocked > 0)
+			Log::Warning("Lighting bake: %u of %u streamed textures could not reach full detail (failed reads or the hard cap); baking with what is resident",
+				TextureProgress.Blocked, TextureProgress.Textures);
+		Log::Message("Lighting bake: %u streamed textures at full detail after %.2f s", TextureProgress.Resident, GetElapsedSeconds());
+		TexturesReady = true;
+		return true;
+	}
+
 	void LightingBakeSystem::AddPasses(RenderGraph& Graph, EngineWorld& World)
 	{
-		if (!Active || StepPending)
+		if (!Active || StepPending || !WaitForTextures())
 			return;
 
 		switch (Stage)
@@ -351,6 +383,7 @@ namespace Columbus
 
 		Commit(World);
 		Active = false;
+		ReleaseTexturePin();
 		return true;
 	}
 
@@ -395,6 +428,11 @@ namespace Columbus
 	std::string LightingBakeSystem::GetStatus() const
 	{
 		char Text[160] = "";
+		if (Active && !TexturesReady)
+		{
+			snprintf(Text, sizeof(Text), "Waiting for textures: %u/%u at full detail", TextureProgress.Resident, TextureProgress.Textures);
+			return Text;
+		}
 		switch (Stage)
 		{
 		case ELightingBakeStage::Lightmaps:
@@ -617,7 +655,6 @@ namespace Columbus
 		const int Count = std::clamp(SamplesPerTexel, 1, Settings.SamplesPerTexel - SamplesDone);
 		{
 			LightmapBakeTraceShader::Parameters Trace;
-			Trace.Scene.UseCombinedSampler = false;
 			Trace.Texels = TexelsRef;
 			Trace.Accumulation = AccumulationRef;
 			LightmapBakeTraceParameters& Constants = Trace.Constants.Value;

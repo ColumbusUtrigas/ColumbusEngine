@@ -1,5 +1,6 @@
 #include "CommandBufferVulkan.h"
 #include "Graphics/GPUResources.h"
+#include "Graphics/StreamingSystem.h"
 
 #include "Common/Image/Image.h"
 #include "Core/Assert.h"
@@ -34,6 +35,8 @@
 #include <Lib/VulkanMemoryAllocator/include/vk_mem_alloc.h>
 
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Buffers", PROFILING_CATEGORY_VULKAN_LOW_LEVEL, MemoryCounter_Vulkan_AllocatedBuffers);
+
+static ConsoleVariable<int> CVar_Anisotropy("r.Anisotropy", "Anisotropic filtering of material textures: 1 (off), 2, 4, 8 or 16; clamped to what the GPU supports", 8);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Host-visible buffers", PROFILING_CATEGORY_VULKAN_LOW_LEVEL, MemoryCounter_Vulkan_AllocatedHostVisibleBuffers);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Images", PROFILING_CATEGORY_VULKAN_LOW_LEVEL, MemoryCounter_Vulkan_AllocatedImages);
 
@@ -203,8 +206,9 @@ namespace Columbus
 		fixed_vector<VkDescriptorPoolSize, 16> poolSizes;
 		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 });
 		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2048 });
-		// GPUResources takes MaxFramesInFlight bindless copies of 2000 of each image type
-		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384 });
+		// GPUResources takes MaxFramesInFlight bindless copies of 2000 sampled images; combined ones
+		// are only for pass-local bindings and ImGui
+		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2048 });
 		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16384 });
 		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_SAMPLER, 8192 });
 		poolSizes.push_back(VkDescriptorPoolSize{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048 });
@@ -266,6 +270,9 @@ namespace Columbus
 	DeviceVulkan::~DeviceVulkan()
 	{
 		VK_CHECK(vkDeviceWaitIdle(_Device));
+
+		delete Streaming;
+		Streaming = nullptr;
 
 		delete Resources;
 		Resources = nullptr;
@@ -1323,6 +1330,27 @@ namespace Columbus
 		vmaDestroyImage(_Allocator, Texture->_Image, Texture->_Allocation);
 	}
 
+	void DeviceVulkan::SwapTextureImages(Texture2* A, Texture2* B)
+	{
+		auto* VkA = static_cast<TextureVulkan*>(A);
+		auto* VkB = static_cast<TextureVulkan*>(B);
+
+		std::swap(VkA->_Image, VkB->_Image);
+		std::swap(VkA->_Allocation, VkB->_Allocation);
+		std::swap(VkA->_Layout, VkB->_Layout);
+		std::swap(VkA->_CachedViews, VkB->_CachedViews);
+		for (TextureViewVulkan* View : VkA->_CachedViews) View->Texture = A;
+		for (TextureViewVulkan* View : VkB->_CachedViews) View->Texture = B;
+
+		const TextureDesc2 DescA = A->GetDesc();
+		A->SetDesc(B->GetDesc());
+		B->SetDesc(DescA);
+
+		const u64 SizeA = A->GetSize();
+		VkA->SetSize(B->GetSize());
+		VkB->SetSize(SizeA);
+	}
+
 	void DeviceVulkan::DestroyTextureDeferred(Texture2* Tex)
 	{
 		TextureDeferredDestroys.push_back(ResourceDeferredDestroyVulkan <Texture2*> {
@@ -1378,6 +1406,21 @@ namespace Columbus
 		}
 		
 		return StaticSamplers[Desc];
+	}
+
+	u32 DeviceVulkan::GetMaterialAnisotropy() const
+	{
+		if (!_DeviceFeatures.features.samplerAnisotropy)
+			return 1;
+		const u32 Limit = (u32)std::max(1.0f, _DeviceProperties.properties.limits.maxSamplerAnisotropy);
+		return std::clamp((u32)std::max(1, CVar_Anisotropy.GetValue()), 1u, Limit);
+	}
+
+	Sampler* DeviceVulkan::GetMaterialSampler(TextureAddressMode AddressMode)
+	{
+		SamplerDesc Desc = SamplerDesc::Create(TextureFilter2::Linear, AddressMode);
+		Desc.Anisotropy = GetMaterialAnisotropy();
+		return GetStaticSampler(Desc);
 	}
 
 	void DeviceVulkan::SetDebugName(const CommandBufferVulkan* CmdBuf, const char* Name)
