@@ -25,6 +25,8 @@ namespace Columbus
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingPass);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterGBufferOverdrawStats);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingClassify);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterVBufferMeshes);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterVBufferFoliage);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0Heavy);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT1);
@@ -37,6 +39,8 @@ namespace Columbus
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading pass", "RenderGraphGPU", GpuCounterShadingPass);
 	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer Overdraw Stats", "RenderGraphGPU", GpuCounterGBufferOverdrawStats);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading Classify", "RenderGraphGPU", GpuCounterShadingClassify);
+	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer Meshes", "RenderGraphGPU", GpuCounterVBufferMeshes);   // within VBuffer
+	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer Foliage", "RenderGraphGPU", GpuCounterVBufferFoliage); // within VBuffer
 	// the tier dispatches may overlap on the GPU, so their times can add up to more than the pass
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T0", "Shading Tiers", GpuCounterShadingT0);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T0 Heavy", "Shading Tiers", GpuCounterShadingT0Heavy);
@@ -540,17 +544,28 @@ namespace Columbus
 				Context.BindGraphicsParameters<VisibilityBufferPassShader>(Pipeline, PassParams);
 			};
 
-			DrawGBufferMeshes(Context,
-				[&](int AlphaMasked, int TwoSided)
-				{
-					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 0, 0 }, { 0, TwoSided });
-				}, Bind);
+			{
+				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterVBufferMeshes, Context);
+				DrawGBufferMeshes(Context,
+					[&](int AlphaMasked, int TwoSided)
+					{
+						return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 0, 0 }, { 0, TwoSided });
+					}, Bind);
+			}
 
-			DrawFoliage(Context, Foliage,
-				[&](int AlphaMasked, int TwoSided)
-				{
-					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 0, 1 }, { 0, TwoSided });
-				}, Bind);
+			if (Foliage.Args != -1)
+			{
+				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterVBufferFoliage, Context);
+				DrawFoliage(Context, Foliage,
+					[&](int AlphaMasked, int TwoSided)
+					{
+						return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 0, 1 }, { 0, TwoSided });
+					}, Bind);
+			}
+			else
+			{
+				SetProfilingCount(CounterGBufferFoliageDraws, 0);
+			}
 		});
 	}
 

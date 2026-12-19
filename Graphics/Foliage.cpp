@@ -501,6 +501,8 @@ namespace Columbus
 	IMPLEMENT_COUNTING_PROFILING_COUNTER("Foliage Candidates", "Foliage", CounterFoliageCandidates, true);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterFoliageGenerate);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Foliage Generate", "RenderGraphGPU", GpuCounterFoliageGenerate);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterFoliageFinalize);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Foliage Finalize", "RenderGraphGPU", GpuCounterFoliageFinalize);
 
 	void PrepareFoliageFrame(RenderGraph& Graph, const RenderView& View)
 	{
@@ -781,6 +783,7 @@ namespace Columbus
 			const FoliageFinalizeConstants Constants{ (u32)Frame.Draws.size(), 0, Graph.Scene->FoliagePrototypesBuffer->GetDeviceAddress() };
 			Graph.AddPass("FoliageFinalize", RenderGraphPassType::Compute, {}, Dependencies, [Params, Constants](RenderGraphContext& Context)
 			{
+				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterFoliageFinalize, Context);
 				ComputePipeline* Pipeline = GetComputePipeline<FoliageGenerateShader>(Context, { 1 });
 				Context.CommandBuffer->BindComputePipeline(Pipeline);
 				Context.BindComputeParameters<FoliageGenerateShader>(Pipeline, Params);
