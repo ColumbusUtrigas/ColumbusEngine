@@ -29,11 +29,17 @@ namespace Columbus
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterVBufferMeshes);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterVBufferFoliage);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0Decals);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0Heavy);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0HeavyDecals);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT1);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT1Decals);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT1Heavy);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT1HeavyDecals);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT2);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT2Decals);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT2Heavy);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT2HeavyDecals);
 
 	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer", "RenderGraphGPU", GpuCounterGBufferPass);
 	IMPLEMENT_GPU_PROFILING_COUNTER("GBuffer", "RenderGraphGPU", GpuCounterThinGBuffer);
@@ -45,11 +51,17 @@ namespace Columbus
 	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer Foliage", "RenderGraphGPU", GpuCounterVBufferFoliage); // within VBuffer
 	// the tier dispatches may overlap on the GPU, so their times can add up to more than the pass
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T0", "Shading Tiers", GpuCounterShadingT0);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T0 Decals", "Shading Tiers", GpuCounterShadingT0Decals);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T0 Heavy", "Shading Tiers", GpuCounterShadingT0Heavy);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T0 Heavy Decals", "Shading Tiers", GpuCounterShadingT0HeavyDecals);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T1", "Shading Tiers", GpuCounterShadingT1);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T1 Decals", "Shading Tiers", GpuCounterShadingT1Decals);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T1 Heavy", "Shading Tiers", GpuCounterShadingT1Heavy);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T1 Heavy Decals", "Shading Tiers", GpuCounterShadingT1HeavyDecals);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T2", "Shading Tiers", GpuCounterShadingT2);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T2 Decals", "Shading Tiers", GpuCounterShadingT2Decals);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T2 Heavy", "Shading Tiers", GpuCounterShadingT2Heavy);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T2 Heavy Decals", "Shading Tiers", GpuCounterShadingT2HeavyDecals);
 
 	IMPLEMENT_COUNTING_PROFILING_COUNTER("VBuffer Draws", "VBuffer", CounterGBufferDraws, true);
 	IMPLEMENT_COUNTING_PROFILING_COUNTER("VBuffer Triangles", "VBuffer", CounterGBufferTriangles, true);
@@ -176,6 +188,8 @@ namespace Columbus
 			ShaderStorageTexture Roughness;
 			ShaderStorageTexture Velocity;
 			ShaderStorageTexture GeometricNormal; // bound with GEOMETRIC_NORMALS
+			ShaderReadBuffer     Decals;
+			ShaderReadBuffer     DecalTiles;
 			ShaderPushConstants<ThinGBufferConstants> Constants { {}, ShaderType::Compute };
 		};
 
@@ -190,6 +204,8 @@ namespace Columbus
 			{
 				Binder.Bind(Params.GeometricNormal, 2, 4);
 			}
+			Binder.Bind(Params.Decals, 2, 5);
+			Binder.Bind(Params.DecalTiles, 2, 6);
 			Binder.Bind(Params.Constants);
 		}
 	}; // ThinGBufferShader
@@ -224,14 +240,13 @@ namespace Columbus
 	struct ShadingPassConstants
 	{
 		u32 DebugMode; // EShadingPassDebug
-		u32 DecalCount;
 		u32 TileListOffset = ~0u; // in ShadingTiles; ~0u: the dispatch covers the screen
 		u32 Bin = ~0u;            // for the ShadingTiles view
 	};
 
 	// Tile classification, mirrored in ShadingTiles.hlsli
 	static constexpr u32 ShadingTileSize   = 8;
-	static constexpr u32 ShadingBinCount   = 6; // 3 tiers, with and without heavy lights
+	static constexpr u32 ShadingBinCount   = 12; // 3 tiers, with and without heavy lights, with and without decals
 	static constexpr u32 ShadingArgsStride = 3 * sizeof(u32);
 
 	// Texture streaming feedback of the visible surfaces, see TextureFeedback.hlsl
@@ -246,12 +261,16 @@ namespace Columbus
 		{
 			ShaderGPUScene       Scene;
 			ShaderSampledTexture VisBuffer;
+			ShaderReadBuffer     Decals;
+			ShaderReadBuffer     DecalTiles;
 		};
 
 		static void Bind(ShaderBinder& Binder, const Parameters& Params)
 		{
 			Binder.Bind(Params.Scene);
 			Binder.Bind(Params.VisBuffer, 2, 0);
+			Binder.Bind(Params.Decals, 2, 1);
+			Binder.Bind(Params.DecalTiles, 2, 2);
 		}
 	};
 
@@ -276,6 +295,8 @@ namespace Columbus
 			ShaderReadBuffer     LightTiles;
 			ShaderWriteBuffer    Tiles;
 			ShaderWriteBuffer    Args;
+			ShaderReadBuffer     Decals;
+			ShaderReadBuffer     DecalTiles;
 		};
 
 		static void Bind(ShaderBinder& Binder, const Parameters& Params)
@@ -288,6 +309,8 @@ namespace Columbus
 			}
 			Binder.Bind(Params.Tiles, 2, 2);
 			Binder.Bind(Params.Args, 2, 3);
+			Binder.Bind(Params.Decals, 2, 4);
+			Binder.Bind(Params.DecalTiles, 2, 5);
 		}
 	};
 
@@ -301,6 +324,7 @@ namespace Columbus
 			int UseTiledLights = 1;
 			int ShadingTier    = 2; // features compiled in, see ShadingPass.hlsl
 			int HeavyLights    = 1; // area lights and local contact shadows
+			int Decals         = 1;
 		};
 
 		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
@@ -308,6 +332,7 @@ namespace Columbus
 			Builder.Axis("USE_TILED_LIGHTS", &Permutation::UseTiledLights);
 			Builder.Axis("SHADING_TIER", &Permutation::ShadingTier);
 			Builder.Axis("HEAVY_LIGHTS", &Permutation::HeavyLights);
+			Builder.Axis("DECALS", &Permutation::Decals);
 		}
 
 		struct Parameters
@@ -324,6 +349,7 @@ namespace Columbus
 			ShaderSampledTexture LTC2;
 			ShaderStaticSampler  LTCSampler;
 			ShaderReadBuffer     Decals;
+			ShaderReadBuffer     DecalTiles;
 			ShaderReadBuffer     LightTiles;
 			ShaderSampledTexture GlintNoise;
 			ShaderReadBuffer     ShadingTiles;
@@ -352,6 +378,7 @@ namespace Columbus
 			Binder.Bind(Params.LTC2, 2, 7);
 			Binder.Bind(Params.LTCSampler, 2, 8);
 			Binder.Bind(Params.Decals, 2, 9);
+			Binder.Bind(Params.DecalTiles, 2, 14);
 
 			if (Params.LightTiles.Ref != -1)
 			{
@@ -592,10 +619,13 @@ namespace Columbus
 		});
 	}
 
-	static void RenderThinGBuffer(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures)
+	// After the decal tiles (PrepareTiledLights): decals change the reflection lobe
+	void RenderThinGBuffer(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, const DeferredRenderContext& DeferredContext)
 	{
 		ThinGBufferShader::Parameters Params;
 		Params.VisBuffer = Textures.VisBuffer;
+		Params.Decals     = Graph.Scene->DecalsBuffers;
+		Params.DecalTiles = DeferredContext.DecalTiles;
 		Params.Normal    = Textures.GBufferNormal;
 		Params.Roughness = Textures.GBufferRoughness;
 		Params.Velocity  = Textures.Velocity;
@@ -701,7 +731,6 @@ namespace Columbus
 		const FoliageFrameRG Foliage = RenderFoliage(Graph, View);
 
 		RenderVisibilityBufferPass(Graph, View, Textures, Foliage);
-		RenderThinGBuffer(Graph, View, Textures);
 
 		if (CVar_GBufferOverdrawStats.GetValue())
 		{
@@ -755,6 +784,8 @@ namespace Columbus
 		Params.LightTiles = DeferredContext.LightTiles;
 		Params.Tiles      = Lists.Tiles;
 		Params.Args       = Lists.Args;
+		Params.Decals     = Graph.Scene->DecalsBuffers;
+		Params.DecalTiles = DeferredContext.DecalTiles;
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
 		Dependencies.Bind<ShadingClassifyShader>(Params);
@@ -774,10 +805,12 @@ namespace Columbus
 
 	// A thread per 4x4 block, for the block's pixel of this frame's feedback rotation; the shader
 	// returns at once when the feedback is off (GPUSceneCompact.TextureFeedbackAnisotropy == 0).
-	static void RenderTextureFeedback(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures)
+	static void RenderTextureFeedback(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, const DeferredRenderContext& DeferredContext)
 	{
 		TextureFeedbackShader::Parameters Params;
-		Params.VisBuffer = Textures.VisBuffer;
+		Params.VisBuffer  = Textures.VisBuffer;
+		Params.Decals     = Graph.Scene->DecalsBuffers;
+		Params.DecalTiles = DeferredContext.DecalTiles;
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
 		Dependencies.Bind<TextureFeedbackShader>(Params);
@@ -838,10 +871,10 @@ namespace Columbus
 		PassData.Params.LightingOutput           = LightingTexture;
 		PassData.Params.MaterialDebugOutput      = Textures.MaterialDebug;
 		PassData.Params.Decals                   = Graph.Scene->DecalsBuffers;
+		PassData.Params.DecalTiles               = DeferredContext.DecalTiles;
 		PassData.Params.LightTiles               = DeferredContext.LightTiles;
 		PassData.Params.Constants.Value          = {
 			.DebugMode  = (u32)GetShadingPassDebug(View.DeferredSettings.VisualisationMode),
-			.DecalCount = (u32)std::min<size_t>(Graph.Scene->Decals.Size(), GPUScene::MaxDecals),
 		};
 		PassData.Params.LTC1                     = Graph.Scene->LTC_1;
 		PassData.Params.LTC2                     = Graph.Scene->LTC_2;
@@ -916,7 +949,7 @@ namespace Columbus
 		PassData.Params.ShadowAtlases.Set(PassData.ShadowAtlases.data(), (u32)PassData.ShadowAtlases.size());
 
 		const ShadingTileLists TileLists = ClassifyShadingTiles(Graph, View, Textures, DeferredContext);
-		RenderTextureFeedback(Graph, View, Textures);
+		RenderTextureFeedback(Graph, View, Textures, DeferredContext);
 		PassData.Params.ShadingTiles = TileLists.Tiles;
 		if (TileLists.Args != -1)
 		{
@@ -941,7 +974,7 @@ namespace Columbus
 
 			if (TileLists.Args == -1)
 			{
-				ComputePipeline* Pipeline = GetComputePipeline<ShadingPassShader>(Context, { TiledLights, 2, 1 });
+				ComputePipeline* Pipeline = GetComputePipeline<ShadingPassShader>(Context, { TiledLights, 2, 1, 1 });
 				Context.CommandBuffer->BindComputePipeline(Pipeline);
 				Context.BindComputeParameters<ShadingPassShader>(Pipeline, PassData.Params);
 
@@ -953,11 +986,11 @@ namespace Columbus
 			// One version per bin. They shade different tiles, so they need no barriers between them.
 			// Their layouts match (see ShadingPass.hlsl), so the sets are bound once, with bin 0's
 			// pipeline, and stay bound across the pipeline switches: binding per version would take
-			// six times the descriptor sets, per viewport.
+			// twelve times the descriptor sets, per viewport.
 			ProfileCounterGPU* const BinCounters[ShadingBinCount] = {
-				&GpuCounterShadingT0, &GpuCounterShadingT0Heavy,
-				&GpuCounterShadingT1, &GpuCounterShadingT1Heavy,
-				&GpuCounterShadingT2, &GpuCounterShadingT2Heavy,
+				&GpuCounterShadingT0, &GpuCounterShadingT0Decals, &GpuCounterShadingT0Heavy, &GpuCounterShadingT0HeavyDecals,
+				&GpuCounterShadingT1, &GpuCounterShadingT1Decals, &GpuCounterShadingT1Heavy, &GpuCounterShadingT1HeavyDecals,
+				&GpuCounterShadingT2, &GpuCounterShadingT2Decals, &GpuCounterShadingT2Heavy, &GpuCounterShadingT2HeavyDecals,
 			};
 			const SPtr<Buffer> Args = Context.GetRenderGraphBuffer(TileLists.Args);
 
@@ -965,7 +998,7 @@ namespace Columbus
 			{
 				RENDER_GRAPH_PROFILE_GPU_SCOPED(*BinCounters[Bin], Context);
 
-				ComputePipeline* Pipeline = GetComputePipeline<ShadingPassShader>(Context, { TiledLights, int(Bin / 2), int(Bin % 2) });
+				ComputePipeline* Pipeline = GetComputePipeline<ShadingPassShader>(Context, { TiledLights, int(Bin / 4), int((Bin >> 1) & 1), int(Bin & 1) });
 				Context.CommandBuffer->BindComputePipeline(Pipeline);
 
 				ShadingPassConstants& Constants = PassData.Params.Constants.Value;
@@ -1058,6 +1091,7 @@ namespace Columbus
 		RenderShadowMaps(Graph, DeferredContext.Shadows.Frame);
 		RenderGBufferPass(Graph, View, Textures);
 		PrepareTiledLights(Graph, View, Textures, DeferredContext);
+		RenderThinGBuffer(Graph, View, Textures, DeferredContext);
 		Textures.ContactShadowsSun = RenderContactShadowsSun(Graph, View, Textures, DeferredContext);
 
 		RadianceCache::Prepare(Graph, View, Textures, DeferredContext);

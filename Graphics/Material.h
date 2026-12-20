@@ -59,7 +59,8 @@ namespace Columbus
 		int     TransmissionColourId;
 		int     ThinFilmId;
 		int     CoatNormalId;       // 160
-		int     _Pad[3];
+		u32     DecalStrengths[2];  // MaterialDecalSettings as bytes: albedo, normal, roughness, metallic | occlusion, emissive, layers
+		int     _Pad;
 	};
 
 	static_assert(sizeof(GPUMaterialCompact) == 176, "GPUMaterialCompact must match GPUSceneMaterialCompact in GPUScene.hlsli");
@@ -77,6 +78,22 @@ namespace Columbus
 
 	// Slot of a material in the shared material table, see GPUResources.
 	using HGPUMaterial = TStableSparseArray<GPUMaterialCompact>::Handle;
+
+	// How the material blends when a decal (ADecal) projects it: how much of each channel replaces
+	// the surface's, times the decal's coverage (its alpha by the shading mode: Transparent blends
+	// by the albedo alpha, Masked cuts at AlphaCutoff, Opaque covers the whole box; then the decal's
+	// opacity and fades). 0 leaves the channel untouched: a puddle keeps the ground's albedo, paint
+	// keeps its bumps. Ignored when the material is on a mesh.
+	struct MaterialDecalSettings
+	{
+		float Albedo    = 1.0f;
+		float Normal    = 1.0f;
+		float Roughness = 1.0f;
+		float Metallic  = 1.0f;
+		float Occlusion = 1.0f;
+		float Emissive  = 0.0f;
+		float Layers    = 0.0f; // coat, thin film and retroreflection
+	};
 
 	struct Material
 	{
@@ -145,6 +162,9 @@ namespace Columbus
 		// The Minimal Retroreflective Microfacet model, see RetroreflectedView in BRDF.hlsli
 		float Retroreflectivity = 0.0f;
 
+		// Used when a decal projects the material
+		MaterialDecalSettings Decal;
+
 		// Slot in GPUResources, owned by whoever added it (the asset loader for assets).
 		// After changing the fields above, call GPUResources::UpdateMaterial.
 		HGPUMaterial GPU;
@@ -153,4 +173,5 @@ namespace Columbus
 }
 
 CREFLECT_DECLARE_ENUM(Columbus::MaterialShadingMode, "7CD59391-C096-4B81-8282-A88D5A2E3C0B");
+CREFLECT_DECLARE_STRUCT(Columbus::MaterialDecalSettings, 1, "5D2B8E41-7C3A-4F96-A1E8-9B0C4D6F2A73");
 CREFLECT_DECLARE_STRUCT(Columbus::Material, 3, "F83F16E6-9E7E-4A8A-B2DC-C11216858BE7");

@@ -42,6 +42,10 @@ namespace Columbus
 		std::vector<std::string>       CollisionLayers;
 		std::vector<HCollisionProfile> CollisionProfiles;
 
+		// Decal layers (HDecalLayers): names of the 8 layers decals project onto and mesh instances
+		// receive. Unnamed: layer 0 is World. Project.json "DecalLayers": ["World", "Vehicle"].
+		std::vector<std::string> DecalLayers;
+
 		// Audio occlusion's cost (AudioOcclusion): how often a playing sound is cast again, and how many
 		// sounds at most a frame besides those that start. Project.json "AudioOcclusion".
 		struct HAudioOcclusionSettings

@@ -138,6 +138,12 @@ namespace Columbus
 			}
 			SetCollisionConfig(Project->CollisionLayers, Project->CollisionProfiles);
 
+			if (json.contains("DecalLayers") && json["DecalLayers"].is_array())
+			{
+				for (const auto& Element : json["DecalLayers"])
+					Project->DecalLayers.push_back(Element.is_string() ? Element.get<std::string>() : std::string());
+			}
+
 			if (json.contains("AudioOcclusion") && json["AudioOcclusion"].is_object())
 			{
 				const auto& Occlusion = json["AudioOcclusion"];
@@ -174,6 +180,8 @@ namespace Columbus
 			json["InputMaps"] = Project->InputMaps;
 		if (!Project->CollisionLayers.empty())
 			json["CollisionLayers"] = Project->CollisionLayers;
+		if (!Project->DecalLayers.empty())
+			json["DecalLayers"] = Project->DecalLayers;
 		json["AudioOcclusion"] = {
 			{ "UpdateInterval",    Project->AudioOcclusion.UpdateInterval },
 			{ "MaxSoundsPerFrame", Project->AudioOcclusion.MaxSoundsPerFrame },

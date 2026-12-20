@@ -1233,7 +1233,51 @@ namespace Columbus::Editor
 		return bChanged;
 	}
 
+	// Decal layers as a dropdown of the project's 8 named layers (unnamed ones as "Layer N"), ticked
+	bool ImGui_EditDecalLayers(char* Object, const Reflection::Field& Field, int Depth)
+	{
+		HDecalLayers& Layers = *reinterpret_cast<HDecalLayers*>(Object);
+		const std::vector<std::string>& Names = GetDecalLayerNames();
+		const auto LayerName = [&](u32 Bit) { return Names[Bit].empty() ? "Layer " + std::to_string(Bit) : Names[Bit]; };
+
+		std::string Preview;
+		for (u32 Bit = 0; Bit < HDecalLayers::Count; Bit++)
+		{
+			if ((Layers.Mask & (1u << Bit)) != 0)
+				Preview += (Preview.empty() ? "" : ", ") + LayerName(Bit);
+		}
+		if (Preview.empty())
+			Preview = "None";
+
+		bool bChanged = false;
+		ImGui::PushID("DecalLayers");
+		ImGui::PushID(Field.Name);
+		const FieldUIMetadata Metadata = ParseFieldMetadata(Field.Meta);
+		PropertyLabel(GetDisplayName(Field.Name), Metadata.Tooltip.empty() ? nullptr : Metadata.Tooltip.c_str());
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		if (ImGui::BeginCombo("##Layers", Preview.c_str()))
+		{
+			for (u32 Bit = 0; Bit < HDecalLayers::Count; Bit++)
+			{
+				ImGui::PushID((int)Bit);
+				const u32 Flag = 1u << Bit;
+				bool bSet = (Layers.Mask & Flag) != 0;
+				if (ImGui::Checkbox(LayerName(Bit).c_str(), &bSet))
+				{
+					Layers.Mask = bSet ? (Layers.Mask | Flag) : (Layers.Mask & ~Flag);
+					bChanged = true;
+				}
+				ImGui::PopID();
+			}
+			ImGui::EndCombo();
+		}
+		ImGui::PopID();
+		ImGui::PopID();
+		return bChanged;
+	}
+
 	CREFLECT_STRUCT_CUSTOM_UI(HCollisionFilter, ImGui_EditCollisionFilter);
+	CREFLECT_STRUCT_CUSTOM_UI(HDecalLayers, ImGui_EditDecalLayers);
 	CREFLECT_STRUCT_CUSTOM_UI(Vector2, ImGui_EditVector2);
 	CREFLECT_STRUCT_CUSTOM_UI(Vector3, ImGui_EditVector3);
 	CREFLECT_STRUCT_CUSTOM_UI(Vector4, ImGui_EditVector4);

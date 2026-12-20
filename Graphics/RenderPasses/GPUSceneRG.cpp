@@ -5,6 +5,9 @@
 #include "Graphics/GPUResources.h"
 #include "Graphics/Vulkan/AccelerationStructureVulkan.h"
 #include "Graphics/Vulkan/BufferVulkan.h"
+#include "Math/Frustum.h"
+
+#include <algorithm>
 
 namespace Columbus
 {
@@ -266,6 +269,53 @@ namespace Columbus
 		});
 	}
 
+	// The view's decals, as the shaders read them: those whose box is in the view, in blend order
+	// (sort order, then the scene's order), at most GPUScene::MaxVisibleDecals. Decals without a loaded
+	// material are left out.
+	static void GatherVisibleDecals(const GPUScene& Scene, const GPUResources& Resources, const RenderView& View, std::vector<GPUDecalCompact>& Out)
+	{
+		Out.clear();
+		const u32 Count = (u32)Scene.Decals.Size();
+		if (Count == 0)
+			return;
+
+		const Frustum ViewFrustum(View.CameraCur.GetViewProjection(), Frustum::DepthRange::ZeroToOne);
+		const Box     UnitBox(Vector3(-0.5f), Vector3(0.5f));
+
+		static std::vector<u32> Visible;
+		Visible.clear();
+		for (u32 i = 0; i < Count; i++)
+		{
+			const GPUDecal& Decal = Scene.Decals.Data()[i];
+			if (Resources.Slot(Decal.Material) != GPUResources::InvalidSlot && ViewFrustum.Intersects(UnitBox.CalcTransformedBox(Decal.Model)))
+				Visible.push_back(i);
+		}
+
+		// equal sort orders keep the scene's order
+		std::stable_sort(Visible.begin(), Visible.end(), [&](u32 A, u32 B) { return Scene.Decals.Data()[A].SortOrder < Scene.Decals.Data()[B].SortOrder; });
+		if (Visible.size() > (size_t)GPUScene::MaxVisibleDecals)
+		{
+			Log::Warning("GPUScene: %d decals in view, only the first %d (by sort order) are drawn", (int)Visible.size(), GPUScene::MaxVisibleDecals);
+			Visible.resize(GPUScene::MaxVisibleDecals);
+		}
+
+		Out.reserve(Visible.size());
+		for (u32 Index : Visible)
+		{
+			const GPUDecal& Decal = Scene.Decals.Data()[Index];
+			Out.push_back(GPUDecalCompact{
+				.Model        = Decal.Model,
+				.ModelInverse = Decal.ModelInverse,
+				.MaterialId   = Resources.Slot(Decal.Material),
+				.Layers       = Decal.Layers,
+				.Opacity      = Decal.Opacity,
+				.CosFadeStart = Decal.CosFadeStart,
+				.CosFadeEnd   = Decal.CosFadeEnd,
+				._Pad         = {},
+			});
+		}
+	}
+
 	void UploadGPUSceneRG(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext)
 	{
 		// shared textures and materials changed since the last upload; the ring flush below sends them
@@ -280,9 +330,13 @@ namespace Columbus
 
 		PrepareFoliageFrame(Graph, View);
 
+		static std::vector<GPUDecalCompact> VisibleDecals;
+		GatherVisibleDecals(*Graph.Scene, Resources, View, VisibleDecals);
+
 		// Scene
 		{
 			GPUSceneCompact Compact = Graph.Scene->CreateCompact(View);
+			Compact.DecalsCount = (u32)VisibleDecals.size();
 			u32 FeedbackEnabled = 0;
 			Graph.Device->Streaming->GetFeedbackFrame(Compact.TextureFeedbackFrame, FeedbackEnabled);
 			Compact.TextureFeedbackAnisotropy = FeedbackEnabled != 0 ? Graph.Device->GetMaterialAnisotropy() : 0;
@@ -429,7 +483,7 @@ namespace Columbus
 					.MaterialId = Resources.Slot(Mesh.MaterialId),
 					.LightmapId = Graph.Scene->GetLightmapTextureIndex(Mesh.LightmapId), // bindless atlas texture
 					.PrevVertexBufferAddress = bUseDeform ? Deform->PrevVertices->GetDeviceAddress() : 0,
-					.MotionHistoryValid = (u32)Mesh.MotionHistoryValid,
+					.Flags = (Mesh.MotionHistoryValid ? 1u : 0u) | ((Mesh.DecalLayers & 0xFFu) << 8),
 					.LightmapAtlasSize = (u32)Mesh.LightmapAtlasSize,
 					.LightmapScaleOffset = Mesh.LightmapScaleOffset,
 				};
@@ -439,22 +493,10 @@ namespace Columbus
 			}
 		}
 
-		// Decals, applied by the shading pass
-		if (Graph.Scene->Decals.Size() > 0)
+		// Decals: the visible ones, read by the tile prepare pass and every pass that applies them
+		if (!VisibleDecals.empty())
 		{
-			const u32 NumDecals = (u32)std::min<size_t>(Graph.Scene->Decals.Size(), GPUScene::MaxDecals);
-			GPUDecalCompact* Ptr = (GPUDecalCompact*)Graph.Device->UploadRing.UploadBufferMap(NumDecals * sizeof(GPUDecalCompact), 0, Graph.Scene->DecalsBuffers);
-
-			for (u32 i = 0; i < NumDecals; i++)
-			{
-				const GPUDecal& Decal = Graph.Scene->Decals.Data()[i];
-				const int       Slot  = Resources.Slot(Decal.Texture);
-
-				Ptr[i] = GPUDecalCompact{
-					.ModelInverse = Decal.ModelInverse,
-					.TextureId    = Slot == GPUResources::InvalidSlot ? -1 : Slot,
-				};
-			}
+			Graph.Device->UploadRing.UploadBuffer(VisibleDecals.data(), u32(VisibleDecals.size() * sizeof(GPUDecalCompact)), 0, Graph.Scene->DecalsBuffers);
 		}
 
 		// Particles

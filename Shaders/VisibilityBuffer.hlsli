@@ -136,6 +136,7 @@ struct VisBufferSurface
     float4 ClipspacePosPrev;
     float  ViewDepthMotion;
     bool   MotionHistoryValid;
+    uint   DecalLayers; // HDecalLayers the mesh receives
 
     float2 LightmapUV; // atlas UV
     uint   LightmapAtlasSize; // 0 without a lightmap
@@ -214,7 +215,8 @@ VisBufferSurface LoadVisBufferSurface(uint2 Ids, uint2 Pixel, float2 ViewSize)
     Result.ClipspacePos       = InterpolateVis(B.Lambda, Clip[0], Clip[1], Clip[2]);
     Result.ClipspacePosPrev   = InterpolateVis(B.Lambda, ClipPrev[0], ClipPrev[1], ClipPrev[2]);
     Result.ViewDepthMotion    = InterpolateVis(B.Lambda, DepthMotion[0], DepthMotion[1], DepthMotion[2]);
-    Result.MotionHistoryValid = Mesh.MotionHistoryValid != 0;
+    Result.MotionHistoryValid = (Mesh.Flags & GPUSCENE_MESH_FLAG_MOTION_VALID) != 0;
+    Result.DecalLayers        = (Mesh.Flags >> GPUSCENE_MESH_DECAL_LAYERS_SHIFT) & 0xFF;
 
     Result.LightmapUV        = InterpolateVis(B.Lambda, Uv2[0], Uv2[1], Uv2[2]);
     Result.LightmapAtlasSize = Mesh.LightmapAtlasSize;

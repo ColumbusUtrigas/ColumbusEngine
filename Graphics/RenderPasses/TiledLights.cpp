@@ -13,7 +13,7 @@ namespace Columbus
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterPrepareTiledLights);
 
 	IMPLEMENT_CPU_PROFILING_COUNTER("Prepare tiled lights", "Render", CpuCounterPrepareTiledLights);
-	IMPLEMENT_GPU_PROFILING_COUNTER("Prepare tiled lights", "RenderGraphGPU", GpuCounterPrepareTiledLights);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Prepare light and decal tiles", "RenderGraphGPU", GpuCounterPrepareTiledLights);
 
 	// Mirrored in Shaders/TiledLightsCommon.hlsli. Each bit is one dense GPUScene light index.
 	static constexpr u32 LightTileSize = 16;
@@ -61,6 +61,7 @@ namespace Columbus
 	{
 		u32 TouchedWordOffset = 0;
 		u32 RectWordOffset = 0;
+		u32 BuildLightTiles = 1;
 	};
 
 	struct TiledLightsPrepareShader
@@ -82,6 +83,8 @@ namespace Columbus
 			ShaderReadBuffer     Scene;
 			ShaderWriteBuffer    Tiles;
 			ShaderWriteBuffer    Touched;
+			ShaderReadBuffer     Decals;
+			ShaderWriteBuffer    DecalTiles;
 			ShaderPushConstants<TiledLightsPrepareParams> Constants { {}, ShaderType::Compute };
 		};
 
@@ -92,6 +95,8 @@ namespace Columbus
 			Binder.Bind(Params.Scene, 0, 2);
 			Binder.Bind(Params.Tiles, 0, 3);
 			Binder.Bind(Params.Touched, 0, 4);
+			Binder.Bind(Params.Decals, 0, 5);
+			Binder.Bind(Params.DecalTiles, 0, 6);
 			Binder.Bind(Params.Constants);
 		}
 	};
@@ -100,6 +105,7 @@ namespace Columbus
 	{
 		PROFILE_CPU(CpuCounterPrepareTiledLights);
 		DeferredContext.LightTiles = -1;
+		DeferredContext.DecalTiles = -1;
 
 		// The touched bitmask exists and is bound every frame; it is only trusted while written.
 		if (DeferredContext.LightTouched == nullptr)
@@ -114,15 +120,14 @@ namespace Columbus
 		DeferredContext.LightTouchedValid     = CVar_TiledLights.GetValue();
 		DeferredContext.LightTouchedRef       = Graph.RegisterExternalBuffer(DeferredContext.LightTouched, "TiledLightsTouched");
 
-		if (!CVar_TiledLights.GetValue())
-		{
-			return;
-		}
+		// Decal tiles are built either way; light tiles only when tiled lights are on
+		const bool BuildLightTiles = CVar_TiledLights.GetValue();
 
 		const u32 TouchedWordOffset = DeferredContext.LightTouchedHalf * LightTouchedWordsPerHalf;
 		const u32 RectWordOffset    = GetLightRectWordOffset(DeferredContext.LightTouchedHalf);
 		const u32 RectWordsUsed     = std::min((u32)Graph.Scene->Lights.Size(), (u32)GPUScene::MaxGPULights) * LightRectWords;
 
+		if (BuildLightTiles)
 		{
 			const RenderGraphBufferRef Touched = DeferredContext.LightTouchedRef;
 
@@ -148,18 +153,23 @@ namespace Columbus
 
 		const iVector2 TileCount    = (View.RenderSize + (LightTileSize - 1)) / LightTileSize;
 		const u32      WordsPerTile = std::max((u32(Graph.Scene->Lights.Size()) + LightTileBits - 1) / LightTileBits, 1u);
-		const u64      BufferSize   = u64(TileCount.X) * u64(TileCount.Y) * WordsPerTile * sizeof(u32);
+		const u64      BufferSize   = BuildLightTiles ? u64(TileCount.X) * u64(TileCount.Y) * WordsPerTile * sizeof(u32) : 16;
+		const RenderGraphBufferRef LightTiles = Graph.CreateBuffer(BufferDesc(BufferSize, BufferType::UAV), BuildLightTiles ? "TiledLights" : "TiledLightsUnused");
+		DeferredContext.LightTiles = BuildLightTiles ? LightTiles : RenderGraphBufferRef(-1);
 
-		BufferDesc Desc(BufferSize, BufferType::UAV);
-		DeferredContext.LightTiles = Graph.CreateBuffer(Desc, "TiledLights");
+		// Mirrored in Decals.hlsli: a bit per visible decal (GatherVisibleDecals)
+		const u32 DecalWordsPerTile = std::max((u32)(std::min<size_t>(Graph.Scene->Decals.Size(), GPUScene::MaxVisibleDecals) + 31) / 32, 1u);
+		DeferredContext.DecalTiles = Graph.CreateBuffer(BufferDesc(u64(TileCount.X) * u64(TileCount.Y) * DecalWordsPerTile * sizeof(u32), BufferType::UAV), "DecalTiles");
 
 		TiledLightsPrepareShader::Parameters ShaderParams;
 		ShaderParams.Depth  = Textures.GBufferDS;
 		ShaderParams.Lights = Graph.Scene->LightsBuffer;
 		ShaderParams.Scene  = Graph.Scene->SceneBuffer;
-		ShaderParams.Tiles  = DeferredContext.LightTiles;
+		ShaderParams.Tiles  = LightTiles;
 		ShaderParams.Touched = DeferredContext.LightTouchedRef;
-		ShaderParams.Constants.Value = { .TouchedWordOffset = TouchedWordOffset, .RectWordOffset = RectWordOffset };
+		ShaderParams.Decals = Graph.Scene->DecalsBuffers;
+		ShaderParams.DecalTiles = DeferredContext.DecalTiles;
+		ShaderParams.Constants.Value = { .TouchedWordOffset = TouchedWordOffset, .RectWordOffset = RectWordOffset, .BuildLightTiles = BuildLightTiles ? 1u : 0u };
 
 		RenderPassParameters Parameters;
 		RenderPassDependencies Dependencies(Graph.Allocator);

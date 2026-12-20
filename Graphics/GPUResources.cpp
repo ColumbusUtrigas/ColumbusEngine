@@ -240,6 +240,9 @@ namespace Columbus
 
 		const float ThinFilmMin = Math::Max(Mat.ThinFilmThicknessMin, 0.0f);
 
+		const auto Byte = [&](float Value, int Shift) { return u32(Saturate(Value) * 255.0f + 0.5f) << Shift; };
+		const MaterialDecalSettings& Decal = Mat.Decal;
+
 		return GPUMaterialCompact{
 			.AlbedoFactor   = Mat.AlbedoFactor,
 			.EmissiveFactor = Mat.EmissiveFactor,
@@ -272,6 +275,10 @@ namespace Columbus
 			.TransmissionColourId = TextureSlot(Mat.TransmissionColourTexture),
 			.ThinFilmId           = TextureSlot(Mat.ThinFilmTexture),
 			.CoatNormalId         = TextureSlot(Mat.CoatNormal),
+			.DecalStrengths       = {
+				Byte(Decal.Albedo, 0) | Byte(Decal.Normal, 8) | Byte(Decal.Roughness, 16) | Byte(Decal.Metallic, 24),
+				Byte(Decal.Occlusion, 0) | Byte(Decal.Emissive, 8) | Byte(Decal.Layers, 16),
+			},
 			._Pad                 = {},
 		};
 	}

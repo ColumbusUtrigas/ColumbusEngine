@@ -14,6 +14,9 @@
 #include "SH.hlsli"
 #include "Lightmaps/LightmapSH.hlsli" // VisibilityBuffer.hlsli's lightmap helpers need it
 #include "VisibilityBuffer.hlsli"
+#define DECALS_BINDING      1
+#define DECAL_TILES_BINDING 2
+#include "Decals.hlsli"
 
 [[vk::binding(0, 2)]] Texture2D<uint2> VisBuffer;
 
@@ -55,4 +58,32 @@ void main(uint3 dtid : SV_DispatchThreadID)
 	if (Material.Anisotropy > 0)     ReportTexture(Material.AnisotropyId,         Surface.Uv1);
 	if (Material.Transmission > 0)   ReportTexture(Material.TransmissionColourId, Surface.Uv1);
 	if (Material.ThinFilmWeight > 0) ReportTexture(Material.ThinFilmId,           Surface.Uv1);
+
+	// the decals over the pixel, at their own projected coordinates; the layers' textures are not
+	// blended by decals
+	const uint DecalsCount = GPUScene::GPUSceneScene[0].DecalsCount;
+	if (DecalsCount != 0 && Surface.DecalLayers != 0)
+	{
+		const uint Words  = GetDecalTileWordCount(DecalsCount);
+		const uint Offset = GetDecalTileOffset(Pixel, Words);
+		for (uint Word = 0; Word < Words; Word++)
+		{
+			uint Bits = WaveActiveBitOr(DecalTiles[Offset + Word]); // as in ApplyDecals
+			while (Bits != 0)
+			{
+				const GPUSceneDecal Decal = Decals[Word * DecalTileBits + firstbitlow(Bits)];
+				Bits &= Bits - 1;
+
+				GPUScene::MaterialCoords UV;
+				if (GetDecalCoords(Decal, Surface, UV))
+				{
+					const GPUSceneMaterialCompact DecalMaterial = GPUScene::GPUSceneMaterials[Decal.MaterialId];
+					ReportTexture(DecalMaterial.AlbedoId,   UV);
+					ReportTexture(DecalMaterial.NormalId,   UV);
+					ReportTexture(DecalMaterial.OrmId,      UV);
+					ReportTexture(DecalMaterial.EmissiveId, UV);
+				}
+			}
+		}
+	}
 }

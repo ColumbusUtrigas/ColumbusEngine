@@ -152,6 +152,7 @@ namespace Columbus
 
 		// Rebuilt for the current view/frame; the render graph owns the pooled buffer.
 		RenderGraphBufferRef LightTiles = -1;
+		RenderGraphBufferRef DecalTiles = -1; // see Decals.hlsli; built with the light tiles
 
 		// Persistent bit per dense light index: "touches at least one screen tile", written by tile
 		// culling. Two halves alternate per frame so consumers can also see last frame's bits.
@@ -271,6 +272,7 @@ namespace Columbus
 	void ResolveContactShadowLights(std::vector<GPULightCompact>& Lights);
 	RenderGraphTextureRef RenderContactShadowsSun(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, const DeferredRenderContext& DeferredContext);
 	void RenderGBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures);
+	void RenderThinGBuffer(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, const DeferredRenderContext& DeferredContext);
 	RenderGraphTextureRef RenderShadingPass(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext);
 	void DebugOverlayPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, RenderGraphTextureRef OverlayTexture); // only for DebugRender objects
 	RenderGraphTextureRef DebugVisualisationPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& HistoryTextures);

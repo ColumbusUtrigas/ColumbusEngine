@@ -2016,6 +2016,20 @@ namespace Columbus
 		OnUpdateRenderState();
 	}
 
+	const std::vector<std::string>& GetDecalLayerNames()
+	{
+		static std::vector<std::string> Names;
+		Names.assign(HDecalLayers::Count, std::string());
+		if (GCurrentProject != nullptr)
+		{
+			for (size_t i = 0; i < Names.size() && i < GCurrentProject->DecalLayers.size(); i++)
+				Names[i] = GCurrentProject->DecalLayers[i];
+		}
+		if (Names[0].empty())
+			Names[0] = "World";
+		return Names;
+	}
+
 	void ADecal::OnCreate()
 	{
 		Super::OnCreate();
@@ -2032,10 +2046,18 @@ namespace Columbus
 	{
 		Super::OnUpdateRenderState();
 
-		World->SceneGPU->Decals.Get(DecalHandle)->Model = TransGlobal.GetMatrix();
-		World->SceneGPU->Decals.Get(DecalHandle)->ModelInverse = TransGlobal.GetMatrix().GetInverted();
-		// a reloaded texture keeps its slot, so this only changes when the decal's texture does
-		World->SceneGPU->Decals.Get(DecalHandle)->Texture = Texture.IsValid() ? Texture->GPU : HGPUTexture{};
+		const auto CosDegrees = [](float Degrees) { return cosf(Math::Clamp(Degrees, 0.0f, 90.0f) * 0.01745329f); };
+
+		GPUDecal& Decal    = *World->SceneGPU->Decals.Get(DecalHandle);
+		Decal.Model        = TransGlobal.GetMatrix();
+		Decal.ModelInverse = TransGlobal.GetMatrix().GetInverted();
+		// a reloaded material keeps its slot, so this only changes when the decal's material does
+		Decal.Material     = DecalMaterial.IsValid() ? DecalMaterial->GPU : HGPUMaterial{};
+		Decal.SortOrder    = SortOrder;
+		Decal.Opacity      = Math::Clamp(Opacity, 0.0f, 1.0f);
+		Decal.CosFadeStart = CosDegrees(FadeAngleStart);
+		Decal.CosFadeEnd   = CosDegrees(Math::Max(FadeAngleEnd, FadeAngleStart + 0.1f));
+		Decal.Layers       = Layers.Mask & 0xFFu;
 	}
 
 	void ALight::OnCreate()
@@ -2268,6 +2290,7 @@ namespace Columbus
 			.SkinMatrices = SkinMatrices,
 			.MorphWeights = MorphWeights,
 			.CastShadows = ResolveCastShadows(),
+			.DecalLayers = ReceiveDecals.Mask & 0xFFu,
 		});
 		if (LightmapAtlas >= 0)
 		{
@@ -2331,6 +2354,7 @@ namespace Columbus
 			.SkinMatrices = SkinMatrices,
 			.MorphWeights = MorphWeights,
 			.CastShadows = ResolveCastShadows(),
+			.DecalLayers = ReceiveDecals.Mask & 0xFFu,
 		});
 
 		if (EditorRigidbody)
@@ -2770,6 +2794,18 @@ CREFLECT_STRUCT_BEGIN(Material, "")
 	CREFLECT_STRUCT_FIELD(float, GlintWeight,    "SliderMin(0.0) SliderMax(1.0) Tooltip(Sparkling flakes in the base specular)")
 	CREFLECT_STRUCT_FIELD(float, GlintDensity,   "SliderMin(5.0) SliderMax(40.0) Tooltip(Log of flakes per unit UV area)")
 	CREFLECT_STRUCT_FIELD(float, GlintRoughness, "SliderMin(0.001) SliderMax(0.2) Tooltip(Spread of one flake's reflection: lower is sparser and brighter)")
+
+	CREFLECT_STRUCT_FIELD(MaterialDecalSettings, Decal, "Tooltip(When a decal projects this material: how much of each channel replaces the surface's)")
+CREFLECT_STRUCT_END()
+
+CREFLECT_STRUCT_BEGIN(MaterialDecalSettings, "")
+	CREFLECT_STRUCT_FIELD(float, Albedo,    "SliderMin(0.0) SliderMax(1.0)")
+	CREFLECT_STRUCT_FIELD(float, Normal,    "SliderMin(0.0) SliderMax(1.0)")
+	CREFLECT_STRUCT_FIELD(float, Roughness, "SliderMin(0.0) SliderMax(1.0)")
+	CREFLECT_STRUCT_FIELD(float, Metallic,  "SliderMin(0.0) SliderMax(1.0)")
+	CREFLECT_STRUCT_FIELD(float, Occlusion, "SliderMin(0.0) SliderMax(1.0)")
+	CREFLECT_STRUCT_FIELD(float, Emissive,  "SliderMin(0.0) SliderMax(1.0)")
+	CREFLECT_STRUCT_FIELD(float, Layers,    "SliderMin(0.0) SliderMax(1.0) Tooltip(Coat, thin film and retroreflection)")
 CREFLECT_STRUCT_END()
 
 CREFLECT_ENUM_BEGIN(MaterialShadingMode, "")
@@ -2906,7 +2942,16 @@ CREFLECT_STRUCT_END()
 CREFLECT_DEFINE_VIRTUAL(ADecal);
 CREFLECT_STRUCT_BEGIN(ADecal, "")
 	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
-	CREFLECT_STRUCT_FIELD_ASSETREF(Texture2, Texture, "");
+	CREFLECT_STRUCT_FIELD_ASSETREF(Material, DecalMaterial, "Tooltip(Projected along the decal's Y, blended by the material's decal channel strengths)");
+	CREFLECT_STRUCT_FIELD(int,   SortOrder,      "Tooltip(Higher blends over lower)")
+	CREFLECT_STRUCT_FIELD(float, Opacity,        "SliderMin(0.0) SliderMax(1.0)")
+	CREFLECT_STRUCT_FIELD(float, FadeAngleStart, "SliderMin(0.0) SliderMax(90.0) Tooltip(Degrees between the surface and the decal's up axis where fading starts)")
+	CREFLECT_STRUCT_FIELD(float, FadeAngleEnd,   "SliderMin(0.0) SliderMax(90.0) Tooltip(Degrees where the decal is gone)")
+	CREFLECT_STRUCT_FIELD(HDecalLayers, Layers,  "Tooltip(The layers it projects onto: mesh instances receiving one of them get it)")
+CREFLECT_STRUCT_END()
+
+CREFLECT_STRUCT_BEGIN(HDecalLayers, "")
+	CREFLECT_STRUCT_FIELD(u32, Mask, "")
 CREFLECT_STRUCT_END()
 
 CREFLECT_DEFINE_VIRTUAL(AMeshInstance);
@@ -2916,6 +2961,7 @@ CREFLECT_STRUCT_BEGIN(AMeshInstance, "")
 	CREFLECT_STRUCT_FIELD(bool, Lightmapped, "")
 	CREFLECT_STRUCT_FIELD(float, LightmapScale, "")
 	CREFLECT_STRUCT_FIELD(EShadowCastingOverride, ShadowCasting, "")
+	CREFLECT_STRUCT_FIELD(HDecalLayers, ReceiveDecals, "Tooltip(The decal layers it receives; none for no decals)")
 CREFLECT_STRUCT_END()
 
 CREFLECT_DEFINE_VIRTUAL(ALevelThing);

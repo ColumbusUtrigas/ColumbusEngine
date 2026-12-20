@@ -620,6 +620,7 @@ namespace Columbus
 			Mesh.PrevTransform = State.Transform;
 			Mesh.MaterialId = State.Materials[PrimitiveIndex];
 			Mesh.CastShadows = State.CastShadows;
+			Mesh.DecalLayers = State.DecalLayers;
 
 			std::string DebugName;
 			if (!MeshAsset.SourcePath.empty())
@@ -752,6 +753,7 @@ namespace Columbus
 			Mesh->Transform   = State.Transform;
 			Mesh->MaterialId  = MaterialId;
 			Mesh->CastShadows = State.CastShadows;
+			Mesh->DecalLayers = State.DecalLayers;
 
 			if (TransformChanged || MaterialChanged || ShadowsChanged || SkinChanged || MorphChanged)
 			{
@@ -1019,7 +1021,7 @@ namespace Columbus
 			.MaterialsCount = (u32)Device->Resources->GetMaterialTable().Size(),
 			.TexturesCount  = (u32)GPUResources::MaxTextures,
 			.LightsCount    = (u32)Lights.Size(),
-			.DecalsCount    = (u32)Decals.Size(),
+			.DecalsCount    = 0, // the view's visible decals, set by UploadGPUSceneRG
 
 			.DebugFlags = 0u,
 
@@ -1036,7 +1038,7 @@ namespace Columbus
 		CreateGPUSceneBuffers(Device, sizeof(GPUSceneCompact), "GPUScene.Scene", Scene->SceneBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxGPULights * sizeof(GPULightCompact), "GPUScene.Lights", Scene->LightsBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxMeshes * sizeof(GPUSceneMeshCompact), "GPUScene.Meshes", Scene->MeshesBuffer);
-		CreateGPUSceneBuffers(Device, GPUScene::MaxDecals * sizeof(GPUDecalCompact), "GPUScene.Decals", Scene->DecalsBuffers);
+		CreateGPUSceneBuffers(Device, GPUScene::MaxVisibleDecals * sizeof(GPUDecalCompact), "GPUScene.Decals", Scene->DecalsBuffers);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxSkinMatrices * sizeof(Matrix), "GPUScene.SkinMatrices", Scene->SkinMatricesBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxMorphWeights * sizeof(float), "GPUScene.MorphWeights", Scene->MorphWeightsBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxFoliageVolumes * sizeof(GPUFoliageVolumeCompact), "GPUScene.FoliageVolumes", Scene->FoliageVolumesBuffer);

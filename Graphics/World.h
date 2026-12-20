@@ -333,6 +333,23 @@ namespace Columbus
 		virtual void OnUpdateRenderState() override;
 	};
 
+	// Decal layers: a decal applies where the mesh instance receives one of the layers it projects
+	// onto, so road marks (World) stay off the truck (Vehicle) and its dirt (Vehicle) off the road.
+	// 8 layers, named by the project (EngineProject::DecalLayers); layer 0 is World by default.
+	struct HDecalLayers
+	{
+		static constexpr u32 Count = 8;
+		static constexpr u32 World = 1u << 0;
+
+		u32 Mask = World;
+	};
+
+	// The 8 layer names, empty for unnamed ones
+	const std::vector<std::string>& GetDecalLayerNames();
+
+	// Projects a material along its local Y through its box (the unit cube scaled by the transform),
+	// blended over the surfaces it covers by the material's decal channel strengths
+	// (MaterialDecalSettings). Decals blend in sort order; equal ones in the scene's order.
 	struct ADecal : public AThing
 	{
 		CREFLECT_BODY_STRUCT_VIRTUAL(ADecal);
@@ -340,7 +357,15 @@ namespace Columbus
 	public:
 		HStableDecalId DecalHandle;
 
-		AssetRef<Texture2> Texture;
+		AssetRef<Material> DecalMaterial;
+		int   SortOrder      = 0;     // higher blends over lower
+		float Opacity        = 1.0f;
+		// Fades out where the surface turns away from the projection, so the decal does not stretch
+		// down the sides it hits: full below the start angle, gone past the end (degrees between the
+		// surface normal and the decal's up axis)
+		float FadeAngleStart = 60.0f;
+		float FadeAngleEnd   = 80.0f;
+		HDecalLayers Layers;
 	public:
 		virtual void OnCreate() override;
 		virtual void OnDestroy() override;
@@ -388,6 +413,9 @@ namespace Columbus
 		// Overrides the mesh's CastShadows: into raster shadow maps and onto ray traced shadow rays.
 		// Screen space contact shadows and lightmap bakes ignore it; the mesh stays visible to other rays.
 		EShadowCastingOverride ShadowCasting = EShadowCastingOverride::UseMesh;
+
+		// The decal layers it receives, none for no decals (characters, vehicles: their own layer)
+		HDecalLayers ReceiveDecals;
 
 	public:
 		HStableMeshInstanceId GetMeshInstanceHandle() const { return MeshInstance; }
@@ -673,7 +701,8 @@ CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AReflectionCaptureBox, Col
 CREFLECT_DECLARE_STRUCT(Columbus::HFoliageLayer, 1, "DE76C513-1BB2-4051-A48A-8D3656896BB9");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AFoliageVolume, Columbus::AVolume, 1, "5CE3209A-3478-4D46-8671-052A81AB85A1");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ALight, Columbus::AThing, 1, "51A293E0-F98F-47E0-948F-A1D839611B6F");
-CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ADecal, Columbus::AThing, 1, "A809BEA6-6318-4C85-95EE-34414AB36EBB");
+CREFLECT_DECLARE_STRUCT(Columbus::HDecalLayers, 1, "C3E1A7B9-2F64-4D0E-8B5A-71D9E6F0A2C4");
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ADecal, Columbus::AThing, 2, "A809BEA6-6318-4C85-95EE-34414AB36EBB");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AMeshInstance, Columbus::AThing, 1, "ACE7499F-2693-4178-96EB-5D050B7BBD24");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ALevelThing, Columbus::AThing, 1, "CBF88292-8650-4764-ACFE-3C84AA6B072C");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AParticleSystem, Columbus::AThing, 1, "FEBD331E-0CCE-47DA-B2F1-4A089EB60DE8");

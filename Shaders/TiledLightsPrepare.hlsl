@@ -1,6 +1,9 @@
+// Light and decal tiles: for every 16x16 pixel tile and its depth range, a bitmask over the lights
+// and one over the view's visible decals (Decals.hlsli).
 #define GPU_SCENE_NO_BINDINGS
 #include "GPUScene.hlsli"
 #include "TiledLightsCommon.hlsli"
+#include "Decals.hlsli"
 
 [[vk::binding(0, 0)]] Texture2D<float> Depth;
 [[vk::binding(1, 0)]] StructuredBuffer<GPULight> Lights;
@@ -9,12 +12,15 @@
 // This frame's half of the persistent per-light "touches any tile" bitmask and per-light tile
 // bounding boxes, both cleared beforehand. Box layout: RayTracedShadows/DenoiserShadowsRect.hlsli.
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint> Touched;
+[[vk::binding(5, 0)]] StructuredBuffer<GPUSceneDecal> Decals;
+[[vk::binding(6, 0)]] RWStructuredBuffer<uint> DecalTiles;
 
 [[vk::push_constant]]
 struct _Params
 {
 	uint TouchedWordOffset;
 	uint RectWordOffset;
+	uint BuildLightTiles; // 0 when r.TiledLights is off: decal tiles only
 } Params;
 
 // Grows the light's box to include this tile. Every field only grows, so a stale plain load
@@ -39,7 +45,7 @@ static const uint WordsPerGroup  = LightsPerGroup / LightTileBits;
 
 groupshared uint MinDepth;
 groupshared uint MaxDepth;
-groupshared uint LightMasks[WordsPerGroup];
+groupshared uint LightMasks[WordsPerGroup]; // also the decal masks, after the lights
 
 groupshared float3 TileCenter;
 groupshared float3 TileExtent;
@@ -150,6 +156,53 @@ bool LightIntersectsTile(GPULight Light)
 	return true;
 }
 
+float3 DecalAxisView(float4x4 Model, uint Axis)
+{
+	// half the box along the axis, in view space
+	return mul((float3x3)Scene[0].CameraCur.ViewMatrix, float3(Model[0][Axis], Model[1][Axis], Model[2][Axis]) * 0.5);
+}
+
+// The decal's box against the tile's view space box (on both boxes' axes) and side planes
+bool DecalIntersectsTile(GPUSceneDecal Decal)
+{
+	const float3 Center = mul(Scene[0].CameraCur.ViewMatrix, float4(Decal.Model[0][3], Decal.Model[1][3], Decal.Model[2][3], 1)).xyz;
+	const float3 Axes[3] = { DecalAxisView(Decal.Model, 0), DecalAxisView(Decal.Model, 1), DecalAxisView(Decal.Model, 2) };
+	const float3 Offset  = Center - TileCenter;
+
+	// the tile box's axes
+	const float3 DecalExtent = abs(Axes[0]) + abs(Axes[1]) + abs(Axes[2]);
+	if (any(abs(Offset) > TileExtent + DecalExtent))
+	{
+		return false;
+	}
+
+	// the decal box's axes
+	[unroll]
+	for (uint i = 0; i < 3; ++i)
+	{
+		const float  HalfLength = length(Axes[i]);
+		const float3 Axis       = Axes[i] / max(HalfLength, 1e-6);
+		if (abs(dot(Offset, Axis)) > HalfLength + dot(TileExtent, abs(Axis)))
+		{
+			return false;
+		}
+	}
+
+	// the tile frustum's sides
+	[unroll]
+	for (uint p = 0; p < 4; ++p)
+	{
+		const float3 N      = TilePlanes[p].xyz;
+		const float  Radius = abs(dot(N, Axes[0])) + abs(dot(N, Axes[1])) + abs(dot(N, Axes[2]));
+		if (dot(N, Center) + TilePlanes[p].w < -Radius)
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
 [numthreads(LightTileSize, LightTileSize, 1)]
 void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint GroupIndex : SV_GroupIndex)
 {
@@ -178,14 +231,27 @@ void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint
 
 	GroupMemoryBarrierWithGroupSync();
 
-	// This branch is uniform across the group. Clear every word, including empty scenes.
-	if (MaxDepth == 0 || Scene[0].LightsCount == 0)
+	const uint DecalWords      = GetDecalTileWordCount(Scene[0].DecalsCount);
+	const uint DecalTileOffset = TileIndex * DecalWords;
+
+	// These branches are uniform across the group. Clear every word, including empty scenes.
+	const bool EmptyTile = MaxDepth == 0;
+	if (Params.BuildLightTiles != 0 && (EmptyTile || Scene[0].LightsCount == 0))
 	{
 		for (uint i = GroupIndex; i < WordsPerTile; i += LightsPerGroup)
 		{
 			Tiles[TileOffset + i] = 0;
 		}
-
+	}
+	if (EmptyTile || Scene[0].DecalsCount == 0)
+	{
+		for (uint i = GroupIndex; i < DecalWords; i += LightsPerGroup)
+		{
+			DecalTiles[DecalTileOffset + i] = 0;
+		}
+	}
+	if (EmptyTile)
+	{
 		return;
 	}
 
@@ -197,7 +263,8 @@ void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint
 	GroupMemoryBarrierWithGroupSync();
 
 	// Process batches instead of imposing a maximum number of lights per tile.
-	for (uint FirstWord = 0; FirstWord < WordsPerTile; FirstWord += WordsPerGroup)
+	const uint LightWords = Params.BuildLightTiles != 0 && Scene[0].LightsCount != 0 ? WordsPerTile : 0;
+	for (uint FirstWord = 0; FirstWord < LightWords; FirstWord += WordsPerGroup)
 	{
 		if (GroupIndex < WordsPerGroup)
 		{
@@ -228,6 +295,33 @@ void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint
 			{
 				InterlockedOr(Touched[Params.TouchedWordOffset + FirstWord + GroupIndex], Mask);
 			}
+		}
+
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	// Decals, the same way; the bit order is the blend order
+	const uint DecalsCount = Scene[0].DecalsCount;
+	for (uint FirstWord = 0; FirstWord < (DecalsCount != 0 ? DecalWords : 0); FirstWord += WordsPerGroup)
+	{
+		if (GroupIndex < WordsPerGroup)
+		{
+			LightMasks[GroupIndex] = 0;
+		}
+
+		GroupMemoryBarrierWithGroupSync();
+
+		const uint DecalId = FirstWord * DecalTileBits + GroupIndex;
+		if (DecalId < DecalsCount && DecalIntersectsTile(Decals[DecalId]))
+		{
+			InterlockedOr(LightMasks[GroupIndex / DecalTileBits], 1u << (GroupIndex % DecalTileBits));
+		}
+
+		GroupMemoryBarrierWithGroupSync();
+
+		if (GroupIndex < WordsPerGroup && FirstWord + GroupIndex < DecalWords)
+		{
+			DecalTiles[DecalTileOffset + FirstWord + GroupIndex] = LightMasks[GroupIndex];
 		}
 
 		GroupMemoryBarrierWithGroupSync();

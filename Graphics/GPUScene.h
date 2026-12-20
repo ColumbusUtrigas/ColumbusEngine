@@ -78,6 +78,7 @@ namespace Columbus
 		int LightmapAtlasSize = 0;
 		Vector4 LightmapScaleOffset = Vector4(0.0f); // atlas UV = UV2 * xy + zw
 		bool CastShadows        = true; // into shadow maps and shadow rays, see AMeshInstance::CastShadows
+		u32  DecalLayers        = 1;    // HDecalLayers it receives
 		bool MotionHistoryValid = false;
 		bool UploadedThisFrame  = false;
 	};
@@ -90,6 +91,7 @@ namespace Columbus
 		std::span<const Matrix> SkinMatrices;
 		std::span<const float> MorphWeights;
 		bool CastShadows = true;
+		u32  DecalLayers = 1;
 	};
 
 	// Shader-visible packed primitive record uploaded into GPUScene.MeshesBuffer.
@@ -113,7 +115,7 @@ namespace Columbus
 		int LightmapId;
 
 		u64 PrevVertexBufferAddress;
-		u32 MotionHistoryValid;
+		u32 Flags; // GPUSCENE_MESH_FLAG_*, GPUScene.hlsli: bit 0 motion history valid, bits 8-15 decal layers received
 		u32 LightmapAtlasSize;
 		Vector4 LightmapScaleOffset;
 	};
@@ -201,16 +203,29 @@ namespace Columbus
 	{
 		Matrix Model;
 		Matrix ModelInverse;
-		HGPUTexture Texture{}; // GPUResources texture, owned by the decal's texture asset
+		HGPUMaterial Material{}; // GPUResources material, owned by the decal's material asset
+		int   SortOrder    = 0;
+		float Opacity      = 1.0f;
+		float CosFadeStart = 0.5f;
+		float CosFadeEnd   = 0.17f;
+		u32   Layers       = 1; // HDecalLayers
 	};
 
-	// Shader-visible decal, see GPUSceneDecal in ShadingPass.hlsl
+	// Shader-visible decal, see GPUSceneDecal in Decals.hlsli. The visible ones, sorted, culled
+	// against the view (UploadGPUSceneRG); their tiles are built with the light tiles.
 	struct GPUDecalCompact
 	{
+		Matrix Model;
 		Matrix ModelInverse;
-		i32    TextureId; // bindless slot, -1 when the texture is not loaded
+		i32    MaterialId; // material slot, -1 when not loaded
+		u32    Layers;
+		float  Opacity;
+		float  CosFadeStart;
+		float  CosFadeEnd;
 		u32    _Pad[3];
 	};
+
+	static_assert(sizeof(GPUDecalCompact) == 160, "GPUDecalCompact must match GPUSceneDecal in Decals.hlsli");
 
 	struct GPUViewCamera
 	{
@@ -458,7 +473,8 @@ namespace Columbus
 	{
 		static constexpr int MaxMeshes    = 8192;
 		static constexpr int MaxGPULights = 8192;
-		static constexpr int MaxDecals    = 8192;
+		static constexpr int MaxDecals        = 8192;
+		static constexpr int MaxVisibleDecals = 2048; // per view, see GatherVisibleDecals: 64 words of decal bits per tile
 		static constexpr int MaxSkinMatrices = 65536;
 		static constexpr int MaxMorphWeights = 65536;
 		static constexpr int MaxFoliageVolumes    = 256;

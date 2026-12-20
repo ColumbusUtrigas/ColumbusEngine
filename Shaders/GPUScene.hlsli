@@ -133,6 +133,9 @@ float3x3 AreaLightBasis(GPULight Light)
 #define GPULIGHT_DISC 4
 #define GPULIGHT_LINE 5
 
+#define GPUSCENE_MESH_FLAG_MOTION_VALID   1u
+#define GPUSCENE_MESH_DECAL_LAYERS_SHIFT  8u // 8 bits: HDecalLayers received
+
 struct GPUSceneMeshCompact
 {
 	float4x4 Transform; // 64
@@ -153,7 +156,7 @@ struct GPUSceneMeshCompact
 	int LightmapId; // 252
 
 	uint64_t PrevVertexBuffer; // 256
-	uint MotionHistoryValid; // 264
+	uint Flags; // 264, GPUSCENE_MESH_FLAG_*
 	uint LightmapAtlasSize;  // 268, 0 without a lightmap
 	float4 LightmapScaleOffset; // 272, atlas UV = UV2 * xy + zw
 };
@@ -198,7 +201,9 @@ struct GPUSceneMaterialCompact
     int    TransmissionColourId;
     int    ThinFilmId;         // 160
     int    CoatNormalId;
-    int    _Pad0, _Pad1, _Pad2; // 176
+    uint   DecalStrengths0;    // MaterialDecalSettings as bytes: albedo, normal, roughness, metallic
+    uint   DecalStrengths1;    // occlusion, emissive, layers
+    int    _Pad0;              // 176
 };
 
 #define GPUMATERIAL_FLAG_TWO_SIDED      2
@@ -450,7 +455,7 @@ namespace GPUScene
         Mesh.MaterialId     = vk::RawBufferLoad<int>(P + 40);
         Mesh.IndexCount     = vk::RawBufferLoad<uint>(P + 44);
         Mesh.LightmapId     = -1;
-        Mesh.MotionHistoryValid = 1;
+        Mesh.Flags = GPUSCENE_MESH_FLAG_MOTION_VALID;
         return Mesh;
     }
 

@@ -16,6 +16,9 @@
 #include "SH.hlsli"
 #include "Lightmaps/LightmapSH.hlsli"
 #include "VisibilityBuffer.hlsli"
+#define DECALS_BINDING      5
+#define DECAL_TILES_BINDING 6
+#include "Decals.hlsli"
 
 [[vk::push_constant]]
 struct _Params
@@ -58,9 +61,14 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
 
     BRDFData BRDF  = (BRDFData)0;
     BRDF.V         = normalize(GPUScene::GPUSceneScene[0].CameraCur.CameraPosition.xyz - Surface.Position);
-    BRDF.N         = VisBufferShadingNormal(Surface, Material.Normal, Material.Flags, BRDF.V);
-    BRDF.Roughness = Material.Roughness;
-    SetBRDFLayers(BRDF, Material.Layers, VisBufferTBN(Surface));
+
+    // decals change the reflection lobe as the shading pass sees it (puddles, wet marks)
+    DecalSurface Decaled = MakeDecalSurface(Material, VisBufferShadingNormal(Surface, Material.Normal, Material.Flags, BRDF.V));
+    ApplyDecals(Decaled, Surface, Surface.Normal, Pixel, DECAL_CHANNEL_NORMAL | DECAL_CHANNEL_ROUGHNESS | DECAL_CHANNEL_LAYERS);
+
+    BRDF.N         = Decaled.Normal;
+    BRDF.Roughness = Decaled.Roughness;
+    SetBRDFLayers(BRDF, Decaled.Layers, VisBufferTBN(Surface));
 
     // the reflection lobe's normal: the coat's, or bent by anisotropy, see GetReflectionLobe
     const BRDFData Lobe = GetReflectionLobe(BRDF);

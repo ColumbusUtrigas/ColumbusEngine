@@ -11,13 +11,17 @@
 // Versions per tile bin, see ShadingClassify.hlsl and ShadingTiles.hlsli. SHADING_TIER 0: base and
 // transmission, 1: + coat, thin film, anisotropy, 2: + glints, retroreflection (everything).
 // HEAVY_LIGHTS 0 compiles out rectangle and disc lights and the inline contact shadows of local
-// lights (ContactShadowMarch). Tier 2 with heavy lights is also the
+// lights (ContactShadowMarch). DECALS 0 compiles out decals: they cost 14-17 registers in the
+// light versions, a step of occupancy. Tier 2 with heavy lights and decals is also the
 // unclassified version, dispatched over the whole screen.
 #ifndef SHADING_TIER
 #define SHADING_TIER 2
 #endif
 #ifndef HEAVY_LIGHTS
 #define HEAVY_LIGHTS 1
+#endif
+#ifndef DECALS
+#define DECALS 1
 #endif
 #define BRDF_NO_LAYERS       (SHADING_TIER < 1)
 #define BRDF_NO_GLINTS_RETRO (SHADING_TIER < 2)
@@ -34,20 +38,15 @@
 #include "VisibilityBuffer.hlsli"
 #include "TiledLightsCommon.hlsli"
 #include "ShadingTiles.hlsli"
+#define DECALS_BINDING      9
+#define DECAL_TILES_BINDING 14
+#include "Decals.hlsli"
 
 // sets 0 and 1 are the GPUScene's, 2 the pass's own, 3 RT shadow masks, 4 captures, 5 shadow maps
 #define REFLECTION_CAPTURES_SET 4
 #include "ReflectionCaptures/ReflectionCapturesCommon.hlsli"
 #define SHADOW_MAP_SET 5
 #include "ShadowMaps.hlsli"
-
-// See ShadingPassDecal in GBuffer.cpp
-struct GPUSceneDecal
-{
-	float4x4 ModelInverse;
-	int      TextureId; // bindless slot, -1 when the texture is not loaded
-	uint     _Pad0, _Pad1, _Pad2; // scalars: a uint3 would align to 16 and break the 80 byte stride
-};
 
 [[vk::binding(0, 2)]] Texture2D<uint2> VisBuffer;
 [[vk::binding(1, 2)]] Texture2D<float> GBufferDepth;
@@ -58,7 +57,6 @@ struct GPUSceneDecal
 [[vk::binding(6, 2)]] Texture2D LTC_1;
 [[vk::binding(7, 2)]] Texture2D LTC_2;
 [[vk::binding(8, 2)]] SamplerState LTC_Sampler;
-[[vk::binding(9, 2)]] StructuredBuffer<GPUSceneDecal> Decals;
 #if USE_TILED_LIGHTS
 [[vk::binding(10, 2)]] StructuredBuffer<uint> LightTiles;
 #endif
@@ -80,7 +78,6 @@ struct GPUSceneDecal
 struct _Params
 {
 	uint DebugMode;
-	uint DecalCount;
 	uint TileListOffset; // first entry of this version's list in ShadingTiles, ~0u: whole screen
 	uint Bin;            // of this version, for the tiles view; ~0u when not classified
 } Parameters;
@@ -411,35 +408,6 @@ float3x3 LTC_InverseMatrix(float Roughness, float NdotV, out float4 T2)
 	);
 }
 
-// Decals: projected boxes (unit cube in decal space) blended over the albedo, in scene order
-float3 ApplyDecals(float3 Albedo, VisBufferSurface Surface)
-{
-	for (uint i = 0; i < Parameters.DecalCount; i++)
-	{
-		const GPUSceneDecal Decal = Decals[i];
-		if (Decal.TextureId < 0)
-		{
-			continue;
-		}
-
-		const float3 ObjectPos = mul(Decal.ModelInverse, float4(Surface.Position, 1)).xyz;
-		if (any(abs(ObjectPos) > 0.5))
-		{
-			continue;
-		}
-
-		// projected along decal Y
-		const float2 UV  = ObjectPos.xz + 0.5;
-		const float2 Ddx = mul((float3x3)Decal.ModelInverse, Surface.PositionDdx).xz;
-		const float2 Ddy = mul((float3x3)Decal.ModelInverse, Surface.PositionDdy).xz;
-
-		const float4 Sample = GPUScene::Textures[NonUniformResourceIndex(Decal.TextureId)].SampleGrad(GPUScene::TextureSampler(Decal.TextureId), UV, Ddx, Ddy);
-		Albedo = lerp(Albedo, Sample.rgb, Sample.a);
-	}
-
-	return Albedo;
-}
-
 #if HEAVY_LIGHTS
 // Inline contact shadow of a local light, as in Unreal's deferred lights: a few dithered depth
 // buffer reads along the ray toward the light over Length world units; a hit is a depth in front
@@ -532,17 +500,32 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint3 Grou
 
 	VisBufferSurface       Surface  = LoadVisBufferSurface(Ids, Pixel, float2(RenderSize));
 	GPUMaterialSampledData Material = GPUScene::SampleMaterial(Surface.MaterialId, Surface.Uv1);
-	Material.Albedo = ApplyDecals(Material.Albedo, Surface);
 
 	// the depth buffer's position, so lighting matches the passes that reconstruct it
 	const float3 WP = ReconstructWorldPositionFromDepth(Pixel, GBufferDepth[Pixel], RenderSize, GPUScene::GPUSceneScene[0].CameraCur.InverseViewProjectionMatrix);
 
 	BRDFData BRDF  = (BRDFData)0;
 	BRDF.V         = -normalize(WP - GPUScene::GPUSceneScene[0].CameraCur.CameraPosition.xyz);
+
+	// decals over the sampled material; the tier without layers has no use for theirs
+	BRDF.N = VisBufferShadingNormal(Surface, Material.Normal, Material.Flags, BRDF.V);
+#if DECALS
+	{
+		DecalSurface Decaled = MakeDecalSurface(Material, BRDF.N);
+		ApplyDecals(Decaled, Surface, Surface.Normal, Pixel, BRDF_NO_LAYERS ? (DECAL_CHANNEL_ALL & ~DECAL_CHANNEL_LAYERS) : DECAL_CHANNEL_ALL);
+		Material.Albedo    = Decaled.Albedo;
+		Material.Roughness = Decaled.Roughness;
+		Material.Metallic  = Decaled.Metallic;
+		Material.Occlusion = Decaled.Occlusion;
+		Material.Emissive  = Decaled.Emissive;
+		Material.Layers    = Decaled.Layers;
+		BRDF.N             = Decaled.Normal;
+	}
+#endif
+
 	BRDF.Albedo    = Material.Albedo;
 	BRDF.Roughness = Material.Roughness;
 	BRDF.Metallic  = Material.Metallic;
-	BRDF.N         = VisBufferShadingNormal(Surface, Material.Normal, Material.Flags, BRDF.V);
 	SetBRDFLayers(BRDF, Material.Layers, VisBufferTBN(Surface));
 	PrecomputeThinFilm(BRDF);
 	SetBRDFGlintFootprint(BRDF, Surface.Uv1.UV, Surface.Uv1.Ddx, Surface.Uv1.Ddy);
@@ -565,13 +548,17 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint3 Grou
 		case SHADING_DEBUG_MATERIAL_AO:      Debug = Material.Occlusion.xxx; break;
 		case SHADING_DEBUG_SHADING_TILES:
 		{
-			// tier 0 green, 1 yellow, 2 red, magenta when not classified; heavy light tiles hatched
+			// tier 0 green, 1 yellow, 2 red, magenta when not classified; heavy light tiles hatched,
+			// decal tiles with a blue dot in the middle
 			const float3 TierColours[3] = { float3(0.1, 0.8, 0.1), float3(0.9, 0.8, 0.1), float3(0.9, 0.1, 0.1) };
-			const float3 Colour = Parameters.Bin == ~0u ? float3(0.9, 0.1, 0.9) : TierColours[min(Parameters.Bin / 2, 2u)];
-			const bool   Hatch  = Parameters.Bin != ~0u && (Parameters.Bin & 1) != 0 && ((Pixel.x + Pixel.y) & 4) != 0;
+			const bool   Binned = Parameters.Bin != ~0u;
+			const float3 Colour = !Binned ? float3(0.9, 0.1, 0.9) : TierColours[min(ShadingBinTier(Parameters.Bin), 2u)];
+			const bool   Hatch  = Binned && ShadingBinHeavy(Parameters.Bin) != 0 && ((Pixel.x + Pixel.y) & 4) != 0;
+			const uint2  InTile = Pixel % ShadingTileSize;
+			const bool   Dot    = Binned && ShadingBinDecals(Parameters.Bin) != 0 && all(and(InTile >= 3, InTile <= 4));
 			const float  Shade  = 0.35 + 0.65 * dot(Material.Albedo, float3(0.3, 0.59, 0.11));
-			const bool   Edge   = any((Pixel % ShadingTileSize) == 0);
-			Debug = Colour * Shade * (Hatch ? 0.5 : 1.0) * (Edge ? 0.6 : 1.0);
+			const bool   Edge   = any(InTile == 0);
+			Debug = Dot ? float3(0.1, 0.3, 1.0) : Colour * Shade * (Hatch ? 0.5 : 1.0) * (Edge ? 0.6 : 1.0);
 			break;
 		}
 		}
