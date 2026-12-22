@@ -722,6 +722,7 @@ namespace Columbus
 			return;
 
 		Ref.Record->Subscribers.push_back(AssetSubscriber{ Owner, std::move(Callback) });
+		SubscribedRecords.emplace(Owner, Ref.Record);
 	}
 
 	void AssetSystem::Unsubscribe(AssetRef<void>& Ref, void* Owner)
@@ -729,38 +730,30 @@ namespace Columbus
 		if (Ref.Record == nullptr || Owner == nullptr)
 			return;
 
-		auto& Subscribers = Ref.Record->Subscribers;
-		auto It = std::remove_if(Subscribers.begin(), Subscribers.end(), [Owner](const AssetSubscriber& Subscriber)
-		{
-			return Subscriber.Owner == Owner;
-		});
-		Subscribers.erase(It, Subscribers.end());
+		std::erase_if(Ref.Record->Subscribers, [Owner](const AssetSubscriber& Subscriber) { return Subscriber.Owner == Owner; });
+		const auto [Begin, End] = SubscribedRecords.equal_range(Owner);
+		for (auto It = Begin; It != End;)
+			It = It->second == Ref.Record ? SubscribedRecords.erase(It) : std::next(It);
 		TryDestroyRecord(*this, Ref.Record);
 	}
 
 	void AssetSystem::UnsubscribeAllOwnedBy(void* Owner)
 	{
-		if (Owner == nullptr)
+		const auto [Begin, End] = SubscribedRecords.equal_range(Owner);
+		if (Begin == End)
 			return;
 
-		std::vector<AssetRecord*> RecordsToDestroy;
-		for (auto& [Path, RecordPtr] : LoadedAssets)
+		std::vector<AssetRecord*> Records;
+		for (auto It = Begin; It != End; ++It)
 		{
-			auto& Subscribers = RecordPtr->Subscribers;
-			auto It = std::remove_if(Subscribers.begin(), Subscribers.end(), [Owner](const AssetSubscriber& Subscriber)
-			{
-				return Subscriber.Owner == Owner;
-			});
-
-			if (It != Subscribers.end())
-			{
-				Subscribers.erase(It, Subscribers.end());
-				RecordsToDestroy.push_back(RecordPtr.get());
-			}
+			if (std::find(Records.begin(), Records.end(), It->second) == Records.end())
+				Records.push_back(It->second);
 		}
+		SubscribedRecords.erase(Begin, End);
 
-		for (AssetRecord* Record : RecordsToDestroy)
+		for (AssetRecord* Record : Records)
 		{
+			std::erase_if(Record->Subscribers, [Owner](const AssetSubscriber& Subscriber) { return Subscriber.Owner == Owner; });
 			TryDestroyRecord(*this, Record);
 		}
 	}

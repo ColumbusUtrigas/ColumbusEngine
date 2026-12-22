@@ -22,6 +22,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <utility>
 
 #ifdef _WIN32
 	#define WIN32_LEAN_AND_MEAN
@@ -1304,6 +1305,21 @@ namespace Columbus
 			return;
 		}
 
+		// Which files the database has. Not the scan's own count: the CLI uses the same database, and what it
+		// has indexed already is as new to this process.
+		const auto GetContents = [&Index]
+		{
+			std::vector<i64> Contents;
+			HAssetIndexSqlResult Result;
+			if (Index.RunReadOnlySql("SELECT COUNT(*), SUM(id % 1000003), SUM(size), SUM(mtime % 1000003) FROM assets", Result) && !Result.Rows.empty())
+			{
+				for (const HAssetIndexSqlValue& Value : Result.Rows[0])
+					Contents.push_back(Value.Integer);
+			}
+			return Contents;
+		};
+		std::vector<i64> Contents = GetContents();
+
 		while (!bStop)
 		{
 			{
@@ -1324,13 +1340,14 @@ namespace Columbus
 				Status.Done = Done;
 				Status.Total = Total;
 			});
+			const bool bChanged = std::exchange(Contents, GetContents()) != Contents;
 
 			{
 				std::lock_guard<std::mutex> Lock(Mutex);
 				Status.bScanning = false;
 				Status.Error = bOk ? std::string() : Index.GetError();
 				Status.ScansDone++;
-				if (Stats.Indexed > 0 || Stats.Removed > 0)
+				if (bChanged || Stats.Indexed > 0 || Stats.Removed > 0)
 					Status.Generation++;
 			}
 

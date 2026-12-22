@@ -9,6 +9,9 @@
 #include "Graphics/GPUResources.h"
 #include "Graphics/Material.h"
 #include "Graphics/World.h"
+#include "Scene/ThingsPhysics.h"
+#include "Scene/WorldTiles.h"
+#include "Editor/WorldTileFiles.h"
 #include "Scene/AssetImport.h"
 #include "Scene/AssetIndex.h"
 #include "Lib/STB/stb_image_write.h"
@@ -1514,6 +1517,33 @@ TEST_CASE(World, AssetIndexerRunsInBackground)
 		std::this_thread::sleep_for(std::chrono::milliseconds(10));
 	const HAssetIndexer::HStatus Status = Indexer.GetStatus();
 	CHECK_MSG(Status.Generation > 0 && Status.Error.empty(), Status.Error.c_str());
+
+	// The CLI removes a file and is the first to index that
+	std::filesystem::path Removed;
+	for (const auto& Entry : std::filesystem::recursive_directory_iterator(Data))
+	{
+		if (Entry.path().extension() == ".clvl")
+			Removed = Entry.path();
+	}
+	std::string Contents;
+	{
+		std::ifstream Stream(Removed, std::ios::binary);
+		Contents.assign(std::istreambuf_iterator<char>(Stream), {});
+	}
+	std::filesystem::remove(Removed);
+	{
+		HAssetIndex Other;
+		HAssetIndexScanStats Stats;
+		REQUIRE(Other.Open(Data.string(), DatabasePath) && Other.Scan(Stats));
+	}
+	Indexer.RequestScan();
+	while (Indexer.GetStatus().Generation == Status.Generation && std::chrono::steady_clock::now() < Deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	CHECK_MSG(Indexer.GetStatus().Generation > Status.Generation, "it is news to the editor");
+	std::ofstream(Removed, std::ios::binary) << Contents;
+	Indexer.RequestScan();
+	while (Indexer.GetStatus().Generation == Status.Generation + 1 && std::chrono::steady_clock::now() < Deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
 	Indexer.Stop();
 	CHECK(!Indexer.GetStatus().bRunning);
 
@@ -1949,4 +1979,360 @@ TEST_CASE(World, LevelsLoadInTheBackground)
 	Finish(*Load);
 	CHECK(Load->HasFailed());
 	CHECK(World.ApplyLevel(*Load) == nullptr);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Levels as parts of a world
+
+// A part comes in somewhere else than it was saved, without its bodies, and goes again on its own
+TEST_CASE(World, LevelPartsComeAndGo)
+{
+	EngineWorld& World = GetTestWorld();
+	const std::filesystem::path LevelPath = GetPrefabTestDirectory() / "part.clvl";
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+
+	const auto Add = [&World](AThing* Thing, const Vector3& Position)
+	{
+		Thing->World = &World;
+		Thing->Guid  = HGuid();
+		Thing->Trans.Position = Position;
+		World.AddThing(Thing);
+		return (u64)Thing->Guid;
+	};
+
+	AStage1TargetThing* Target = new AStage1TargetThing();
+	AInvisibleWall*     Wall   = new AInvisibleWall();
+	Wall->Collision.Profile = "WorldStatic";
+	const u64 TargetGuid = Add(Target, Vector3(1, 0, 0));
+	const u64 WallGuid   = Add(Wall, Vector3(10, 0, 0));
+	const u64 ChildGuid  = Add(new ALight(), Vector3(2, 0, 0));
+	REQUIRE(World.SetThingParent(World.FindThingByGuid(ChildGuid), Target, false));
+	World.SaveWorldLevel(LevelPath.string().c_str());
+	World.ClearWorld();
+
+	// Always there, and refers to a thing of the part
+	AStage1RefThing* Ref = new AStage1RefThing();
+	Ref->Target.Guid = TargetGuid;
+	Ref->World = &World;
+	Ref->Guid  = HGuid();
+	World.AddThing(Ref, false);
+
+	const auto HitsWallAt = [&](float X) { return World.CastRayClosestHit(Vector3(X, 0, 5), Vector3(X, 0, -5), ~0).bHasIntersection; };
+
+	for (int Round = 0; Round < 2; Round++)
+	{
+		std::shared_ptr<HLevelLoad> Load = World.LoadLevelAsync(LevelPath.string());
+		Load->Offset   = Vector3(1000, 0, 0);
+		Load->bPhysics = false;
+		Load->bPart    = true;
+		std::unique_ptr<HLevel> Part(World.ApplyLevel(*Load));
+		REQUIRE(Part != nullptr);
+
+		AThing* Loaded = World.FindThingByGuid(TargetGuid);
+		REQUIRE(Loaded != nullptr);
+		CHECK_MSG(Loaded->GetWorldTransform().Position.X == 1001.0f, "at the part's place");
+		CHECK_MSG(World.FindThingByGuid(ChildGuid)->GetWorldTransform().Position.X == 1003.0f, "what is attached follows, once");
+		CHECK_MSG(Ref->Target.Thing == Loaded, "waiting references find it");
+
+		CHECK_MSG(!HitsWallAt(1010), "no bodies yet");
+		World.SetLevelPhysics(*Part, true);
+		CHECK(HitsWallAt(1010));
+
+		// Bodies that don't move by themselves still have to be found where they are put
+		World.Physics.Step(0.01f, 6);
+		World.FindThingByGuid(WallGuid)->SetWorldTransform(Transform(Vector3(1050, 0, 0)));
+		World.UpdateRenderStates();
+		World.Physics.Step(0.01f, 6);
+		CHECK_MSG(HitsWallAt(1050) && !HitsWallAt(1010), "moved");
+
+		World.SetLevelPhysics(*Part, false);
+		CHECK(!HitsWallAt(1050));
+
+		World.RemoveLevel(*Part);
+		CHECK_MSG(World.AllThings.Size() == 1 && World.FindThingByGuid(TargetGuid) == nullptr, "only the part is gone");
+		CHECK_MSG(Ref->Target.Thing == nullptr && (u64)Ref->Target.Guid == TargetGuid, "references are empty and wait again");
+		CHECK(World.Physics.mWorld->getNumCollisionObjects() == 0);
+	}
+	World.ClearWorld();
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// World tiles
+
+namespace
+{
+	nlohmann::json MakeTileTestThing(const char* TypeGuid, u64 Guid, const char* Name, const Vector3& Position, const Vector3& Scale = Vector3(1.0f))
+	{
+		nlohmann::json Thing;
+		Thing["0_type_guid"] = TypeGuid;
+		Thing["0_version"]   = 1;
+		Thing["1_Guid"]      = Guid;
+		Thing["Name"]        = Name;
+		Transform Place;
+		Place.Position = Position;
+		Place.Scale    = Scale;
+		Reflection_SerialiseStructJson(Place, Thing["Trans"]);
+		return Thing;
+	}
+
+	const char* const TileTestTarget = "87B37F41-799F-47E8-A245-91433E30D641"; // AStage1TargetThing
+
+	std::string MakeTileTestWorld(const char* Name, const std::vector<HWorldTileLayer>& Layers)
+	{
+		const std::filesystem::path Path = GetPrefabTestDirectory() / (std::string(Name) + ".clvl");
+		std::error_code Code;
+		std::filesystem::remove_all(GetWorldTilesFolder(Path), Code);
+		HLevel Level;
+		Level.TileLayers = Layers;
+		SaveLevelFile(Path.string().c_str(), Level, {});
+		return Path.string();
+	}
+
+	std::vector<std::string> ListTileTestFiles(const std::string& Level, const std::vector<HWorldTileLayer>& Layers)
+	{
+		std::vector<std::string> Names;
+		for (const HWorldTileFile& File : FindWorldTileFiles(Level, Layers))
+			Names.push_back(Layers[File.Layer].Name + "/" + File.Path.stem().string());
+		return Names;
+	}
+}
+
+// Things go to the tile they are in and come back from it, whoever put them, and only what changed is written
+TEST_CASE(World, TileFilesKeepThings)
+{
+	int X = 0, Z = 0;
+	std::string Source;
+	CHECK(ParseWorldTileName("12_-7", X, Z, Source) && X == 12 && Z == -7 && Source.empty());
+	CHECK(ParseWorldTileName("-1_0.Towns", X, Z, Source) && X == -1 && Z == 0 && Source == "Towns");
+	for (const char* Name : { "", "12", "12_", "_3", "1_2.", "01_2", "-0_1", "1_2x", "a_b" })
+		CHECK_MSG(!ParseWorldTileName(Name, X, Z, Source), Name);
+
+	const std::vector<HWorldTileLayer> Layers = { { "Small", 100.0f, 200.0f, 50.0f }, { "Large", 1000.0f, 4000.0f, 0.0f } };
+	const std::string Level = MakeTileTestWorld("tile_files", Layers);
+	const char* const Wall  = Reflection::FindStruct<AInvisibleWall>()->Guid;
+
+	Editor::HWorldTileFiles Files(GCurrentProject->DataPath, [](const std::string&, Box&) { return false; });
+	REQUIRE(Files.Open(Level));
+
+	nlohmann::json Things = nlohmann::json::array(), Report;
+	Things.push_back(MakeTileTestThing(TileTestTarget, 11, "Near", Vector3(10.5f, 1, 20)));
+	Things.push_back(MakeTileTestThing(TileTestTarget, 12, "Behind", Vector3(-10, 0, -120)));
+	Things.push_back(MakeTileTestThing(TileTestTarget, 13, "Attached", Vector3(500, 0, 0)));
+	Things.back()["1_Parent"] = 11u;
+	Things.push_back(MakeTileTestThing(Wall, 14, "Long", Vector3(10, 0, 10), Vector3(300, 1, 1)));
+
+	Editor::HWorldTileFiles::HPutOptions Put;
+	Put.Source = "Script";
+	Put.bKeepGuids = true;
+	Put.bDryRun = true;
+	REQUIRE(Files.Put(Things, Put, Report));
+	CHECK_MSG(ListTileTestFiles(Level, Layers).empty(), "a dry run writes nothing");
+	Put.bDryRun = false;
+	REQUIRE(Files.Put(Things, Put, Report));
+	CHECK((ListTileTestFiles(Level, Layers) == std::vector<std::string>{ "Small/-1_-2.Script", "Small/0_0.Script", "Large/0_0.Script" }));
+	CHECK(Report["too_large_for_layer"]["count"] == 1);
+
+	nlohmann::json Tile;
+	REQUIRE(LoadSavedLevelJson(GetWorldTilesFolder(Level) / "Small/-1_-2.Script.clvl", Tile));
+	CHECK_MSG(Tile["things"][0]["Trans"]["Position"]["X"] == 90.0 && Tile["things"][0]["Trans"]["Position"]["Z"] == 80.0, "from the tile's corner");
+
+	// By hand, next to them
+	Editor::HWorldTileFiles::HPutOptions Hand;
+	REQUIRE(Files.Put(nlohmann::json::array({ MakeTileTestThing(TileTestTarget, 21, "Mine", Vector3(15, 0, 15)) }), Hand, Report));
+	CHECK_MSG(!Files.Put(nlohmann::json::array({ MakeTileTestThing(TileTestTarget, 11, "Taken", Vector3(15, 0, 15)) }), Hand, Report), "the GUID is the script's");
+	REQUIRE(Files.Put(nlohmann::json::array({ MakeTileTestThing(TileTestTarget, 22, "Other", Vector3(150, 0, 15)) }), Hand, Report));
+	REQUIRE(Files.Put(nlohmann::json::array({ MakeTileTestThing(TileTestTarget, 21, "Mine", Vector3(250, 0, 15)) }), Hand, Report));
+	CHECK_MSG((ListTileTestFiles(Level, Layers) == std::vector<std::string>{ "Small/-1_-2.Script", "Small/0_0.Script", "Small/1_0", "Small/2_0", "Large/0_0.Script" }), "moved, others stay");
+
+	// The script again: the same, then less
+	REQUIRE(Files.Put(Things, Put, Report));
+	CHECK(Report["files"]["written"] == 0 && Report["files"]["unchanged"] == 3);
+	Things.erase(1);
+	REQUIRE(Files.Put(Things, Put, Report));
+	CHECK(Report["files"]["written"] == 0 && Report["files"]["removed"] == 1);
+
+	const auto Find = [&](const char* Name) -> nlohmann::json
+	{
+		nlohmann::json Found;
+		Editor::HWorldTileFiles::HQueryOptions Query;
+		Query.Name = Name;
+		return Files.Query(Query, Found) && Found["count"] == 1 ? Found["things"][0] : nlohmann::json();
+	};
+	CHECK((Find("Attached")["position"] == nlohmann::json{ 510.5, 1.0, 20.0 }));
+	Editor::HWorldTileFiles::HQueryOptions Around;
+	Around.X = 251; Around.Z = 15; Around.Radius = 5;
+	REQUIRE(Files.Query(Around, Report = nlohmann::json()));
+	CHECK_MSG(Report["count"] == 1 && Report["things"][0]["name"] == "Mine", "nothing further away");
+
+	// Another script counts from the same number; what it says about its own things still holds
+	nlohmann::json Second = nlohmann::json::array();
+	Second.push_back(MakeTileTestThing(TileTestTarget, 11, "SecondRoot", Vector3(810, 0, 10)));
+	Second.push_back(MakeTileTestThing("960B701B-52F4-446F-BA85-03026EA0D0A8", 12, "SecondRef", Vector3(1, 0, 0))); // AStage1RefThing
+	Second.back()["1_Parent"] = 11u;
+	Second.back()["Target"]   = std::string(TileTestTarget) + "===11";
+	Editor::HWorldTileFiles::HPutOptions PutSecond;
+	PutSecond.Source = "Second";
+	REQUIRE(Files.Put(Second, PutSecond, Report));
+	REQUIRE(LoadSavedLevelJson(GetWorldTilesFolder(Level) / "Small/8_0.Second.clvl", Tile));
+	const u64 SecondGuid = Tile["things"][0]["1_Guid"].get<u64>();
+	CHECK(SecondGuid != 11 && Tile["things"][1]["1_Parent"] == SecondGuid);
+	CHECK(Tile["things"][1]["Target"] == std::string(TileTestTarget) + "===" + std::to_string(SecondGuid));
+	REQUIRE(Files.Put(Second, PutSecond, Report));
+	CHECK_MSG(Report["files"]["written"] == 0, "the same every time");
+
+	// The editor: a script's thing made one's own and moved, one deleted, a new one
+	const std::filesystem::path Folder = GetWorldTilesFolder(Level);
+	Editor::HWorldTileFiles::HEdits Edits;
+	Edits.Things  = { MakeTileTestThing(TileTestTarget, 11, "NearOwn", Vector3(20, 0, 20)), MakeTileTestThing(TileTestTarget, 13, "AttachedOwn", Vector3(1, 0, 0)), MakeTileTestThing(TileTestTarget, 31, "New", Vector3(20, 0, 30)) };
+	Edits.Things[1]["1_Parent"] = 11u;
+	Edits.Removed = { 22 };
+	Edits.Files   = { { 0, 0, 0, "Script", Folder / "Small/0_0.Script.clvl" }, { 0, 1, 0, "", Folder / "Small/1_0.clvl" } };
+	Edits.Layers  = { { 11, 0 } };
+	Edits.Folder  = GetPrefabTestDirectory() / "tile_overlay";
+	std::error_code Code;
+	std::filesystem::remove_all(Edits.Folder, Code);
+	const std::vector<std::string> Untouched = ListTileTestFiles(Level, Layers);
+	REQUIRE(Files.ApplyEdits(Edits, Report));
+	CHECK_MSG(ListTileTestFiles(Level, Layers) == Untouched, "elsewhere, for playing without saving");
+	std::vector<HWorldTileFile> Overlaid = FindWorldTileFiles(Level, Layers, nullptr, Edits.Folder);
+	CHECK_MSG(Overlaid.size() == Untouched.size() + 1, "with a new file, and emptied ones still there");
+	CHECK(std::count_if(Overlaid.begin(), Overlaid.end(), [&](const HWorldTileFile& File) { return File.Path.string().starts_with(Edits.Folder.string()); }) == 3);
+	Edits.Folder.clear();
+	REQUIRE(Files.ApplyEdits(Edits, Report));
+	CHECK_MSG((ListTileTestFiles(Level, Layers) == std::vector<std::string>{ "Small/0_0", "Small/2_0", "Small/8_0.Second", "Large/0_0.Script" }), "saved");
+	CHECK((Find("AttachedOwn")["position"] == nlohmann::json{ 21.0, 0.0, 20.0 }));
+	CHECK_MSG(!Files.Put(Things, { .Source = "Script", .bKeepGuids = true }, Report), "taken");
+	REQUIRE(Files.Check(Report = nlohmann::json()));
+	CHECK_MSG(Report["success"] == true, Report.dump());
+
+	// The second script again, after its things were changed by hand: they stay as they were made
+	nlohmann::json Mine = MakeTileTestThing(TileTestTarget, SecondGuid, "OwnNow", Vector3(815, 0, 10));
+	Edits = {};
+	Edits.Things = { Mine };
+	Edits.Files  = { { 0, 8, 0, "Second", Folder / "Small/8_0.Second.clvl" } };
+	Edits.Removed = { Tile["things"][1]["1_Guid"].get<u64>() };
+	REQUIRE(Files.ApplyEdits(Edits, Report));
+	REQUIRE(Files.Put(Second, PutSecond, Report = nlohmann::json()));
+	CHECK_MSG(Report["left_to_those_who_changed_them"] == 1, Report.dump());
+	CHECK(Find("OwnNow")["guid"] == SecondGuid && Find("SecondRoot").is_null());
+
+	// Other tiles and back
+	std::map<std::string, std::string> Before;
+	const auto ReadAll = [&]
+	{
+		std::map<std::string, std::string> Texts;
+		for (const HWorldTileFile& File : FindWorldTileFiles(Level, Layers))
+		{
+			std::ifstream Stream(File.Path, std::ios::binary);
+			Texts[File.Path.string()] = std::string(std::istreambuf_iterator<char>(Stream), {});
+		}
+		return Texts;
+	};
+	Before = ReadAll();
+	REQUIRE(Files.Retile("Small", 64.0f, false, Report));
+	CHECK((Find("Mine")["tile"] == "Small/3_0" && Find("Mine")["position"] == nlohmann::json{ 250.0, 0.0, 15.0 }));
+	REQUIRE(Files.Check(Report = nlohmann::json()));
+	CHECK_MSG(Report["success"] == true, Report.dump());
+	REQUIRE(Files.Retile("Small", 100.0f, false, Report));
+	CHECK_MSG(ReadAll() == Before, "to the letter");
+
+	// What check finds
+	std::filesystem::copy_file(GetWorldTilesFolder(Level) / "Small/2_0.clvl", GetWorldTilesFolder(Level) / "Small/7_0.clvl");
+	std::filesystem::copy_file(GetWorldTilesFolder(Level) / "Small/2_0.clvl", GetWorldTilesFolder(Level) / "Small/nonsense.clvl");
+	REQUIRE(Files.Check(Report = nlohmann::json()));
+	CHECK_MSG(Report["success"] == false && Report["errors"]["count"] == 2, Report.dump());
+}
+
+// Tiles come and go around the viewer, one state at a time
+TEST_CASE(World, TilesComeAndGo)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+
+	const std::vector<HWorldTileLayer> Layers = { { "Small", 100.0f, 200.0f, 50.0f }, { "Scenery", 100.0f, 400.0f, 0.0f } };
+	const std::string Level = MakeTileTestWorld("tile_world", Layers);
+	const char* const Wall  = Reflection::FindStruct<AInvisibleWall>()->Guid;
+
+	Editor::HWorldTileFiles Files(GCurrentProject->DataPath, [](const std::string&, Box&) { return false; });
+	REQUIRE(Files.Open(Level));
+	nlohmann::json Things = nlohmann::json::array(), Report;
+	for (u64 i = 0; i < 20; i++) // a row of tiles with a wall each
+	{
+		Things.push_back(MakeTileTestThing(Wall, 100 + i, "Wall", Vector3(50.0f + i * 100.0f, 0, 50)));
+		Things.back()["Collision"]["Profile"] = "WorldStatic";
+	}
+	REQUIRE(Files.Put(Things, {}, Report));
+	Editor::HWorldTileFiles::HPutOptions Scenery;
+	Scenery.Layer = "Scenery";
+	REQUIRE(Files.Put(nlohmann::json::array({ MakeTileTestThing(Wall, 200, "Backdrop", Vector3(50, 0, 50)) }), Scenery, Report));
+
+	{
+		HWorldTiles Tiles(World, Level, Layers);
+		REQUIRE(Tiles.GetTiles().size() == 21);
+		std::vector<std::string> Changes;
+		Tiles.OnStateChange = [&](const HWorldTile& Tile, EWorldTileState Before)
+		{
+			if (Tile.Layer == 0 && Tile.X == 0)
+				Changes.push_back(GetWorldTileStateName(Tile.State));
+		};
+		const auto State = [&](int X) { return Tiles.FindTile(0, X, 0)->State; };
+		const auto HitsWallAt = [&](float X) { return World.CastRayClosestHit(Vector3(X, 0, 60), Vector3(X, 0, 40), ~0).bHasIntersection; };
+		const auto Settle = [&](const Vector3& Viewer)
+		{
+			const auto Start = std::chrono::steady_clock::now();
+			for (int Quiet = 0; Quiet < 5 && std::chrono::steady_clock::now() - Start < std::chrono::seconds(20);)
+			{
+				const size_t Things = World.AllThings.Size();
+				std::vector<EWorldTileState> States;
+				for (const auto& Tile : Tiles.GetTiles())
+					States.push_back(Tile->State);
+				Tiles.Update(Viewer);
+				CHECK_MSG(std::abs((int)World.AllThings.Size() - (int)Things) <= 1, "one tile a frame");
+				World.UpdateLoading();
+				bool bQuiet = true;
+				for (size_t Tile = 0; Tile < States.size(); Tile++)
+					bQuiet &= Tiles.GetTiles()[Tile]->State == States[Tile] && States[Tile] != EWorldTileState::Loading;
+				Quiet = bQuiet ? Quiet + 1 : 0;
+				std::this_thread::yield();
+			}
+		};
+
+		Settle(Vector3(50, 0, 50));
+		CHECK(Tiles.IsReady(Vector3(50, 0, 50)));
+		CHECK_MSG((Changes == std::vector<std::string>{ "Loading", "Loaded", "Visible", "Active" }), "in this order");
+		CHECK(State(0) == EWorldTileState::Active && State(1) == EWorldTileState::Active);
+		CHECK_MSG(State(2) == EWorldTileState::Visible, "150 m away: seen, no physics");
+		CHECK(HitsWallAt(50) && HitsWallAt(150) && !HitsWallAt(250));
+		CHECK_MSG(State(3) == EWorldTileState::Unloaded, "250 m away");
+		CHECK_MSG(Tiles.FindTile(1, 0, 0)->State == EWorldTileState::Visible, "a layer without physics");
+
+		// A bit further than they came: they stay
+		Settle(Vector3(160, 0, 50));
+		CHECK(State(0) == EWorldTileState::Active);
+		CHECK(State(3) == EWorldTileState::Visible && State(4) == EWorldTileState::Loaded);
+		Settle(Vector3(170, 0, 50));
+		CHECK(State(0) == EWorldTileState::Visible && !HitsWallAt(50));
+		Settle(Vector3(350, 0, 50));
+		CHECK_MSG(State(0) == EWorldTileState::Visible, "250 m away, came at 200");
+		Settle(Vector3(370, 0, 50));
+		CHECK(State(0) == EWorldTileState::Unloaded && World.FindThingByGuid(100) == nullptr);
+
+		// Pinned, and a jump
+		Tiles.FindTile(0, 0, 0)->bPinned = true;
+		Tiles.LoadNow(Vector3(1550, 0, 50));
+		CHECK(Tiles.IsReady(Vector3(1550, 0, 50)) && HitsWallAt(1550));
+		CHECK(State(0) == EWorldTileState::Visible && State(3) == EWorldTileState::Unloaded);
+		CHECK(World.AllThings.Size() == 6);
+
+		// Files change under it
+		REQUIRE(Files.Put(nlohmann::json::array({ MakeTileTestThing(Wall, 115, "Wall", Vector3(1550, 0, 150)) }), {}, Report));
+		Tiles.Refresh();
+		CHECK(Tiles.FindTile(0, 15, 0) == nullptr && World.FindThingByGuid(115) == nullptr);
+		Tiles.LoadNow(Vector3(1550, 0, 50));
+		CHECK(State(14) == EWorldTileState::Active && World.FindThingByGuid(115) != nullptr);
+		CHECK(Tiles.FindTile(0, 0, 0)->bPinned);
+	}
+	CHECK_MSG(World.AllThings.Size() == 0 && World.Physics.mWorld->getNumCollisionObjects() == 0, "nothing left behind");
 }

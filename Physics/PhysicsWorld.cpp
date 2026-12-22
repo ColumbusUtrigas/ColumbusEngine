@@ -32,6 +32,9 @@ namespace Columbus
 		mSolver = new btSequentialImpulseConstraintSolver();
 		mWorld = new btDiscreteDynamicsWorld(mDispatcher, mBroadphase, mSolver, mCollisionConfiguration);
 #endif
+		// Bullet would compute every body's bounding box in every substep, of static ones too.
+		// Rigidbody::SetTransform updates those that are moved.
+		mWorld->setForceUpdateAllAabbs(false);
 	}
 
 	void PhysicsWorld::SetGravity(Vector3 aGravity)
@@ -41,6 +44,7 @@ namespace Columbus
 
 	void PhysicsWorld::AddRigidbody(Rigidbody* aRigidbody)
 	{
+		aRigidbody->CollisionWorld = mWorld;
 		if (aRigidbody->HasCollisionFilter())
 		{
 			const HCollisionFilterBits Filter = aRigidbody->GetCollisionFilter();
@@ -52,11 +56,13 @@ namespace Columbus
 
 	void PhysicsWorld::AddRigidbody(Rigidbody* aRigidbody, int Group, int Mask)
 	{
+		aRigidbody->CollisionWorld = mWorld;
 		mWorld->addRigidBody(aRigidbody->mRigidbody, Group, Mask);
 	}
 
 	void PhysicsWorld::RemoveRigidbody(Rigidbody* aRigidbody)
 	{
+		aRigidbody->CollisionWorld = nullptr;
 		mWorld->removeRigidBody(aRigidbody->mRigidbody);
 	}
 

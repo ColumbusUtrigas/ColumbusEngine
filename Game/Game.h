@@ -43,6 +43,8 @@
 namespace Columbus
 {
 	struct EngineWorld;
+	struct HLevel;
+	class HWorldTiles;
 
 	// Where the player should be, given as a view: the eye position and the camera rotation (degrees).
 	struct HGameSpawn
@@ -55,6 +57,8 @@ namespace Columbus
 	{
 		std::string Level;               // relative to the Data folder, or absolute. Empty: the game's own start (splash, menu, ...)
 		bool bLevelLoaded = false;       // the world already holds the level to play (Play In Editor)
+		HLevel* LoadedLevel = nullptr;   // then: that level, the host's, and the file it is a copy of what is played in
+		std::string LoadedLevelPath;
 		std::optional<HGameSpawn> Spawn; // instead of the game's own spawn point
 		bool bInEditor = false;
 	};
@@ -111,6 +115,9 @@ namespace Columbus
 
 		// The game's own UI with ImGui, over the view. ImGui's display size is the view size.
 		virtual void DrawUI() {}
+
+		// The tiles the game streams (Scene/WorldTiles.h), if its world is made of them, for the debug map
+		virtual HWorldTiles* GetWorldTiles() { return nullptr; }
 
 	public:
 		EngineWorld& World;

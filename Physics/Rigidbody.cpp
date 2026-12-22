@@ -161,6 +161,13 @@ namespace Columbus
 
 	void Rigidbody::SetTransform(Transform InTransform)
 	{
+		// Things tell their bodies their place at every update; nothing else moves static ones
+		const Quaternion& A = InTransform.Rotation;
+		const Quaternion& B = Trans.Rotation;
+		if (CollisionWorld != nullptr && MotionType == ECollisionMotionType::Static && InTransform.Position == Trans.Position && InTransform.Scale == Trans.Scale
+			&& A.X == B.X && A.Y == B.Y && A.Z == B.Z && A.W == B.W)
+			return;
+
 		if (mRigidbody != nullptr)
 		{
 			btTransform bTrans;
@@ -184,6 +191,10 @@ namespace Columbus
 			mRigidbody->getCollisionShape()->setLocalScaling(scale);
 
 			Trans = InTransform;
+
+			// the world only keeps those of active bodies up to date itself
+			if (CollisionWorld != nullptr)
+				CollisionWorld->updateSingleAabb(mRigidbody);
 		}
 	}
 

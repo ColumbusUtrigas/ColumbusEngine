@@ -1,5 +1,6 @@
 #include "Editor/EditorCLI.h"
 #include "Editor/EditorShell.h"
+#include "Editor/WorldTileFiles.h"
 
 #include "Core/Core.h"
 #include "Core/Serialisation.h"
@@ -82,7 +83,9 @@ namespace
 			"       TestGameEditor.exe --cli render-schema | cvars [--cvar Name=Value ...]\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli render <level.clvl>\n"
 			"                         --output <image.png|image.exr> [--renderer deferred|path-traced]\n"
-			"                         Use --cli render --help for capture, graph and debug options.\n\n"
+			"                         Use --cli render --help for capture, graph and debug options.\n"
+			"       TestGameEditor.exe [--project=<directory>] --cli world init|put|query|check|retile <level.clvl>\n"
+			"                         Levels made of tiles. Use --cli world --help.\n\n"
 			"An editor built with a default project (such as one made by Tools/NewGame.cmake) uses\n"
 			"it when there is no --project: below, \"the working directory\" then means that project.\n\n"
 			"Inspect a binary reflected asset without starting the editor or loading dependencies.\n"
@@ -1548,6 +1551,7 @@ std::optional<int> Columbus::RunEditorCLI(int argc, char** argv, const std::stri
 	Log::AttachTerminal();
 	// Rendering owns its options and command-specific help in a separate translation unit.
 	if (const auto RenderingResult = RunRenderingCLI(argc, argv, DefaultProject)) return *RenderingResult;
+	if (const auto WorldResult = RunWorldCLI(argc, argv, DefaultProject)) return *WorldResult;
 	if (Help || argc == 2)
 	{
 		PrintHelp();

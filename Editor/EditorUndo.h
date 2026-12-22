@@ -10,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace Columbus
@@ -61,6 +62,13 @@ namespace Columbus
 		size_t GetUndoCount() const { return Done.size(); }
 		size_t GetRedoCount() const { return Undone.size(); }
 
+		// The objects any step so far changed, undone or not, and those of them since the last MarkSaved: what
+		// saving has to look at when a document is in many files. Touch adds one that changes without a step
+		// (it can't be undone).
+		void Touch(u64 Key);
+		const std::unordered_set<u64>& GetTouched() const { return Touched; }
+		const std::unordered_set<u64>& GetUnsavedTouched() const { return UnsavedTouched; }
+
 		// Forgets every step, for a different document. The empty history counts as saved.
 		void Clear();
 		void MarkSaved();
@@ -80,6 +88,10 @@ namespace Columbus
 		u64 NextId = 1;
 		u64 SavedId = 0; // newest done step when the document was saved
 		bool bSuspended = false;
+
+		std::unordered_set<u64> Touched;
+		std::unordered_set<u64> UnsavedTouched;
+		bool bUnsavedTouch = false; // by Touch
 	};
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////

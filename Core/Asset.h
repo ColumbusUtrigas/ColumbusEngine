@@ -388,6 +388,10 @@ namespace Columbus
 
 		void Unsubscribe(AssetRef<void>& Ref, void* Owner);
 		void UnsubscribeAllOwnedBy(void* Owner);
+	private:
+		// By owner, the records it is among the subscribers of; a record with subscribers stays loaded
+		std::unordered_multimap<void*, AssetRecord*> SubscribedRecords;
+	public:
 
 		// register ref from raw data
 		template <typename T>

@@ -9,6 +9,7 @@
 #include "Graphics/Vulkan/BufferVulkan.h"
 #include "Graphics/Vulkan/InstanceVulkan.h"
 #include "Scene/Project.h"
+#include "Scene/WorldTiles.h"
 #include "Scene/LevelLightingAsset.h"
 #include "Common/Float/Float.h"
 #include "Lib/STB/stb_image_write.h"
@@ -1822,6 +1823,16 @@ namespace
 			return CLI::Failed("Level loading failed.");
 		}
 		World.AddLevel(Level.get());
+		std::unique_ptr<HWorldTiles> Tiles; // those around the camera
+		if (!Level->TileLayers.empty())
+		{
+			if (O.BakeLighting || O.BakeLightmaps || O.LightmapLayout)
+				return CLI::Failed("Baking a level made of tiles isn't supported yet.");
+			if (O.CaptureFoliage)
+				return CLI::Failed("Capture the ground in the level its things are put from, or in the editor: a level made of tiles isn't written here.");
+			Tiles = MakeWorldTiles(World, O.Level.string(), *Level);
+			Tiles->LoadNow(O.Position);
+		}
 		Json LightmapReport;
 		if (O.LightmapLayout)
 		{

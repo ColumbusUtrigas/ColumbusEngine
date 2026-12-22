@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Lib/json/include/nlohmann/json_fwd.hpp"
 #include "BakedLighting.h"
 #include "Foliage.h"
 #include "GPUScene.h"
@@ -104,7 +105,11 @@ namespace Columbus
 		bool bNeedsTicking = false;
 		bool bNeedsPostPhysicsTicking = false;
 		bool bPrepared = false; // OnPrepareAsync has run, for the next OnCreate
+		bool bPhysicsEnabled = true; // see SetPhysicsEnabled
 		bool bTransientThing = false; // TODO: remove that - it's a hack to not save transient things in the level
+		bool bPart   = false; // of a level that is a part of the world (HLevel::bPart): not saved with the world's own
+		bool bLocked = false; // in the editor: a script makes it, so it can be looked at and not changed
+		bool IsEditable() const { return !bTransientThing && !bLocked; }
 
 	public:
 		virtual ~AThing() {}
@@ -149,6 +154,16 @@ namespace Columbus
 		virtual void OnUpdateRenderState();
 
 		virtual void OnUiPropertyChange();
+
+		// Off: the thing is there without its bodies, neither collided with nor hit by rays, such as
+		// something only seen from far away. It keeps them ready, so turning it on is quick. Before it
+		// is created or after.
+		virtual void SetPhysicsEnabled(bool bEnabled) { bPhysicsEnabled = bEnabled; }
+
+		// The place it was saved in is elsewhere in this world, by Offset: for things not created yet, of
+		// a level loaded with HLevelLoad::Offset. Moves things at the top level (others follow their
+		// parent) and whatever else is in world coordinates.
+		virtual void OnOffset(const Vector3& Offset);
 
 	private:
 		void UpdateWorldTransform();
@@ -292,6 +307,7 @@ namespace Columbus
 
 		HStableFoliageVolumeId FoliageVolumeHandle;
 		bool bHeightmapReloaded = false; // upload it again: a reload may reuse the old one's address
+		Vector3 HeightmapOffset; // the map was captured in a level that is this far away now
 
 	public:
 		AFoliageVolume();
@@ -300,6 +316,7 @@ namespace Columbus
 		virtual void OnDestroy() override;
 		virtual void OnUpdateRenderState() override;
 		virtual void OnUiPropertyChange() override;
+		virtual void OnOffset(const Vector3& Offset) override;
 
 		// Height map texels along local X and Z for the current scale and TexelSize
 		iVector2 GetHeightmapSize();
@@ -435,6 +452,8 @@ namespace Columbus
 
 		Rigidbody* MakePhysicsBody();
 		void       AddPhysicsBody(Rigidbody* Body); // as PhysicsBody; none for null
+		void       MakeBodies(); // Prepared
+		void       AddBodies(std::shared_ptr<HPreparedBodies> Bodies);
 
 		// Runtime lightmap placement from a layout or baked data (not serialised); reapplied
 		// whenever the GPU instance is recreated.
@@ -484,6 +503,8 @@ namespace Columbus
 
 		virtual void OnPostPhysics() override;
 
+		virtual void SetPhysicsEnabled(bool bEnabled) override;
+
 		virtual void OnPrepareAsync() override;
 		virtual void OnCreate() override;
 		virtual void OnDestroy() override;
@@ -511,6 +532,16 @@ namespace Columbus
 		virtual void OnUiPropertyChange() override;
 	};
 
+	// One kind of things in a world made of tiles (Scene/WorldTiles.h)
+	struct HWorldTileLayer
+	{
+		std::string Name; // also its folder
+
+		float TileSize        = 512.0f;  // m; changing it means moving things between files: --cli world retile
+		float VisibleDistance = 2000.0f; // m from the viewer to the tile
+		float PhysicsDistance = 300.0f;  // things have bodies this near; 0: never
+	};
+
 	struct HLevel
 	{
 		EngineWorld* World = nullptr;
@@ -528,8 +559,22 @@ namespace Columbus
 		// TODO: move to the per-user editor state once there is one; it is not level data.
 		std::vector<std::string> OpenFolders;
 
+		// The rest of the level is in tiles around it (Scene/WorldTiles.h). Usually empty, and then not saved.
+		std::vector<HWorldTileLayer> TileLayers;
+		// Of a copy the editor plays: the path of the level whose tiles these are. Those that were changed
+		// are in the copy's own tile folder.
+		std::string TilesOf;
+
+		// Of a level in a world, not saved
+		std::vector<HStableThingId> ThingIds; // what AddLevel added; the world may have deleted some since
+		bool bPhysics = true; // of its things, see EngineWorld::SetLevelPhysics
+		bool bPart    = false; // one of several that make up the world: things it refers to may not be there
+
 		~HLevel();
 	};
+
+	void WriteWorldTileLayers(const std::vector<HWorldTileLayer>& Layers, nlohmann::json& LevelJson);
+	std::vector<HWorldTileLayer> ReadWorldTileLayers(nlohmann::json& LevelJson);
 
 	// Writes a level file: Metadata's saved fields (with its instance template) and the things, each
 	// with its parent link. Shared by saving a world and by importing a level.
@@ -558,6 +603,11 @@ namespace Columbus
 		double MainBudget = 0.0;
 
 		const std::string Path;
+
+		// How the level comes into the world. Set right after asking for it.
+		Vector3 Offset;           // added to where its things are
+		bool    bPhysics = true;  // HLevel::bPhysics
+		bool    bPart    = false; // HLevel::bPart
 
 		EStage GetStage() const { return Stage; }
 		bool   IsReady() const { return Stage == EStage::Ready; }
@@ -613,6 +663,7 @@ namespace Columbus
 
 	public:
 		virtual void OnLoad() override;
+		virtual void SetPhysicsEnabled(bool bEnabled) override;
 
 		virtual void OnPrepareAsync() override;
 		virtual void OnCreate() override;
@@ -720,11 +771,15 @@ namespace Columbus
 		void AddLevel(HLevel* Level);
 		// AThing::OnPrepareAsync for those that need it, on the workers and here; any thread
 		static void PrepareThings(std::span<AThing* const> Things);
-		void RemoveLevel(HLevel* Level);
+		// Takes a level out of the world: deletes the things AddLevel added and everything attached to
+		// them. Other things' references to them become empty.
+		void RemoveLevel(HLevel& Level);
+		// AThing::SetPhysicsEnabled for all of a level's things
+		void SetLevelPhysics(HLevel& Level, bool bEnabled);
 
 		void ResolveThingThingReferences(AThing* Thing);
 
-		// Re-points every saved thing's references at the things now registered under their GUIDs,
+		// Re-points every saved thing's references (but a prefab instance's own) at the things now registered under their GUIDs,
 		// null when the target is gone (after deleting or recreating things). Prefab instances and
 		// their children keep the references remapped when they were instantiated.
 		void RefreshThingReferences();
@@ -824,6 +879,7 @@ namespace Columbus
 }
 
 CREFLECT_DECLARE_ENUM(Columbus::EShadowCastingOverride, "D378DB52-CAC1-46CE-9EFD-D54E9D887546");
+CREFLECT_DECLARE_STRUCT(Columbus::HWorldTileLayer, 1, "6C0E1B52-93D4-4C7F-8A1E-2D5B7F40C9A3");
 CREFLECT_DECLARE_STRUCT(Columbus::HLevel, 3, "4112562B-4C50-47FD-B6F4-BAAC28FC4CE7");
 
 CREFLECT_DECLARE_STRUCT_VIRTUAL(Columbus::AThing, 1, "1DE6D316-4F7F-4392-825A-63C77BFF8A85");

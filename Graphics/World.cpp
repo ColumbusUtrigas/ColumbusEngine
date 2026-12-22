@@ -91,6 +91,7 @@ namespace Columbus
 		size_t                       NextThing = 0;
 		std::vector<u64>             ParentGuids;     // of the level's things
 		bool                         bHasSettings = false; // the level's settings have their assets
+		Vector3                      Offset;               // see HLevelLoad
 
 		~HLevelFile();
 	};
@@ -253,8 +254,11 @@ namespace Columbus
 			};
 			Assets.AssetUnloaderFunctions[Reflection::FindStruct<HLevel>()] = [this](void* Asset)
 			{
-				RemoveLevel((HLevel*)Asset);
-				delete (HLevel*)Asset;
+				// the prefab's own things, never in the world
+				HLevel* Level = static_cast<HLevel*>(Asset);
+				for (AThing* Thing : Level->Things)
+					delete Thing;
+				delete Level;
 			};
 			Assets.AssetExtensions[Reflection::FindStruct<HLevel>()] = "clvl";
 
@@ -444,6 +448,36 @@ namespace Columbus
 		Json["InstanceTemplate"] = TemplateJson;
 	}
 
+	void WriteWorldTileLayers(const std::vector<HWorldTileLayer>& Layers, nlohmann::json& LevelJson)
+	{
+		LevelJson.erase("TileLayers");
+		for (const HWorldTileLayer& Layer : Layers)
+		{
+			nlohmann::json LayerJson;
+			Reflection_SerialiseStructJson(const_cast<HWorldTileLayer&>(Layer), LayerJson);
+			LevelJson["TileLayers"].push_back(std::move(LayerJson));
+		}
+	}
+
+	std::vector<HWorldTileLayer> ReadWorldTileLayers(nlohmann::json& LevelJson)
+	{
+		std::vector<HWorldTileLayer> Layers;
+		if (!LevelJson.contains("TileLayers") || !LevelJson["TileLayers"].is_array())
+			return Layers;
+		for (nlohmann::json& LayerJson : LevelJson["TileLayers"])
+		{
+			HWorldTileLayer Layer;
+			Reflection_DeserialiseStructJson(Layer, LayerJson);
+			if (Layer.Name.empty() || !(Layer.TileSize >= 1.0f))
+			{
+				Log::Error("A tile layer needs a name and a tile size of a metre or more: '%s', %g", Layer.Name.c_str(), Layer.TileSize);
+				continue;
+			}
+			Layers.push_back(std::move(Layer));
+		}
+		return Layers;
+	}
+
 	HLevel::~HLevel()
 	{
 		delete InstanceTemplate;
@@ -621,6 +655,9 @@ namespace Columbus
 		File->Level = std::make_unique<HLevel>();
 		Reflection_DeserialiseStructJson(*File->Level, Json, &Missing);
 		File->Level->InstanceTemplate = ReadLevelInstanceTemplate(Json, &Missing);
+		File->Level->TileLayers       = ReadWorldTileLayers(Json);
+		if (Json.contains("TilesOf") && Json["TilesOf"].is_string())
+			File->Level->TilesOf = Json["TilesOf"].get<std::string>();
 
 		if (Json.contains("things"))
 		{
@@ -713,6 +750,17 @@ namespace Columbus
 			Thing->Parent = ParentIt->second;
 			ParentIt->second->Children.push_back(Thing);
 		}
+
+		if (File.Offset != Vector3())
+		{
+			for (AThing* Thing : Level->Things)
+				Thing->OnOffset(File.Offset);
+		}
+		if (!Level->bPhysics)
+		{
+			for (AThing* Thing : Level->Things)
+				Thing->SetPhysicsEnabled(false);
+		}
 		return true;
 	}
 
@@ -786,6 +834,10 @@ namespace Columbus
 				Cancel();
 				return;
 			}
+
+			File->Level->Offset          = Offset;
+			File->Level->Level->bPhysics = bPhysics;
+			File->Level->Level->bPart    = bPart;
 
 			PROFILE_SCOPE("Start references", Loading);
 			for (HAssetReference& Reference : File->Level->References)
@@ -966,6 +1018,9 @@ namespace Columbus
 		nlohmann::json Json;
 		Reflection_SerialiseStructJson(const_cast<HLevel&>(Metadata), Json);
 		SerialiseLevelInstanceTemplate(Metadata, Json);
+		WriteWorldTileLayers(Metadata.TileLayers, Json);
+		if (!Metadata.TilesOf.empty())
+			Json["TilesOf"] = Metadata.TilesOf;
 		Json["things"] = nlohmann::json::array();
 		for (AThing* Thing : Things)
 		{
@@ -999,6 +1054,8 @@ namespace Columbus
 			LevelMetadata.InstanceTemplate = SourceMetadata->InstanceTemplate;
 			LevelMetadata.Folders = SourceMetadata->Folders;
 			LevelMetadata.OpenFolders = SourceMetadata->OpenFolders;
+			LevelMetadata.TileLayers = SourceMetadata->TileLayers;
+			LevelMetadata.TilesOf = SourceMetadata->TilesOf;
 		}
 	}
 
@@ -1007,7 +1064,7 @@ namespace Columbus
 		std::vector<AThing*> Things;
 		for (AThing* Thing : AllThings)
 		{
-			if (!Thing->bTransientThing)
+			if (!Thing->bTransientThing && !Thing->bPart)
 				Things.push_back(Thing);
 		}
 		return Things;
@@ -1059,16 +1116,24 @@ namespace Columbus
 		PROFILE_TEXT("%zu things", (size_t)Level->Things.size());
 
 		for (AThing* Thing : Level->Things)
+		{
 			Thing->World = this;
+			Thing->bPart = Level->bPart;
+		}
 		PrepareThings(Level->Things); // what a load in the background hasn't
 
+		Level->ThingIds.clear();
+		Level->ThingIds.reserve(Level->Things.size());
 		for (AThing* Thing : Level->Things)
-			AddThing(Thing, false, false);
+			Level->ThingIds.push_back(AddThing(Thing, false, false));
 
-		for (AThing* Thing : Level->Things)
+		if (!Level->bPart)
 		{
-			if (Thing->GetTypeVirtual()->bHasThingRefs && Reflection::Cast<ALevelThing>(Thing) == nullptr)
-				ResolveThingThingReferences(Thing);
+			for (AThing* Thing : Level->Things)
+			{
+				if (Thing->GetTypeVirtual()->bHasThingRefs && Reflection::Cast<ALevelThing>(Thing) == nullptr)
+					ResolveThingThingReferences(Thing);
+			}
 		}
 
 		{
@@ -1084,6 +1149,8 @@ namespace Columbus
 	void EngineWorld::AddLevel(HLevel* Level)
 	{
 		AddLevelThings(Level);
+		if (Level->bPart)
+			RefreshThingReferences(); // the level's, and those that were waiting for it
 
 		// Once all are created: updating a thing updates the things below it, which may come later in the level.
 		{
@@ -1153,15 +1220,6 @@ namespace Columbus
 
 		AThing** ppThing = AllThings.Get(It->second);
 		return ppThing ? *ppThing : nullptr;
-	}
-
-	void EngineWorld::RemoveLevel(HLevel* Level)
-	{
-		for (AThing* Thing : Level->Things)
-		{
-			delete Thing;
-		}
-		Level->Things.clear();
 	}
 
 	struct HRuntimeThingRef
@@ -1329,10 +1387,82 @@ namespace Columbus
 		}
 	}
 
+	// Empties references to things that are about to go
+	static void ForgetThingReferencesInField(char* FieldData, const Reflection::Field& Field, const std::unordered_set<const AThing*>& Gone)
+	{
+		if (Field.Type == Reflection::FieldType::ThingRef)
+		{
+			HRuntimeThingRef* Ref = (HRuntimeThingRef*)FieldData;
+			if (Ref->Thing != nullptr && Gone.contains(Ref->Thing))
+				Ref->Thing = nullptr;
+		}
+		else if (Field.Type == Reflection::FieldType::Struct && Field.Struct != nullptr && !Field.Struct->IsNativeBinary)
+		{
+			for (const Reflection::Field& StructField : Field.Struct->Fields)
+				ForgetThingReferencesInField(FieldData + StructField.Offset, StructField, Gone);
+		}
+		else if (Field.Type == Reflection::FieldType::Array && Field.Array != nullptr && Field.Array->ElementField.Size > 0)
+		{
+			std::vector<char>* ArrayData = (std::vector<char>*)FieldData;
+			for (size_t Offset = 0; Offset + Field.Array->ElementField.Size <= ArrayData->size(); Offset += Field.Array->ElementField.Size)
+				ForgetThingReferencesInField(ArrayData->data() + Offset, Field.Array->ElementField, Gone);
+		}
+	}
+
+	void EngineWorld::RemoveLevel(HLevel& Level)
+	{
+		PROFILE_SCOPE("Remove level", Loading);
+		PROFILE_TEXT("%zu things", Level.ThingIds.size());
+
+		std::unordered_set<const AThing*> Gone;
+		const auto Collect = [&Gone](const auto& Self, const AThing* Thing) -> void
+		{
+			Gone.insert(Thing);
+			for (const AThing* Child : Thing->Children)
+				Self(Self, Child);
+		};
+		for (HStableThingId Id : Level.ThingIds)
+		{
+			if (AllThings.IsValid(Id))
+				Collect(Collect, *AllThings.Get(Id));
+		}
+
+		for (AThing* Thing : AllThings)
+		{
+			const Reflection::Struct* Type = Thing->GetTypeVirtual();
+			if (!Type->bHasThingRefs || Gone.contains(Thing))
+				continue;
+			for (const Reflection::Field& Field : Type->Fields)
+				ForgetThingReferencesInField((char*)Thing + Field.Offset, Field, Gone);
+		}
+
+		for (HStableThingId Id : Level.ThingIds)
+			DeleteThing(Id); // unless it went with another
+		Level.ThingIds.clear();
+		Level.Things.clear();
+	}
+
+	void EngineWorld::SetLevelPhysics(HLevel& Level, bool bEnabled)
+	{
+		PROFILE_SCOPE("Set level physics", Loading);
+		if (Level.bPhysics == bEnabled)
+			return;
+		Level.bPhysics = bEnabled;
+
+		for (HStableThingId Id : Level.ThingIds)
+		{
+			if (AllThings.IsValid(Id))
+				(*AllThings.Get(Id))->SetPhysicsEnabled(bEnabled);
+		}
+	}
+
 	void EngineWorld::RefreshThingReferences()
 	{
 		for (AThing* Thing : AllThings)
 		{
+			if (!Thing->GetTypeVirtual()->bHasThingRefs)
+				continue;
+
 			const bool bPrefabOwned = Thing->bTransientThing || Reflection::Cast<ALevelThing>(Thing) != nullptr;
 			if (bPrefabOwned)
 				continue;
@@ -2032,6 +2162,15 @@ namespace Columbus
 		World->Assets.ResolveStructAssetReferences(GetTypeVirtual(), this);
 	}
 
+	void AThing::OnOffset(const Vector3& Offset)
+	{
+		if (Parent == nullptr)
+		{
+			Trans.Position += Offset;
+			MarkTransformDirty();
+		}
+	}
+
 	void AThing::OnCreate()
 	{
 		if (!bPrepared)
@@ -2490,6 +2629,11 @@ namespace Columbus
 
 	void AMeshInstance::CreatePhysicsState()
 	{
+		if (!bPhysicsEnabled)
+		{
+			MakeBodies();
+			return;
+		}
 		AddPhysicsBody(Mesh.Get() != nullptr ? MakePhysicsBody() : nullptr);
 	}
 
@@ -2563,7 +2707,11 @@ namespace Columbus
 		}
 		assert(Materials.size() == Mesh->Primitives.size());
 
-		// collision
+		MakeBodies();
+	}
+
+	void AMeshInstance::MakeBodies()
+	{
 		const bool bGame = World->WorldType == EWorldType::Game;
 		Prepared.Value = std::make_shared<HPreparedBodies>();
 		Prepared.Value->Mesh = Mesh.Get();
@@ -2637,12 +2785,50 @@ namespace Columbus
 			World->SceneGPU->SetMeshInstanceLightmap(MeshInstance, LightmapAtlas, LightmapAtlasSize, LightmapScaleOffset);
 		}
 
+		if (bPhysicsEnabled)
+			AddBodies(std::move(Bodies));
+		else
+			Prepared.Value = std::move(Bodies);
+	}
+
+	void AMeshInstance::SetPhysicsEnabled(bool bEnabled)
+	{
+		const bool bChanged = bPhysicsEnabled != bEnabled;
+		Super::SetPhysicsEnabled(bEnabled);
+		if (!bChanged || World == nullptr || !World->SceneGPU->IsMeshInstanceValid(MeshInstance))
+			return; // OnCreate does it
+
+		if (bEnabled)
+		{
+			if (Prepared.Value == nullptr)
+				MakeBodies();
+			AddBodies(Prepared.Take());
+			return;
+		}
+
+		std::shared_ptr<HPreparedBodies> Bodies = std::make_shared<HPreparedBodies>();
+		Bodies->Mesh       = Mesh.Get();
+		Bodies->Body       = std::exchange(PhysicsBody, nullptr);
+		Bodies->EditorBody = std::exchange(EditorRigidbody, nullptr);
+		bNeedsPostPhysicsTicking = false;
+		for (Rigidbody* Body : { Bodies->Body, Bodies->EditorBody })
+		{
+			if (Body == nullptr)
+				continue;
+			AConstraint::DestroyConstraintsOf(*World, *Body); // made again when both bodies are back
+			World->Physics.RemoveRigidbody(Body);
+		}
+		Prepared.Value = std::move(Bodies);
+	}
+
+	void AMeshInstance::AddBodies(std::shared_ptr<HPreparedBodies> Bodies)
+	{
 		if (World->WorldType == EWorldType::Game)
 		{
 			AddPhysicsBody(std::exchange(Bodies->Body, nullptr));
 		}
 
-		if (PhysicsBody)
+		if (PhysicsBody && !PhysicsBody->IsStatic()) // static ones sleep
 		{
 			PhysicsBody->mRigidbody->setActivationState(0);
 			PhysicsBody->mRigidbody->forceActivationState(0);
@@ -2719,6 +2905,25 @@ namespace Columbus
 		LevelAsset.Resolve();
 	}
 
+	void ALevelThing::SetPhysicsEnabled(bool bEnabled)
+	{
+		Super::SetPhysicsEnabled(bEnabled);
+
+		// The prefab's things, by the hierarchy: the list may hold deleted ones
+		const auto Apply = [bEnabled](const auto& Self, AThing* Thing) -> void
+		{
+			for (AThing* Child : Thing->Children)
+			{
+				if (!Child->bTransientThing)
+					continue;
+				Child->SetPhysicsEnabled(bEnabled); // a prefab in it does its own
+				if (Reflection::Cast<ALevelThing>(Child) == nullptr)
+					Self(Self, Child);
+			}
+		};
+		Apply(Apply, this);
+	}
+
 	// GUID of a thing spawned from a prefab: stable across loads (baked data such as lightmaps
 	// is matched by GUID) and distinct per instance, because it mixes the instance's GUID
 	// with the thing's GUID inside the prefab. Nested prefabs chain: their own GUID is
@@ -2765,6 +2970,7 @@ namespace Columbus
 				assert(Copy != nullptr); // things must be able to instantiate
 
 				Copy->World = World;
+				Copy->bPhysicsEnabled = bPhysicsEnabled;
 				Copy->Guid  = Guid.IsValid() && Thing->Guid.IsValid() ? HGuid(DerivePrefabThingGuid((u64)Guid, (u64)Thing->Guid)) : HGuid();
 				Copy->bTransientThing = true;
 				Things[i] = Copy;
@@ -3196,6 +3402,13 @@ CREFLECT_ENUM_BEGIN(MaterialShadingMode, "")
 	CREFLECT_ENUM_FIELD(MaterialShadingMode::Refractive, 2)
 	CREFLECT_ENUM_FIELD(MaterialShadingMode::Masked, 3)
 CREFLECT_ENUM_END()
+
+CREFLECT_STRUCT_BEGIN(HWorldTileLayer, "")
+	CREFLECT_STRUCT_FIELD(std::string, Name, "Noedit")
+	CREFLECT_STRUCT_FIELD(float, TileSize, "Noedit Units(m)")
+	CREFLECT_STRUCT_FIELD(float, VisibleDistance, "Min(0) SliderMin(100) SliderMax(30000) Units(m) Tooltip(Tiles this near are in the world)")
+	CREFLECT_STRUCT_FIELD(float, PhysicsDistance, "Min(0) SliderMin(0) SliderMax(2000) Units(m) Tooltip(Things of tiles this near have bodies; 0: never)")
+CREFLECT_STRUCT_END()
 
 CREFLECT_STRUCT_BEGIN(HLevel, "")
 	CREFLECT_STRUCT_FIELD_ASSETREF(HLevelLightingData, LightingData, "")

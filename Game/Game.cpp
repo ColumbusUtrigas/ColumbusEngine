@@ -12,6 +12,7 @@
 #include "Graphics/Window.h"
 #include "Graphics/World.h"
 #include "Scene/Project.h"
+#include "Scene/WorldTiles.h"
 
 #include <SDL3/SDL.h>
 
@@ -109,7 +110,7 @@ namespace Columbus
 		};
 
 		// Engine debug windows of the standalone game.
-		void DrawStandaloneDebugWindows(EngineWorld& World, float DeltaTime)
+		void DrawStandaloneDebugWindows(EngineWorld& World, Game& TheGame, float DeltaTime)
 		{
 			if (ImGui::Begin("Audio"))
 			{
@@ -158,6 +159,14 @@ namespace Columbus
 				ImGui::Text("%f ms", DeltaTime * 1000);
 			}
 			ImGui::End();
+
+			if (HWorldTiles* Tiles = TheGame.GetWorldTiles())
+			{
+				ImGui::SetNextWindowSize(ImVec2(460, 560), ImGuiCond_FirstUseEver);
+				if (ImGui::Begin("World Tiles"))
+					Tiles->DrawDebugMap();
+				ImGui::End();
+			}
 
 			ShowLoadedAssets();
 			GetInput().DrawDebugWindow();
@@ -249,7 +258,7 @@ namespace Columbus
 
 				{
 					PROFILE_SCOPE("Game UI", UI);
-					DrawStandaloneDebugWindows(World, DeltaTime);
+					DrawStandaloneDebugWindows(World, *TheGame, DeltaTime);
 					TheGame->DrawUI();
 				}
 				if (DebugUI::DropDownConsole(Host.bConsoleOpen, DeltaTime) == DebugUI::EConsoleInput::Cancelled)

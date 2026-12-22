@@ -41,6 +41,11 @@ namespace Columbus
 		if (Step.Changes.empty())
 			return false;
 
+		for (const HUndoChange& Change : Step.Changes)
+		{
+			Touched.insert(Change.Key);
+			UnsavedTouched.insert(Change.Key);
+		}
 		Undone.clear();
 		Done.push_back({ std::move(Step), NextId++ });
 
@@ -57,6 +62,8 @@ namespace Columbus
 
 		Undone.push_back(std::move(Done.back()));
 		Done.pop_back();
+		for (const HUndoChange& Change : Undone.back().Transaction.Changes)
+			UnsavedTouched.insert(Change.Key);
 		return &Undone.back().Transaction;
 	}
 
@@ -67,6 +74,8 @@ namespace Columbus
 
 		Done.push_back(std::move(Undone.back()));
 		Undone.pop_back();
+		for (const HUndoChange& Change : Done.back().Transaction.Changes)
+			UnsavedTouched.insert(Change.Key);
 		return &Done.back().Transaction;
 	}
 
@@ -85,16 +94,28 @@ namespace Columbus
 		Done.clear();
 		Undone.clear();
 		SavedId = 0;
+		Touched.clear();
+		UnsavedTouched.clear();
+		bUnsavedTouch = false;
+	}
+
+	void HUndoHistory::Touch(u64 Key)
+	{
+		Touched.insert(Key);
+		UnsavedTouched.insert(Key);
+		bUnsavedTouch = true;
 	}
 
 	void HUndoHistory::MarkSaved()
 	{
 		SavedId = GetCurrentId();
+		UnsavedTouched.clear();
+		bUnsavedTouch = false;
 	}
 
 	bool HUndoHistory::HasUnsavedChanges() const
 	{
-		return GetCurrentId() != SavedId;
+		return GetCurrentId() != SavedId || bUnsavedTouch;
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -252,7 +273,7 @@ namespace Columbus
 			std::vector<AThing*> Attached;
 			for (AThing* Child : Thing->Children)
 			{
-				if (!Child->bTransientThing)
+				if (Child->IsEditable())
 					Attached.push_back(Child);
 			}
 			for (AThing* Child : Attached)
@@ -279,6 +300,7 @@ namespace Columbus
 	{
 		nlohmann::json Json;
 		Reflection_SerialiseStructJson((char*)&Level.Lightmaps, Reflection::FindStruct<HLightmapSettings>(), Json["Lightmaps"]);
+		WriteWorldTileLayers(Level.TileLayers, Json);
 		Json["Folders"] = Level.Folders; // not OpenFolders: opening a folder is not an edit
 
 		if (Level.InstanceTemplate != nullptr)
@@ -333,6 +355,7 @@ namespace Columbus
 		RestoreInstanceTemplate(World, Level, Json["InstanceTemplate"]);
 		if (Json.contains("Folders") && Json["Folders"].is_array())
 			Level.Folders = Json["Folders"].get<std::vector<std::string>>();
+		Level.TileLayers = ReadWorldTileLayers(Json);
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -393,7 +416,7 @@ namespace Columbus
 		std::vector<AThing*> Things;
 		for (AThing* Thing : World.AllThings)
 		{
-			if (Thing->Parent == nullptr && !Thing->bTransientThing)
+			if (Thing->Parent == nullptr && Thing->IsEditable())
 				Things.push_back(Thing);
 		}
 		return Things;
@@ -547,7 +570,7 @@ namespace Columbus
 		std::vector<AThing*> Moved;
 		for (AThing* Thing : GetHierarchyRoots(Things))
 		{
-			if (!Thing->bTransientThing && (Thing->Parent != nullptr || GetThingFolder(Thing->Name) != Folder))
+			if (Thing->IsEditable() && (Thing->Parent != nullptr || GetThingFolder(Thing->Name) != Folder))
 				Moved.push_back(Thing);
 		}
 		if (Moved.empty())
@@ -571,7 +594,7 @@ namespace Columbus
 		std::vector<AThing*> Moved;
 		for (AThing* Thing : GetHierarchyRoots(Things))
 		{
-			if (!Thing->bTransientThing)
+			if (Thing->IsEditable())
 				Moved.push_back(Thing);
 		}
 		if (Moved.empty())
@@ -627,11 +650,11 @@ namespace Columbus
 
 	bool CanAttachThing(const AThing* Thing, const AThing* NewParent)
 	{
-		if (Thing->bTransientThing || Thing->Parent == NewParent)
+		if (!Thing->IsEditable() || Thing->Parent == NewParent)
 			return false;
 		if (NewParent == nullptr)
 			return true;
-		return !NewParent->bTransientThing && NewParent != Thing && !NewParent->IsChildOf(Thing) && NewParent->World == Thing->World;
+		return NewParent->IsEditable() && NewParent != Thing && !NewParent->IsChildOf(Thing) && NewParent->World == Thing->World;
 	}
 
 	HUndoTransaction AttachThings(EngineWorld& World, HLevel& Level, const std::vector<AThing*>& Things, AThing* NewParent)

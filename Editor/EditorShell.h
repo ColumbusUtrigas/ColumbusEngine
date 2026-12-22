@@ -44,6 +44,7 @@ namespace Columbus
 		inline constexpr const char* ThingsWindow          = ICON_LIST_TREE " Things##EditorThings";
 		inline constexpr const char* PropertiesWindow      = ICON_SLIDERS " Properties##EditorProperties";
 		inline constexpr const char* LevelPropertiesWindow = ICON_LAYERS " Level##EditorLevelProperties";
+		inline constexpr const char* TilesWindow           = ICON_MAP " World Tiles##EditorWorldTiles";
 		inline constexpr const char* AssetsWindow          = ICON_FOLDER_OPEN " Assets##EditorAssets";
 		inline constexpr const char* LogWindow             = ICON_LIST " Log##EditorLog";
 	}

@@ -38,6 +38,7 @@ public:
 	virtual void OnDestroy() override;
 	virtual void OnUpdateRenderState() override;
 	virtual void OnUiPropertyChange() override;
+	virtual void SetPhysicsEnabled(bool bEnabled) override;
 
 protected:
 	void CreatePhysicsState();
@@ -79,6 +80,9 @@ public:
 	virtual void OnDestroy() override;
 	virtual void OnTick(float DeltaTime) override;
 	virtual void OnUiPropertyChange() override;
+
+	// For a body that leaves the physics world: its constraints wait until both have their body again
+	static void DestroyConstraintsOf(EngineWorld& World, Rigidbody& Body);
 
 	bool UpdateCachedFrames(EConstraintAxis AuthorAxis, EConstraintAxis BulletAxisColumn);
 	bool HasCachedFrames() const;

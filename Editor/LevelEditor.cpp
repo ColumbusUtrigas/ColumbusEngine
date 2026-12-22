@@ -3,6 +3,7 @@
 #include "Editor/EditorPanels.h"
 #include "Editor/EditorViewport.h"
 #include "Editor/EditorUndo.h"
+#include "Editor/WorldTileFiles.h"
 
 #include "Core/CVar.h"
 #include "Core/CommandLine.h"
@@ -10,7 +11,9 @@
 #include "Scene/Project.h"
 #include "Scene/LevelLightingAsset.h"
 #include "Scene/LightmapUVs.h"
+#include "Scene/MeshAsset.h"
 #include "Scene/ThingsPhysics.h"
+#include "Scene/WorldTiles.h"
 #include "Graphics/DebugUI.h"
 #include "Graphics/RenderGraph.h"
 #include "Graphics/RenderPasses/RenderPasses.h"
@@ -32,7 +35,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 extern ConsoleVariable<int> CVar_LightmapBakeSamplesPerFrame;
 
@@ -159,6 +165,15 @@ namespace Columbus
 			std::vector<std::pair<HStableThingId, Matrix>> Movers; // world matrices at the start
 		};
 		HGizmoDrag GizmoDrag;
+
+		// The tiles of a level that has them, around the camera (Scene/WorldTiles.h; see "World tiles" below)
+		std::unique_ptr<HWorldTiles> Tiles;
+		std::unordered_map<u64, HWorldTileFile> TileHomes; // the file each thing in a loaded tile is saved in; of a deleted thing too, until that is saved
+		std::unordered_set<u64>      LevelThings;          // the things saved in the level itself
+		std::unordered_map<u64, int> ChosenLayers;         // where Properties says a thing goes: a layer, -1 the level itself
+		int  NewThingsLayer = 0;                           // the same for new things
+		u64  TilesGeneration = 0;                          // of the asset index, when the tiles' files were last looked at
+		int  TileShown[3] = { -1, 0, 0 };                  // picked on the map: layer, X, Z
 
 		// Dock layout
 		bool   bLevelDockBuilt = false;
@@ -337,7 +352,7 @@ namespace Columbus
 	{
 		Level.ValidateSelectedThing(World);
 		const bool bRecording = !Level.History.IsSuspended();
-		const bool bEditableThing = bRecording && Level.SelectedThing != nullptr && !Level.SelectedThing->bTransientThing;
+		const bool bEditableThing = bRecording && Level.SelectedThing != nullptr && Level.SelectedThing->IsEditable();
 		const HUndoGesture::CaptureFn Capture = MakeLevelCapture(World);
 		Level.ThingEdit.Begin(bEditableThing ? std::optional<u64>(Level.SelectedThing->Guid) : std::nullopt, Capture);
 		Level.SettingsEdit.Begin(!bRecording || GCurrentLevelPath.empty() ? std::nullopt : std::optional<u64>(LevelSettingsUndoKey), Capture);
@@ -397,22 +412,23 @@ namespace Columbus
 			RecordThingsCreated(Level, World, { Thing }, Verb);
 	}
 
-	// The selected things that the level saves. Prefab children are left out: they come and go with
-	// their prefab instance, so they are not deleted, copied or duplicated on their own.
-	static std::vector<AThing*> GetSavedSelection(const HLevelEditorState& Level)
+	// The selected things that can be changed. Prefab children are left out: they come and go with
+	// their prefab instance, so they are not deleted, copied or duplicated on their own. So is what a
+	// script makes, except for copying (bLocked).
+	static std::vector<AThing*> GetSavedSelection(const HLevelEditorState& Level, bool bLocked = false)
 	{
 		std::vector<AThing*> Things;
 		for (AThing* Thing : Level.Selection)
 		{
-			if (!Thing->bTransientThing)
+			if (Thing->IsEditable() || (bLocked && !Thing->bTransientThing))
 				Things.push_back(Thing);
 		}
 		return Things;
 	}
 
-	static bool HasSavedSelection(const HLevelEditorState& Level)
+	static bool HasSavedSelection(const HLevelEditorState& Level, bool bLocked = false)
 	{
-		return std::any_of(Level.Selection.begin(), Level.Selection.end(), [](const AThing* Thing) { return !Thing->bTransientThing; });
+		return !GetSavedSelection(Level, bLocked).empty();
 	}
 
 	static void DeleteSelectedThings(HLevelEditorState& Level, EngineWorld& World, const char* Verb = "Delete")
@@ -689,18 +705,473 @@ namespace Columbus
 		Level.GizmoDrag = {};
 	}
 
-	// In Intermediate/Play: a copy of what is being played, should the game take the editor down, and
-	// what Play Standalone loads. Returns its path, empty when it could not be written.
-	static std::filesystem::path WritePlaySnapshot(const std::string& Snapshot)
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// World tiles
+	//
+	// The things of a level made of tiles are in many files, loaded around the camera. Tiles with changes
+	// stay loaded. Saving writes the changed things (those the history touched) to their tiles' files, made
+	// by hand, and loads these tiles again, so that the world is what the files say. What a script makes is
+	// locked until someone makes it theirs, which moves it to the file made by hand; the script then leaves
+	// it alone. To play without saving, the changed tiles are written next to the snapshot of the level
+	// instead, and used from there until it is saved.
+
+	// In Intermediate: where a copy of the level is played from
+	static std::filesystem::path GetSnapshotPath(const char* Folder)
 	{
 		if (!GCurrentProject)
 			return {};
-
 		const std::string Name = GCurrentLevelPath.empty() ? std::string("Untitled") : std::filesystem::path(GCurrentLevelPath).stem().string();
-		const std::filesystem::path Folder = std::filesystem::path(GCurrentProject->BasePath) / "Intermediate" / "Play";
+		return std::filesystem::path(GCurrentProject->BasePath) / "Intermediate" / Folder / (Name + ".clvl");
+	}
+
+	static void ClearSnapshotTiles(const char* SnapshotFolder)
+	{
+		const std::filesystem::path Path = GetSnapshotPath(SnapshotFolder);
+		if (Path.empty())
+			return;
+		const std::filesystem::path Folder = GetWorldTilesFolder(Path);
+
+		std::vector<std::filesystem::path> Files;
 		std::error_code Error;
-		std::filesystem::create_directories(Folder, Error);
-		const std::filesystem::path Path = Folder / (Name + ".clvl");
+		for (const auto& Entry : std::filesystem::recursive_directory_iterator(Folder, Error))
+		{
+			if (Entry.path().extension() == ".clvl" || Entry.path().extension() == ".cfoliage")
+				Files.push_back(Entry.path());
+		}
+		for (const std::filesystem::path& File : Files)
+			std::filesystem::remove(File, Error);
+	}
+
+	static AThing* GetTopThing(AThing* Thing)
+	{
+		while (Thing->Parent != nullptr)
+			Thing = Thing->Parent;
+		return Thing;
+	}
+
+	// The layer a thing without a parent is saved in, -1 for the level itself
+	static int GetThingLayer(const HLevelEditorState& Level, const AThing* Top)
+	{
+		const u64 Guid = Top->Guid;
+		if (const auto Chosen = Level.ChosenLayers.find(Guid); Chosen != Level.ChosenLayers.end())
+			return Chosen->second;
+		if (const auto Home = Level.TileHomes.find(Guid); Home != Level.TileHomes.end())
+			return Home->second.Layer;
+		return Level.LevelThings.contains(Guid) ? -1 : Level.NewThingsLayer;
+	}
+
+	// Which things the level itself doesn't save
+	static void MarkTileThings(HLevelEditorState& Level, EngineWorld& World)
+	{
+		for (AThing* Thing : World.AllThings)
+		{
+			if (!Thing->bTransientThing)
+				Thing->bPart = Level.Tiles != nullptr && GetThingLayer(Level, GetTopThing(Thing)) >= 0;
+		}
+	}
+
+	static void OnEditorTileChange(HLevelEditorState& Level, EngineWorld& World, const HWorldTile& Tile, EWorldTileState Before)
+	{
+		const std::unordered_set<u64>& Touched = Level.History.GetUnsavedTouched();
+		if (Tile.State == EWorldTileState::Visible)
+		{
+			const std::string& LayerName = Level.Tiles->GetLayers()[Tile.Layer].Name;
+			for (const HWorldTile::HPart& Part : Tile.Parts)
+			{
+				if (Part.Level == nullptr)
+					continue;
+				HWorldTileFile File{ Tile.Layer, Tile.X, Tile.Z, Part.Source };
+				File.Path = GetWorldTilesFolder(GCurrentLevelPath) / LayerName / (MakeWorldTileName(Tile.X, Tile.Z, Part.Source) + ".clvl"); // also when it came from the snapshot's
+				for (HStableThingId Id : Part.Level->ThingIds)
+				{
+					if (!World.AllThings.IsValid(Id))
+						continue;
+					AThing* Thing = *World.AllThings.Get(Id);
+					Thing->bLocked = !Part.Source.empty();
+					if (Touched.contains(Thing->Guid)) // where it is saved, not where it is now
+					{
+						Level.TileHomes.emplace(Thing->Guid, File);
+						Level.Tiles->FindTile(Tile.Layer, Tile.X, Tile.Z)->bKept = true;
+					}
+					else
+					{
+						Level.TileHomes.insert_or_assign(Thing->Guid, File);
+					}
+				}
+			}
+		}
+		else if (Tile.State == EWorldTileState::Unloaded && Before >= EWorldTileState::Visible)
+		{
+			std::erase_if(Level.TileHomes, [&](const auto& Entry)
+			{
+				const HWorldTileFile& File = Entry.second;
+				return File.Layer == Tile.Layer && File.X == Tile.X && File.Z == Tile.Z && !Level.History.GetTouched().contains(Entry.first); // KeepChangedTiles finds it by its home
+			});
+		}
+	}
+
+	// Of everything the history can change, so that an undo finds it
+	static void KeepTilesOf(HLevelEditorState& Level, const std::unordered_set<u64>& Guids)
+	{
+		for (u64 Guid : Guids)
+		{
+			if (const auto Home = Level.TileHomes.find(Guid); Home != Level.TileHomes.end())
+			{
+				if (HWorldTile* Tile = Level.Tiles->FindTile(Home->second.Layer, Home->second.X, Home->second.Z))
+					Tile->bKept = true;
+			}
+		}
+	}
+
+	static void KeepChangedTiles(HLevelEditorState& Level) { KeepTilesOf(Level, Level.History.GetTouched()); }
+
+	static void RememberLevelThings(HLevelEditorState& Level, EngineWorld& World)
+	{
+		Level.LevelThings.clear();
+		for (AThing* Thing : World.AllThings)
+		{
+			if (!Thing->bTransientThing && !Thing->bPart)
+				Level.LevelThings.insert(Thing->Guid);
+		}
+	}
+
+	static void CloseTiles(HLevelEditorState& Level)
+	{
+		Level.Tiles.reset();
+		Level.TileHomes.clear();
+		Level.ChosenLayers.clear();
+		Level.LevelThings.clear();
+		Level.TileShown[0] = -1;
+	}
+
+	// For the open level, if it has any
+	static void OpenTiles(HLevelEditorState& Level, EngineWorld& World)
+	{
+		CloseTiles(Level);
+		const HLevel* Document = GCurrentLevelDocument;
+		if (Document == nullptr || Document->TileLayers.empty() || GCurrentLevelPath.empty())
+			return;
+
+		RememberLevelThings(Level, World);
+		ClearSnapshotTiles("Play");
+		Level.NewThingsLayer = 0;
+		Level.Tiles = std::make_unique<HWorldTiles>(World, GCurrentLevelPath, Document->TileLayers, GetWorldTilesFolder(GetSnapshotPath("Play")));
+		Level.Tiles->bAlwaysPhysics = true; // the view picks things by their bodies
+		Level.Tiles->OnStateChange = [&Level, &World](const HWorldTile& Tile, EWorldTileState Before) { OnEditorTileChange(Level, World, Tile, Before); };
+		Level.Tiles->LoadNow(Level.ViewportCamera.Pos);
+	}
+
+	static void CollectMeshBounds(AThing* Thing, std::unordered_map<std::string, Box>& Bounds)
+	{
+		if (AMeshInstance* Mesh = Reflection::Cast<AMeshInstance>(Thing); Mesh != nullptr && Mesh->Mesh.IsValid())
+			Bounds[Mesh->Mesh.Path] = Mesh->Mesh->BoundingBox;
+		for (AThing* Child : Thing->Children)
+			CollectMeshBounds(Child, Bounds);
+	}
+
+	// The changes since the last save, to the level's tile files or, with Folder, to that one. False, logged,
+	// when it couldn't.
+	static bool WriteTileChanges(HLevelEditorState& Level, EngineWorld& World, const std::filesystem::path& Folder)
+	{
+		Editor::HWorldTileFiles::HEdits Edits;
+		Edits.Folder = Folder;
+		std::set<std::filesystem::path> Files;
+		const auto AddHome = [&](u64 Guid)
+		{
+			const auto Home = Level.TileHomes.find(Guid);
+			if (Home != Level.TileHomes.end() && Files.insert(Home->second.Path).second)
+				Edits.Files.push_back(Home->second);
+			return Home != Level.TileHomes.end();
+		};
+
+		std::vector<AThing*> Tops;
+		for (u64 Guid : Level.History.GetUnsavedTouched())
+		{
+			if (Guid == LevelSettingsUndoKey)
+				continue;
+			const bool bHadHome = AddHome(Guid);
+			AThing* Thing = World.FindThingByGuid(Guid);
+			if (Thing == nullptr)
+			{
+				if (bHadHome)
+					Edits.Removed.push_back(Guid);
+				continue;
+			}
+			AThing* Top = GetTopThing(Thing);
+			if (std::find(Tops.begin(), Tops.end(), Top) == Tops.end())
+				Tops.push_back(Top);
+		}
+
+		std::unordered_map<std::string, Box> Bounds;
+		for (AThing* Top : Tops)
+		{
+			const int Layer = GetThingLayer(Level, Top);
+			for (AThing* Thing : GetSavedSubtrees({ Top }))
+			{
+				const bool bHadHome = AddHome(Thing->Guid);
+				if (Layer < 0)
+				{
+					if (bHadHome)
+						Edits.Removed.push_back(Thing->Guid); // it is the level's now
+					continue;
+				}
+				Edits.Things.push_back(nlohmann::json::parse(World.SerialiseThing(Thing), nullptr, false));
+				if (const AFoliageVolume* Volume = Reflection::Cast<AFoliageVolume>(Thing))
+					Edits.MapOffsets[Thing->Guid] = Volume->HeightmapOffset;
+			}
+			if (Layer < 0)
+				continue;
+			CollectMeshBounds(Top, Bounds);
+			if (Layer != 0 || Level.TileHomes.contains(Top->Guid) || Level.ChosenLayers.contains(Top->Guid))
+				Edits.Layers[Top->Guid] = Layer; // else larger things find larger tiles
+		}
+		if (Edits.Things.empty() && Edits.Removed.empty())
+			return true;
+
+		const std::string& DataPath = GCurrentProject->DataPath;
+		Editor::HWorldTileFiles TileFiles(DataPath, [&Bounds, &DataPath](const std::string& Path, Box& Out)
+		{
+			auto It = Bounds.find(Path);
+			if (It == Bounds.end())
+			{
+				const std::unique_ptr<Mesh2> Mesh(LoadMeshAssetFromFile((std::filesystem::path(DataPath) / Path).string().c_str()));
+				if (Mesh == nullptr)
+					return false;
+				It = Bounds.emplace(Path, Mesh->BoundingBox).first;
+			}
+			Out = It->second;
+			return true;
+		});
+		nlohmann::json Report;
+		if (!TileFiles.Open(GCurrentLevelPath) || !TileFiles.ApplyEdits(Edits, Report))
+		{
+			Log::Error("World tiles: %s", TileFiles.GetError().c_str());
+			return false;
+		}
+		Log::Message("World tiles: %zu things written, %zu removed", Edits.Things.size(), Edits.Removed.size());
+		return true;
+	}
+
+	// After saving: the world as the files have it now. Changed has the things that were written.
+	static void ReloadSavedTiles(HLevelEditorState& Level, EngineWorld& World, const std::unordered_set<u64>& Changed, const std::vector<u64>& Selected)
+	{
+		HAssetKeepAlive KeepAssets;
+		// What is the level's now stays when its tile goes
+		const auto IsLevelThing = [&](HStableThingId Id) { return World.AllThings.IsValid(Id) && !(*World.AllThings.Get(Id))->bPart; };
+		for (const auto& Tile : Level.Tiles->GetTiles())
+		{
+			for (HWorldTile::HPart& Part : Tile->Parts)
+			{
+				if (Part.Level != nullptr)
+					std::erase_if(Part.Level->ThingIds, IsLevelThing);
+			}
+			if (Tile->bKept)
+			{
+				Level.Tiles->Unload(*Tile);
+				Tile->bKept = false;
+			}
+		}
+		// Those that weren't in a tile: new ones, and those an undo made again
+		for (u64 Guid : Changed)
+		{
+			AThing* Thing = Guid != LevelSettingsUndoKey ? World.FindThingByGuid(Guid) : nullptr;
+			if (Thing != nullptr && Thing->bPart)
+				World.DeleteThing(GetTopThing(Thing)->StableId);
+			Level.TileHomes.erase(Guid);
+		}
+		RememberLevelThings(Level, World);
+		Level.ChosenLayers.clear();
+		ClearSnapshotTiles("Play");
+		Level.Tiles->Refresh();
+		Level.Tiles->LoadNow(Level.ViewportCamera.Pos);
+		KeepChangedTiles(Level);
+		World.RefreshThingReferences();
+		SelectGuids(Level, World, Selected);
+	}
+
+	// After scripts or others wrote files: loads the tiles they changed again. Not those with changes that
+	// aren't saved, which join the new files when they are.
+	static void RefreshTiles(HLevelEditorState& Level, EngineWorld& World)
+	{
+		HAssetKeepAlive KeepAssets;
+		const std::vector<u64> Selected = GetSelectedGuids(Level);
+		for (const auto& Tile : Level.Tiles->GetTiles())
+			Tile->bKept = false;
+		KeepTilesOf(Level, Level.History.GetUnsavedTouched());
+		Level.Tiles->Refresh();
+		KeepChangedTiles(Level);
+		Level.Tiles->LoadNow(Level.ViewportCamera.Pos);
+		World.RefreshThingReferences();
+		Level.ValidateSelectedThing(World);
+		if (GetSelectedGuids(Level) != Selected)
+			SelectGuids(Level, World, Selected);
+	}
+
+	// For what a script made: it is saved with what is made by hand from now on
+	static void MakeSelectionMine(HLevelEditorState& Level)
+	{
+		for (AThing* Selected : GetSavedSelection(Level, true))
+		{
+			const auto Unlock = [&](const auto& Self, AThing* Thing) -> void
+			{
+				if (Thing->bTransientThing)
+					return;
+				Thing->bLocked = false;
+				Level.History.Touch(Thing->Guid);
+				for (AThing* Child : Thing->Children)
+					Self(Self, Child);
+			};
+			if (Selected->bLocked)
+				Unlock(Unlock, GetTopThing(Selected));
+		}
+	}
+
+	// Every frame while not playing
+	static void UpdateTiles(HEditorState& Editor, HLevelEditorState& Level, EngineWorld& World)
+	{
+		if (Level.Tiles == nullptr || IsPlaying(Level))
+			return;
+		if (GCurrentLevelDocument != nullptr)
+			Level.Tiles->SetLayers(GCurrentLevelDocument->TileLayers);
+		KeepChangedTiles(Level);
+
+		// The asset index notices files that scripts and others write
+		const u64 Generation = Editor.AssetIndexer.GetStatus().Generation;
+		if (Level.TilesGeneration != Generation && !IsLevelInteractionActive())
+		{
+			Level.TilesGeneration = Generation;
+			FlushLevelEdits(Level, World);
+			RefreshTiles(Level, World);
+		}
+		Level.Tiles->Update(Level.ViewportCamera.Pos);
+	}
+
+	// In Properties: where the thing is saved
+	static void DrawThingTileProperties(EngineWorld& World, HLevelEditorState& Level, AThing* Thing)
+	{
+		if (Level.Tiles == nullptr || IsPlaying(Level) || Thing->bTransientThing)
+			return;
+
+		ImGui::PushID("ThingTile");
+		const auto Home = Level.TileHomes.find(Thing->Guid);
+		if (Thing->bLocked)
+		{
+			Editor::TextFaint(ICON_LOCK " Made by %s", Home != Level.TileHomes.end() ? Home->second.Source.c_str() : "a script");
+			ImGui::SameLine();
+			if (ImGui::SmallButton("Make Mine"))
+				MakeSelectionMine(Level);
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("Saves the selected things with what is made by hand, to change them here.\nThe script leaves them alone from then on. It can't be undone.");
+		}
+		else if (Thing->Parent == nullptr)
+		{
+			const std::vector<HWorldTileLayer>& Layers = Level.Tiles->GetLayers();
+			const int Now = GetThingLayer(Level, Thing);
+			ImGui::SetNextItemWidth(160.0f);
+			if (ImGui::BeginCombo("Saved In", Now < 0 ? "The level itself" : Layers[Now].Name.c_str()))
+			{
+				for (int Layer = -1; Layer < (int)Layers.size(); Layer++)
+				{
+					ImGui::PushID(Layer);
+					if (ImGui::Selectable(Layer < 0 ? "The level itself" : Layers[Layer].Name.c_str(), Layer == Now) && Layer != Now)
+					{
+						Level.ChosenLayers[Thing->Guid] = Layer;
+						Level.History.Touch(Thing->Guid);
+					}
+					ImGui::PopID();
+				}
+				ImGui::EndCombo();
+			}
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("A tile layer: loaded when the viewer is near. The level itself: always there.");
+		}
+		ImGui::PopID();
+	}
+
+	static void DrawTilesWindow(EngineWorld& World, HLevelEditorState& Level)
+	{
+		// While playing, the game's
+		HWorldTiles* Tiles = IsPlaying(Level) ? Level.Play->TheGame->GetWorldTiles() : Level.Tiles.get();
+		if (Tiles == nullptr)
+			return;
+
+		if (const ImGuiWindow* Assets = ImGui::FindWindowByName(EditorUI::AssetsWindow); Assets != nullptr && Assets->DockId != 0)
+			ImGui::SetNextWindowDockID(Assets->DockId, ImGuiCond_FirstUseEver);
+		if (ImGui::Begin(EditorUI::TilesWindow, nullptr, ImGuiWindowFlags_NoFocusOnAppearing))
+		{
+			if (!IsPlaying(Level) && GCurrentLevelDocument != nullptr)
+			{
+				const std::vector<HWorldTileLayer>& Layers = Tiles->GetLayers();
+				ImGui::SetNextItemWidth(160.0f);
+				if (ImGui::BeginCombo("New Things Go To", Level.NewThingsLayer < 0 ? "The level itself" : Layers[Level.NewThingsLayer].Name.c_str()))
+				{
+					for (int Layer = -1; Layer < (int)Layers.size(); Layer++)
+					{
+						ImGui::PushID(Layer);
+						if (ImGui::Selectable(Layer < 0 ? "The level itself" : Layers[Layer].Name.c_str(), Layer == Level.NewThingsLayer))
+							Level.NewThingsLayer = Layer;
+						ImGui::PopID();
+					}
+					ImGui::EndCombo();
+				}
+				if (ImGui::TreeNode("Layers"))
+				{
+					for (size_t i = 0; i < GCurrentLevelDocument->TileLayers.size(); i++)
+					{
+						HWorldTileLayer& Layer = GCurrentLevelDocument->TileLayers[i];
+						ImGui::PushID((int)i);
+						ImGui::SeparatorText(Layer.Name.c_str());
+						Editor::TextFaint("%.0f m tiles", Layer.TileSize);
+						if (Editor::Reflection_EditStructContents((char*)&Layer, Reflection::FindStruct<HWorldTileLayer>()))
+							Level.SettingsEdit.MarkChanged("Edit Tile Layers");
+						ImGui::PopID();
+					}
+					ImGui::TreePop();
+				}
+			}
+
+			if (const HWorldTile* Shown = Level.TileShown[0] >= 0 ? Tiles->FindTile(Level.TileShown[0], Level.TileShown[1], Level.TileShown[2]) : nullptr)
+			{
+				HWorldTile* Tile = Tiles->FindTile(Shown->Layer, Shown->X, Shown->Z);
+				ImGui::AlignTextToFramePadding();
+				ImGui::Text("%s %d_%d", Tiles->GetLayers()[Tile->Layer].Name.c_str(), Tile->X, Tile->Z);
+				ImGui::SameLine();
+				ImGui::Checkbox("Pinned", &Tile->bPinned);
+				if (ImGui::IsItemHovered())
+					ImGui::SetTooltip("Stays loaded, however far the camera is");
+				ImGui::SameLine();
+				Editor::TextFaint("%s%s", GetWorldTileStateName(Tile->State), Tile->bKept ? ", stays while it has changes to undo" : "");
+			}
+			else
+			{
+				ImGui::AlignTextToFramePadding();
+				Editor::TextFaint("Click a tile to pin it, double-click to go there, drag to look around");
+			}
+
+			HWorldTile* Clicked = nullptr;
+			std::optional<Vector3> GoTo;
+			Tiles->DrawDebugMap(&Clicked, &GoTo);
+			if (Clicked != nullptr)
+			{
+				Level.TileShown[0] = Clicked->Layer;
+				Level.TileShown[1] = Clicked->X;
+				Level.TileShown[2] = Clicked->Z;
+			}
+			if (GoTo && !IsPlaying(Level))
+				Level.ViewportCamera.Pos = *GoTo;
+		}
+		ImGui::End();
+	}
+
+	// In Intermediate/Play: a copy of what is being played, should the game take the editor down, and
+	// what Play Standalone loads. Returns its path, empty when it could not be written.
+	static std::filesystem::path WritePlaySnapshot(const std::string& Snapshot, const char* Folder = "Play")
+	{
+		const std::filesystem::path Path = GetSnapshotPath(Folder);
+		if (Path.empty())
+			return {};
+		std::error_code Error;
+		std::filesystem::create_directories(Path.parent_path(), Error);
 		std::ofstream Stream(Path, std::ios::binary);
 		Stream << Snapshot;
 		return Stream.good() ? Path : std::filesystem::path();
@@ -728,8 +1199,17 @@ namespace Columbus
 		const char* Path = GCurrentLevelPath.empty() ? nullptr : GCurrentLevelPath.c_str();
 
 		auto Play = std::make_unique<HPlaySession>();
+		if (Level.Tiles != nullptr)
+		{
+			MarkTileThings(Level, World);
+			ClearSnapshotTiles("Play");
+			if (!WriteTileChanges(Level, World, GetWorldTilesFolder(GetSnapshotPath("Play"))))
+				return;
+			Document->TilesOf = GCurrentLevelPath;
+		}
 		Play->Snapshot = World.SaveWorldLevelToString(Document->LightingData, Document);
-		WritePlaySnapshot(Play->Snapshot);
+		Document->TilesOf.clear();
+		const std::filesystem::path SnapshotPath = WritePlaySnapshot(Play->Snapshot);
 		for (const char* Name : ConsoleVariableSystem::GetConsoleVariableList())
 		{
 			if (const CVarData* Data = ConsoleVariableSystem::GetConsoleVariable(Name))
@@ -742,6 +1222,9 @@ namespace Columbus
 		Level.bPathTracing = false; // the game's UI is drawn over the rasterised view
 
 		World.Device->QueueWaitIdle();
+		HAssetKeepAlive KeepAssets; // the game needs mostly the same
+		if (Level.Tiles != nullptr)
+			Level.Tiles->UnloadAll(); // it loads its own
 		Play->PlayLevel = World.ReloadLevel(Play->Snapshot, EWorldType::Game, Path);
 		SelectGuids(Level, World, Selected);
 
@@ -754,6 +1237,8 @@ namespace Columbus
 
 		HGameStart Start;
 		Start.bLevelLoaded = true;
+		Start.LoadedLevel = Play->PlayLevel;
+		Start.LoadedLevelPath = SnapshotPath.string();
 		Start.bInEditor = true;
 		if (bFromViewportCamera)
 			Start.Spawn = HGameSpawn{ Level.ViewportCamera.Pos, Level.ViewportCamera.Rot };
@@ -776,6 +1261,7 @@ namespace Columbus
 		const std::vector<u64> Selected = GetSelectedGuids(Level);
 
 		World.Device->QueueWaitIdle();
+		HAssetKeepAlive KeepAssets; // the editor needs mostly the same
 		Play->TheGame.reset();
 		Play->Host.reset();
 		GetInput().Reset(); // what the game left shaking stops
@@ -801,8 +1287,18 @@ namespace Columbus
 			const char* Path = GCurrentLevelPath.empty() ? nullptr : GCurrentLevelPath.c_str();
 			if (HLevel* Restored = World.ReloadLevel(Play->Snapshot, EWorldType::Editor, Path))
 			{
-				EnsureCurrentLevelDocument()->Things = std::move(Restored->Things);
+				EnsureCurrentLevelDocument()->Things   = std::move(Restored->Things);
+				EnsureCurrentLevelDocument()->ThingIds = std::move(Restored->ThingIds);
 				delete Restored;
+			}
+			if (Level.Tiles != nullptr)
+			{
+				for (const auto& Tile : Level.Tiles->GetTiles())
+					Tile->bKept = false;
+				Level.Tiles->Refresh(); // the changed ones from next to the snapshot
+				KeepChangedTiles(Level);
+				Level.Tiles->LoadNow(Level.ViewportCamera.Pos);
+				World.RefreshThingReferences();
 			}
 		}
 		else
@@ -898,10 +1394,20 @@ namespace Columbus
 
 		FlushLevelEdits(Level, World);
 		HLevel* Document = EnsureCurrentLevelDocument();
-		const std::filesystem::path Snapshot = WritePlaySnapshot(World.SaveWorldLevelToString(Document->LightingData, Document));
+		if (Level.Tiles != nullptr)
+		{
+			MarkTileThings(Level, World);
+			ClearSnapshotTiles("Standalone");
+			if (!WriteTileChanges(Level, World, GetWorldTilesFolder(GetSnapshotPath("Standalone"))))
+				return;
+			Document->TilesOf = GCurrentLevelPath;
+		}
+		const std::string Text = World.SaveWorldLevelToString(Document->LightingData, Document);
+		Document->TilesOf.clear();
+		const std::filesystem::path Snapshot = WritePlaySnapshot(Text, "Standalone");
 		if (Snapshot.empty())
 		{
-			Log::Error("Play Standalone: could not write the level to Intermediate/Play");
+			Log::Error("Play Standalone: could not write the level to Intermediate/Standalone");
 			return;
 		}
 
@@ -1157,6 +1663,7 @@ namespace Columbus
 		State.ClearSelectedThing();
 		ResetLevelHistory(State);
 		World.ClearWorld();
+		CloseTiles(State);
 		CloseCurrentLevelDocument();
 		HLevel* Level = World.LoadLevelCLVL(AbsolutePath.string().c_str());
 
@@ -1170,6 +1677,7 @@ namespace Columbus
 			Level->InstanceTemplate->World = &World;
 			World.ResolveThingThingReferences(Level->InstanceTemplate);
 		}
+		OpenTiles(State, World);
 		return true;
 	}
 
@@ -1189,6 +1697,7 @@ namespace Columbus
 		State.ClearSelectedThing();
 		ResetLevelHistory(State);
 		World.ClearWorld();
+		CloseTiles(State);
 		CloseCurrentLevelDocument();
 	}
 
@@ -1216,8 +1725,17 @@ namespace Columbus
 		}
 
 		HLevel* LevelDocument = EnsureCurrentLevelDocument();
+		if (State.Tiles != nullptr)
+		{
+			MarkTileThings(State, World);
+			if (!WriteTileChanges(State, World, {}))
+				return false;
+		}
 		World.SaveWorldLevel(GCurrentLevelPath.c_str(), LevelDocument->LightingData, LevelDocument);
+		const std::unordered_set<u64> Changed = State.History.GetUnsavedTouched();
 		State.History.MarkSaved();
+		if (State.Tiles != nullptr && !Changed.empty())
+			ReloadSavedTiles(State, World, Changed, GetSelectedGuids(State));
 
 		// A level too big to render for its thumbnail gets the view it was saved with
 		const size_t SavedThings = std::count_if(World.AllThings.begin(), World.AllThings.end(), [](const AThing* Thing) { return !Thing->bTransientThing; });
@@ -1546,7 +2064,7 @@ namespace Columbus
 		for (size_t i = 0; i < Copies.size(); i++)
 		{
 			AThing* Parent = CopyParents[i] != 0 ? World.FindThingByGuid(CopyParents[i]) : nullptr;
-			if (Parent != nullptr && !Parent->bTransientThing)
+			if (Parent != nullptr && Parent->IsEditable())
 				World.SetThingParent(Copies[i], Parent, false);
 		}
 
@@ -1565,10 +2083,26 @@ namespace Columbus
 		RecordThingsCreated(Level, World, Copies, Verb);
 	}
 
+	static std::vector<AThing*> GetCopiedThings(const HLevelEditorState& Level)
+	{
+		std::vector<AThing*> Things;
+		const auto Add = [&Things](const auto& Self, AThing* Thing) -> void
+		{
+			if (Thing->bTransientThing)
+				return;
+			Things.push_back(Thing);
+			for (AThing* Child : Thing->Children)
+				Self(Self, Child);
+		};
+		for (AThing* Root : GetHierarchyRoots(GetSavedSelection(Level, true)))
+			Add(Add, Root);
+		return Things;
+	}
+
 	static void CopySelectedThings(HLevelEditorState& Level, EngineWorld& World)
 	{
 		nlohmann::json States = nlohmann::json::array();
-		for (AThing* Thing : GetSavedSubtrees(GetSavedSelection(Level)))
+		for (AThing* Thing : GetCopiedThings(Level))
 		{
 			nlohmann::json State = nlohmann::json::parse(World.SerialiseThing(Thing), nullptr, false);
 			if (!State.is_discarded())
@@ -1625,7 +2159,7 @@ namespace Columbus
 	static void DuplicateSelectedThings(HLevelEditorState& Level, EngineWorld& World)
 	{
 		std::vector<std::string> States;
-		for (AThing* Thing : GetSavedSubtrees(GetSavedSelection(Level)))
+		for (AThing* Thing : GetCopiedThings(Level))
 			States.push_back(World.SerialiseThing(Thing));
 
 		AddThingCopiesAsStep(Level, World, States, "Duplicate");
@@ -1636,7 +2170,7 @@ namespace Columbus
 		std::vector<AThing*> Things;
 		for (AThing* Thing : World.AllThings)
 		{
-			if (!Thing->bTransientThing)
+			if (Thing->IsEditable())
 				Things.push_back(Thing);
 		}
 		Level.SetSelection(Things);
@@ -1656,6 +2190,11 @@ namespace Columbus
 		if (GLevelState != nullptr && IsPlaying(*GLevelState))
 		{
 			Log::Error("Bake: not while playing");
+			return;
+		}
+		if (GLevelState != nullptr && GLevelState->Tiles != nullptr)
+		{
+			Log::Error("Bake: a level made of tiles can't be baked yet");
 			return;
 		}
 
@@ -1699,7 +2238,7 @@ namespace Columbus
 			bool bParentMoves = false;
 			for (AThing* Parent = Thing->Parent; Parent != nullptr && !bParentMoves; Parent = Parent->Parent)
 				bParentMoves = Level.IsThingSelected(Parent);
-			if (!bParentMoves)
+			if (!bParentMoves && !Thing->bLocked)
 				Movers.push_back(Thing);
 		}
 		return Movers;
@@ -1716,7 +2255,7 @@ namespace Columbus
 		for (AThing* Thing : GetGizmoMovers(Level))
 		{
 			Level.GizmoDrag.Movers.push_back({ Thing->StableId, Thing->GetWorldTransform().GetMatrix() });
-			if (!Thing->bTransientThing)
+			if (Thing->IsEditable())
 				Keys.push_back(Thing->Guid);
 		}
 		Level.GizmoEdit.Begin(Keys, MakeLevelCapture(World));
@@ -1999,7 +2538,7 @@ namespace Columbus
 					ImGuizmo::SetRect(ViewportPos.x, ViewportPos.y, ViewportSize.x, ViewportSize.y);
 					ImGuizmo::SetDrawlist();
 
-					if (Level.SelectedThing)
+					if (Level.SelectedThing && !Level.SelectedThing->bLocked)
 					{
 						AThing* Primary = Level.SelectedThing;
 						const Transform CurrentWorldTransform = Primary->GetWorldTransform();
@@ -2254,9 +2793,9 @@ namespace Columbus
 			const ImVec2 Max = ImGui::GetItemRectMax();
 			const float Edge = (Max.y - Min.y) * 0.25f;
 			const float MouseY = ImGui::GetMousePos().y;
-			const bool bBeside = Target->bTransientThing || MouseY < Min.y + Edge || MouseY > Max.y - Edge;
+			const bool bBeside = !Target->IsEditable() || MouseY < Min.y + Edge || MouseY > Max.y - Edge;
 			AThing* NewParent = bBeside ? Target->Parent : Target;
-			while (NewParent != nullptr && NewParent->bTransientThing) // not into a prefab
+			while (NewParent != nullptr && !NewParent->IsEditable()) // not into a prefab
 				NewParent = NewParent->Parent;
 
 			if (ImGui::AcceptDragDropPayload(Editor::AssetDragPayloadType, ImGuiDragDropFlags_AcceptBeforeDelivery | ImGuiDragDropFlags_AcceptNoDrawDefaultRect) != nullptr)
@@ -2281,7 +2820,7 @@ namespace Columbus
 		}
 
 		const ImGuiPayload* Active = ImGui::GetDragDropPayload();
-		if (Active != nullptr && Active->IsDataType(ThingFolderPayload) && Target->Parent == nullptr && !Target->bTransientThing)
+		if (Active != nullptr && Active->IsDataType(ThingFolderPayload) && Target->Parent == nullptr && Target->IsEditable())
 		{
 			AcceptFolderDrop(Level, GetThingFolder(Target->Name));
 			return;
@@ -2293,7 +2832,7 @@ namespace Columbus
 		const ImVec2 Max = ImGui::GetItemRectMax();
 		const float Edge = (Max.y - Min.y) * 0.25f;
 		const float MouseY = ImGui::GetMousePos().y;
-		const bool bBeside = Target->bTransientThing || MouseY < Min.y + Edge || MouseY > Max.y - Edge;
+		const bool bBeside = !Target->IsEditable() || MouseY < Min.y + Edge || MouseY > Max.y - Edge;
 		AThing* NewParent = bBeside ? Target->Parent : Target;
 		const std::string Folder = GetThingFolder(Target->Name);
 
@@ -2303,7 +2842,7 @@ namespace Columbus
 			if (Dragged == nullptr)
 				return false;
 			if (NewParent == nullptr) // into the folder: MoveThingsToFolder
-				return !Dragged->bTransientThing && (Dragged->Parent != nullptr || GetThingFolder(Dragged->Name) != Folder);
+				return Dragged->IsEditable() && (Dragged->Parent != nullptr || GetThingFolder(Dragged->Name) != Folder);
 			return CanAttachThing(Dragged, NewParent);
 		});
 		if (!bAny || !ImGui::BeginDragDropTarget())
@@ -2332,7 +2871,7 @@ namespace Columbus
 	// Prefab children are not dragged: their prefab keeps where they are.
 	static void BeginThingDrag(HLevelEditorState& Level, AThing* Thing)
 	{
-		if (Thing->bTransientThing || !ImGui::BeginDragDropSource())
+		if (!Thing->IsEditable() || !ImGui::BeginDragDropSource())
 			return;
 
 		Level.DraggedThings.clear();
@@ -2412,9 +2951,10 @@ namespace Columbus
 			Level.FocusOnSelection(Level.ViewportCamera);
 		ImGui::Separator();
 		const bool bCanEdit = HasSavedSelection(Level);
-		if (Editor::MenuItem(ICON_COPY, "Copy", "Ctrl+C", false, bCanEdit))
+		const bool bCanCopy = HasSavedSelection(Level, true);
+		if (Editor::MenuItem(ICON_COPY, "Copy", "Ctrl+C", false, bCanCopy))
 			CopySelectedThings(Level, World);
-		if (Editor::MenuItem(ICON_LAYERS, "Duplicate", "Ctrl+D", false, bCanEdit))
+		if (Editor::MenuItem(ICON_LAYERS, "Duplicate", "Ctrl+D", false, bCanCopy))
 			DuplicateSelectedThings(Level, World);
 		if (Editor::MenuItem(ICON_FOLDER_PLUS, "Move to New Folder", "Ctrl+G", false, bCanEdit))
 			MoveSelectionToNewFolder(Level, World);
@@ -2759,9 +3299,12 @@ namespace Columbus
 
 			HThingsTreeDraw Tree{ World, Level, GCurrentLevelDocument, ToLowerCopy(Level.ThingsFilter) };
 			std::vector<AThing*> TopThings;
+			int LockedCount = 0;
 			for (AThing* Thing : World.AllThings)
 			{
-				if (Thing->Parent == nullptr)
+				if (Thing->bLocked)
+					LockedCount++; // thousands, in folders that aren't the level's: they are found in the view
+				else if (Thing->Parent == nullptr)
 					TopThings.push_back(Thing);
 			}
 			DrawThingList(Tree, TopThings, true, false);
@@ -2790,10 +3333,12 @@ namespace Columbus
 			ImGui::PopStyleVar();
 			DrawRenameFolderPopup(Level, World);
 
-			if (Level.Selection.empty())
-				Editor::TextFaint("%d things", World.AllThings.Size());
-			else
-				Editor::TextFaint("%d things, %d selected", World.AllThings.Size(), (int)Level.Selection.size());
+			std::string Footer = std::to_string(World.AllThings.Size() - LockedCount) + " things";
+			if (LockedCount > 0)
+				Footer += ", " + std::to_string(LockedCount) + " made by scripts";
+			if (!Level.Selection.empty())
+				Footer += ", " + std::to_string(Level.Selection.size()) + " selected";
+			Editor::TextFaint("%s", Footer.c_str());
 		}
 		ImGui::End();
 	}
@@ -2842,7 +3387,9 @@ namespace Columbus
 					ImGui::Text(ICON_INFO " Editing the last selected of %d things", (int)Level.Selection.size());
 					ImGui::PopStyleColor();
 				}
+				DrawThingTileProperties(World, Level, Thing);
 				ImGui::Spacing();
+				ImGui::BeginDisabled(Thing->bLocked);
 				// A typed prefab instance only saves its ALevelThing part (placement); its own fields are rebuilt
 				// from the prefab's template on load, so they are read-only here and edited on the prefab instead.
 				const Reflection::Struct* ThingType = Level.SelectedThing->GetTypeVirtual();
@@ -2909,6 +3456,7 @@ namespace Columbus
 						ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", CaptureError.c_str());
 					ImGui::PopID();
 				}
+				ImGui::EndDisabled();
 				if (SelectParent != nullptr)
 					Level.SetSelectedThing(SelectParent);
 			}
@@ -3115,6 +3663,20 @@ namespace Columbus
 			}
 
 			DrawLevelLightmapSettings(World, Level, *LevelDocument);
+			if (LevelDocument->TileLayers.empty())
+			{
+				ImGui::SeparatorText("World Tiles");
+				ImGui::BeginDisabled(IsPlaying(Level));
+				if (ImGui::Button(ICON_MAP " Add Tile Layers and Save"))
+				{
+					LevelDocument->TileLayers = GetDefaultWorldTileLayers();
+					if (SaveLevel(Level, World))
+						OpenTiles(Level, World);
+				}
+				ImGui::EndDisabled();
+				if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+					ImGui::SetTooltip("For a world too big for one level: new things are saved in tiles that load around the viewer.\nWhat the level has now stays in it.");
+			}
 		}
 		ImGui::End();
 	}
@@ -3526,6 +4088,7 @@ namespace Columbus
 		DrawLevelProperties(World, Editor, Level);
 		DrawAssetBrowser(World, Editor, camera);
 		DrawLogWindow(Editor);
+		DrawTilesWindow(World, Level);
 
 		EndLevelEdits(Level, World);
 		Editor.bViewportFocused = Level.bIsViewportFocused || Level.bIsOutlinerFocused;
@@ -3633,7 +4196,7 @@ namespace Columbus
 
 		HEditorAction Copy = MakeLevelAction(State, "Edit", "Copy", { { SDLK_C, ShortcutCtrl } }, CopySelectedThings);
 		Copy.Icon = ICON_COPY;
-		Copy.CanExecute = [State](HEditorState&, EngineWorld&) { return HasSavedSelection(*State); };
+		Copy.CanExecute = [State](HEditorState&, EngineWorld&) { return HasSavedSelection(*State, true); };
 		Actions.push_back(std::move(Copy));
 
 		HEditorAction Paste = MakeLevelAction(State, "Edit", "Paste", { { SDLK_V, ShortcutCtrl } }, PasteThings);
@@ -3643,7 +4206,7 @@ namespace Columbus
 
 		HEditorAction Duplicate = MakeLevelAction(State, "Edit", "Duplicate", { { SDLK_D, ShortcutCtrl } }, DuplicateSelectedThings);
 		Duplicate.Icon = ICON_LAYERS;
-		Duplicate.CanExecute = CanEditSelection;
+		Duplicate.CanExecute = [State](HEditorState&, EngineWorld&) { return HasSavedSelection(*State, true) && !IsLevelInteractionActive(); };
 		Actions.push_back(std::move(Duplicate));
 
 		HEditorAction MoveToFolder = MakeLevelAction(State, "Edit", "Move to New Folder", { { SDLK_G, ShortcutCtrl } }, MoveSelectionToNewFolder);
@@ -3786,6 +4349,7 @@ namespace Columbus
 			State->ValidateSelectedThing(World);
 			ApplyPlayInput(Editor, *State);
 			UpdateStandalone(*State);
+			UpdateTiles(Editor, *State, World);
 		};
 		Level.UpdateWorld      = [State](HEditorState& Editor, EngineWorld& World) { return UpdatePlayWorld(Editor, *State, World); };
 		Level.Render           = [State](HEditorState& Editor, EngineWorld&, VkSemaphore Wait) { return RenderPlayUI(Editor, *State, Wait); };
@@ -3808,6 +4372,7 @@ namespace Columbus
 		{
 			StopPlay(*State, World, false);
 			StopStandalone(*State);
+			CloseTiles(*State);
 			State->RenderTexture = nullptr;
 			State->DeferredContext.reset();
 			State->PathTracingContext.reset();

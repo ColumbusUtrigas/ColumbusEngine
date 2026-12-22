@@ -34,6 +34,9 @@ namespace Columbus
 		// Bullet's group and mask when added to a world; Bullet's defaults until set
 		HCollisionFilterBits Filter;
 		bool bHasFilter = false;
+
+		friend class PhysicsWorld;
+		btCollisionWorld* CollisionWorld = nullptr; // it is in, for its bounding box there
 	public:
 		btRigidBody* mRigidbody;
 	public:

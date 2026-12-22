@@ -176,11 +176,21 @@ void AInvisibleWall::OnUiPropertyChange()
 	CreatePhysicsState();
 }
 
+void AInvisibleWall::SetPhysicsEnabled(bool bInEnabled)
+{
+	const bool bChanged = bPhysicsEnabled != bInEnabled;
+	Super::SetPhysicsEnabled(bInEnabled);
+	if (bChanged && World != nullptr && World->AllThings.IsValid(StableId))
+	{
+		CreatePhysicsState();
+	}
+}
+
 void AInvisibleWall::CreatePhysicsState()
 {
 	DestroyPhysicsState();
 
-	if (!bEnabled || World == nullptr || World->Physics.mWorld == nullptr || CollisionShape.Type == ECollisionShape::None)
+	if (!bEnabled || !bPhysicsEnabled || World == nullptr || World->Physics.mWorld == nullptr || CollisionShape.Type == ECollisionShape::None)
 	{
 		return;
 	}
@@ -348,6 +358,32 @@ bool AConstraint::TryCreateConstraint()
 		bDisableCollisionBetweenBodies ? 1 : 0);
 
 	return true;
+}
+
+void AConstraint::DestroyConstraintsOf(EngineWorld& World, Rigidbody& Body)
+{
+	const btDiscreteDynamicsWorld& Bullet = *World.Physics.mWorld;
+	bool bHasAny = false;
+	for (int i = 0; i < Bullet.getNumConstraints(); i++)
+	{
+		const btTypedConstraint* Other = Bullet.getConstraint(i);
+		bHasAny |= &Other->getRigidBodyA() == Body.mRigidbody || &Other->getRigidBodyB() == Body.mRigidbody;
+	}
+	if (!bHasAny)
+	{
+		return;
+	}
+
+	for (AThing* Thing : World.AllThings)
+	{
+		AConstraint* Joint = Reflection::Cast<AConstraint>(Thing);
+		if (Joint != nullptr && Joint->Constraint != nullptr
+			&& (&Joint->Constraint->getRigidBodyA() == Body.mRigidbody || &Joint->Constraint->getRigidBodyB() == Body.mRigidbody))
+		{
+			Joint->DestroyConstraint();
+			Joint->bNeedsTicking = true; // tries again
+		}
+	}
 }
 
 void AConstraint::DestroyConstraint()

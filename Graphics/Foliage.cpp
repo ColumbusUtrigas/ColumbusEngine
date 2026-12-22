@@ -163,8 +163,20 @@ namespace Columbus
 		}
 
 		const u16* Heights = Map ? reinterpret_cast<const u16*>(Map->Heights.Bytes.data()) : nullptr;
-		World->SceneGPU->UpdateFoliageVolume(FoliageVolumeHandle, Map ? Map->Captured.GetMatrix() : TransGlobal.GetMatrix(),
+		Transform MapTransform = Map ? Map->Captured : TransGlobal;
+		if (Map != nullptr)
+		{
+			MapTransform.Position += HeightmapOffset;
+			MapTransform.Update();
+		}
+		World->SceneGPU->UpdateFoliageVolume(FoliageVolumeHandle, MapTransform.GetMatrix(),
 			std::move(GPULayers), Map, Heights, Map ? Map->Width : 0, Map ? Map->Height : 0, bReuploadHeights);
+	}
+
+	void AFoliageVolume::OnOffset(const Vector3& Offset)
+	{
+		Super::OnOffset(Offset);
+		HeightmapOffset += Offset;
 	}
 
 	iVector2 AFoliageVolume::GetHeightmapSize()
@@ -398,6 +410,8 @@ namespace Columbus
 		Heightmap.Width    = Done.Width;
 		Heightmap.Height   = Done.Height;
 		Heightmap.Captured = Done.Captured;
+		if (const AFoliageVolume* DoneVolume = World.FindThingByGuid<AFoliageVolume>(Done.VolumeGuid))
+			Heightmap.Captured.Position -= DoneVolume->HeightmapOffset;
 		Heightmap.Heights.Bytes.resize(Texels * sizeof(u16));
 
 		const float* Depths  = reinterpret_cast<const float*>(Bytes.data());
