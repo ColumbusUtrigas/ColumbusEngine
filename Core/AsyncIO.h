@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Core/Tasks.h"
 #include "Core/Types.h"
 
 #include <condition_variable>
@@ -18,6 +19,10 @@
 //   ...each frame...
 //   if (AsyncIO::Get().GetStatus(Request) == EIOStatus::Done)
 //       AsyncIO::Get().TakeBytes(Request, Bytes); // the request is gone after this
+//
+// or a task goes on with the bytes on a worker (Core/Tasks.h):
+//
+//   TaskSystem::Get().Launch("Decode", [Request] { ...TakeBytes... }, { AsyncIO::Get().GetTask(Request) });
 //
 // A request is kept until its bytes are taken or it is cancelled; Cancel also drops a finished or
 // failed one. Handles are never reused, so a stale handle is safe: its status is None. One thread
@@ -79,6 +84,10 @@ namespace Columbus
 		// alone, unless the request is Done.
 		bool TakeBytes(HIORequest Request, std::vector<u8>& Out);
 
+		// A task of TaskSystem::Get() that is done when the request is Done or Failed, for tasks to wait
+		// for. Cancelling the request cancels it, and so what waits for it.
+		HTask GetTask(HIORequest Request);
+
 		// Forgets the request: a queued one is never read, a read in progress is discarded.
 		void Cancel(HIORequest Request);
 
@@ -103,6 +112,7 @@ namespace Columbus
 			std::vector<u8> Bytes;
 			std::string     Error;
 			u64             CompletionIndex = 0;
+			HTask           Task; // GetTask's event
 		};
 
 		void Run();

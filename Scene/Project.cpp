@@ -1,4 +1,5 @@
 #include "Project.h"
+#include <Profiling/Profiling.h>
 #include "Core/Core.h"
 #include "Graphics/World.h"
 
@@ -65,6 +66,7 @@ namespace Columbus
 
 	EngineProject* EngineProject::LoadProject(std::string Path)
 	{
+		PROFILE_SCOPE("Load project", Loading);
 		EngineProject* Project = new EngineProject();
 
 		if (Path.empty())

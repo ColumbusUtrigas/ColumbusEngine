@@ -224,6 +224,7 @@ namespace Columbus
 
 	void StreamingSystem::Update()
 	{
+		PROFILE_SCOPE("Texture streaming", Streaming);
 		if (LastUpdateFrame == GFrameNumber)
 			return;
 		LastUpdateFrame = GFrameNumber;
@@ -261,6 +262,7 @@ namespace Columbus
 	// that upload batch is done the values are in it.
 	void StreamingSystem::ReadFeedback()
 	{
+		PROFILE_SCOPE("Read feedback", Streaming);
 		const bool bWindowEnds = UpdateCount % (u64)std::max(1, CVar_TextureFeedbackWindow.GetValue()) == 0;
 		const int  Bias = CVar_TextureFeedbackBias.GetValue();
 
@@ -356,6 +358,7 @@ namespace Columbus
 
 	void StreamingSystem::UpdateTargets()
 	{
+		PROFILE_SCOPE("Update targets", Streaming);
 		const bool bFeedback = CVar_TextureFeedback.GetValue();
 		if (bFeedback && (UpdateCount % 8 == 1 || MaterialTextures.empty()))
 			UpdateMaterialTextures();
@@ -475,6 +478,7 @@ namespace Columbus
 
 	void StreamingSystem::UploadReadMips(u64 UploadBudget, u64 Budget, bool bHardCap, u64 FillLimit)
 	{
+		PROFILE_SCOPE("Upload mips", Streaming);
 		std::vector<HStreamedTextureState*> Ready;
 		for (HStreamedTextureState* State : Textures)
 		{
@@ -548,6 +552,7 @@ namespace Columbus
 
 	void StreamingSystem::DropMips(u64 DropBudget, u64 Budget, bool bHardCap)
 	{
+		PROFILE_SCOPE("Drop mips", Streaming);
 		if (ResidentBytes <= Budget)
 			return; // under budget nothing is dropped: unwanted detail stays as a cache
 
@@ -608,6 +613,7 @@ namespace Columbus
 
 	void StreamingSystem::RequestReads(u64 Budget, bool bHardCap, u64 FillLimit)
 	{
+		PROFILE_SCOPE("Request reads", Streaming);
 		const u32 MaxReads     = (u32)std::max(1, CVar_TextureMaxReads.GetValue());
 		const u32 MaxFillReads = std::max(1u, MaxReads / 4); // so fill never fills the IO queue
 
@@ -808,6 +814,7 @@ namespace Columbus
 		}
 
 		SetProfilingMemory(MemoryCounter_StreamingTexturePool, Stats.ResidentBytes);
+		PROFILE_PLOT("Streamed textures MB", Stats.ResidentBytes / 1048576.0);
 		SetProfilingMemory(MemoryCounter_StreamingTextureBudget, Stats.BudgetBytes);
 		SetProfilingMemory(MemoryCounter_StreamingTextureOver, Stats.OverBudgetBytes);
 		SetProfilingMemory(MemoryCounter_StreamingTextureDesired, Stats.DesiredBytes);

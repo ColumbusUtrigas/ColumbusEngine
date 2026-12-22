@@ -1,4 +1,5 @@
 #include "Mesh.h"
+#include "Profiling/Profiling.h"
 #include <Lib/meshoptimizer/meshoptimizer.h>
 
 #include <algorithm>
@@ -298,6 +299,7 @@ namespace Columbus
 	// normals and UVs too, so shading and texturing hold; its seams are found by position.
 	void BuildMeshClusters(MeshPrimitive& Primitive, const MeshImportSettings& Settings)
 	{
+		PROFILE_SCOPE("Build clusters and LODs", Loading);
 		const CPUMeshResource& Mesh = Primitive.CPU;
 		MeshClusterData& Out = Primitive.Clusters;
 		Out = {};

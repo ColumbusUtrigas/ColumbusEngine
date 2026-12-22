@@ -40,22 +40,34 @@ namespace Columbus
 
 	void CommandBufferVulkan::End()
 	{
+		// A marker may go on in the next command buffer; its scope can't
+		while (!TraceScopes.empty())
+			Trace->EndScope(*this);
+
 		VK_CHECK(vkEndCommandBuffer(_CmdBuf));
 	}
 
-	void CommandBufferVulkan::BeginDebugMarker(const char* Name)
+	void CommandBufferVulkan::BeginDebugMarker(const char* Name, EProfileColour Colour)
 	{
 		if (IsVulkanDebugEnabled())
 		{
 			VkDebugUtilsLabelEXT label{};
 			label.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
 			label.pLabelName = Name;
+			label.color[0] = (((u32)Colour >> 16) & 0xFF) / 255.0f;
+			label.color[1] = (((u32)Colour >> 8) & 0xFF) / 255.0f;
+			label.color[2] = ((u32)Colour & 0xFF) / 255.0f;
+			label.color[3] = 1.0f;
 			_Functions.vkCmdBeginDebugUtilsLabel(_CmdBuf, &label);
 		}
+		if (Trace != nullptr)
+			Trace->BeginScope(*this, Name, Colour);
 	}
 
 	void CommandBufferVulkan::EndDebugMarker()
 	{
+		if (!TraceScopes.empty())
+			Trace->EndScope(*this);
 		if (IsVulkanDebugEnabled())
 		{
 			_Functions.vkCmdEndDebugUtilsLabel(_CmdBuf);

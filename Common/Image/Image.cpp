@@ -1,4 +1,5 @@
 #include <Common/Image/Image.h>
+#include "Profiling/Profiling.h"
 #include <Math/MathUtil.h>
 #include <Math/Vector4.h>
 #include <cstdlib>
@@ -951,6 +952,7 @@ namespace Columbus
 
 		bool CompressImageBcEnc(const Image& Img, Image& DstImage, CompressionParams Params)
 		{
+			PROFILE_SCOPE("Compress texture", Loading);
 			TextureFormatInfo SourceFormatInfo = TextureFormatGetInfo(Img.Format);
 			TextureFormatInfo TargetFormatInfo = TextureFormatGetInfo(Params.Format);
 

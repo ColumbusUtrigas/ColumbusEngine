@@ -1,10 +1,19 @@
 #include <Profiling/Profiling.h>
 #include <Math/MathUtil.h>
+#include <Core/Platform.h>
+#include <System/Log.h>
 
 #include <string.h>
 #include <vector>
 #include <unordered_map>
 #include <string_view>
+#include <string>
+#include <chrono>
+#include <thread>
+
+#ifdef PLATFORM_WINDOWS
+	#include <windows.h>
+#endif
 
 namespace Columbus
 {
@@ -98,7 +107,37 @@ namespace Columbus
 		if (Marker.bThreaded)
 			Marker.Latest.store(Milliseconds, std::memory_order_relaxed);
 		else
-			Marker.Time += Milliseconds;
+			AddProfilingTime(Marker, Milliseconds);
+	}
+
+	void SetProfilingThreadName(const char* Name, int Group)
+	{
+#ifdef PLATFORM_WINDOWS
+		SetThreadDescription(GetCurrentThread(), std::wstring(Name, Name + strlen(Name)).c_str());
+#endif
+#ifdef TRACY_ENABLE
+		tracy::SetThreadNameWithHint(Name, Group);
+#endif
+	}
+
+	bool IsProfilerConnected()
+	{
+#ifdef TRACY_ENABLE
+		return TracyIsConnected;
+#else
+		return false;
+#endif
+	}
+
+	void WaitForProfiler()
+	{
+#ifdef TRACY_ENABLE
+		Log::Initialization("Waiting for tracy-profiler to connect...");
+		while (!IsProfilerConnected())
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+#else
+		Log::Warning("Built without Tracy (COLUMBUS_TRACY)");
+#endif
 	}
 
 	void ResetProfiling()
@@ -111,8 +150,7 @@ namespace Columbus
 				Counter->LastTime = Counter->Time = Counter->Latest.load(std::memory_order_relaxed);
 				continue;
 			}
-			Counter->LastTime = Counter->Time;
-			Counter->Time = 0.0;
+			Counter->LastTime = Counter->Time.exchange(0.0, std::memory_order_relaxed);
 		}
 
 		for (ProfileCounterGPU* Counter : GetCounterList<ProfileCounterGPU>())
@@ -151,6 +189,11 @@ namespace Columbus
 			Counter.Latest.store(Milliseconds, std::memory_order_relaxed);
 		else
 			Counter.Time = Milliseconds;
+	}
+
+	void AddProfilingTime(ProfileCounterCPU& Counter, double Milliseconds)
+	{
+		Counter.Time.fetch_add(Milliseconds, std::memory_order_relaxed);
 	}
 
 	void AddProfilingCount(ProfileCounterCounting& Counter, u64 Count)

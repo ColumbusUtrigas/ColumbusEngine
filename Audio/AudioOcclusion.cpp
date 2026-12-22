@@ -85,7 +85,7 @@ namespace Columbus
 
 	void AudioOcclusion::Update(EngineWorld& World, const Vector3& Listener, float DeltaTime)
 	{
-		PROFILE_CPU(CpuCounter_Audio_Occlusion);
+		PROFILE_CPU(CpuCounter_Audio_Occlusion, Audio);
 		World.Audio.GetOcclusionVoices(Voices);
 		SetProfilingCount(CountCounter_Audio_OccludedSounds, Voices.size());
 		DebugSounds.clear();

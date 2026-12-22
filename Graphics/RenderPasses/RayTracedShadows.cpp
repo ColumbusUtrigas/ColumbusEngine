@@ -646,7 +646,7 @@ namespace Columbus
 			return;
 		}
 
-		RENDER_GRAPH_SCOPED_MARKER(Graph, "Raytraced Shadows Denoise");
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "Raytraced Shadows Denoise", Shadows);
 
 		const iVector2 RenderSize      = Lights.Data[0].TileParams.Constants.Value.BufferDimensions;
 		const iVector2 PrepareGroups   = GetDenoiserGroups(RenderSize).Prepare;
@@ -732,7 +732,7 @@ namespace Columbus
 
 		// Filter
 		{
-			RENDER_GRAPH_SCOPED_MARKER(Graph, "Raytraced Shadows Denoise Filter");
+			RENDER_GRAPH_SCOPED_MARKER(Graph, "Raytraced Shadows Denoise Filter", Shadows);
 
 			for (int i = 0; i < 3; i++)
 			{
@@ -852,7 +852,7 @@ namespace Columbus
 
 	void RayTracedShadowsPass(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext)
 	{
-		RENDER_GRAPH_SCOPED_MARKER(Graph, "RayTracedShadows");
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "RayTracedShadows", Shadows);
 
 		TextureDesc2 Desc {
 			.Usage = TextureUsage::Storage,

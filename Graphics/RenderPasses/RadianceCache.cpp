@@ -225,7 +225,8 @@ namespace Columbus::RadianceCache
 
 	void Prepare(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& Context)
 	{
-		PROFILE_CPU(CpuCounterRadianceCache);
+		PROFILE_CPU(CpuCounterRadianceCache, GI);
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "Radiance cache", GI);
 		State& Cache = Context.RadianceCache;
 		RadianceCacheData& Frame = Textures.RadianceCache;
 		Frame.DataBuffer = Graph.CreateBuffer(BufferDesc(16, BufferType::UAV), "Baked lighting fallback");

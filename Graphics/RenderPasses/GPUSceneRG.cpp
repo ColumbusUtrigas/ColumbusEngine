@@ -1,4 +1,6 @@
 #include "Core/CVar.h"
+#include "Core/Tasks.h"
+#include "Profiling/Profiling.h"
 #include "Graphics/StreamingSystem.h"
 #include "RenderPasses.h"
 #include "Graphics/ShaderCache.h"
@@ -128,6 +130,7 @@ namespace Columbus
 
 	static void DeformMeshesRG(RenderGraph& Graph)
 	{
+		PROFILE_SCOPE("Deform meshes", Geometry);
 		bool bNeedsPass = false;
 		for (u32 i = 0; i < Graph.Scene->Meshes.Size(); i++)
 		{
@@ -300,6 +303,7 @@ namespace Columbus
 	// material are left out.
 	static void GatherVisibleDecals(const GPUScene& Scene, const GPUResources& Resources, const RenderView& View, std::vector<GPUDecalCompact>& Out)
 	{
+		PROFILE_SCOPE("Gather visible decals", Shading);
 		Out.clear();
 		const u32 Count = (u32)Scene.Decals.Size();
 		if (Count == 0)
@@ -344,6 +348,8 @@ namespace Columbus
 
 	void UploadGPUSceneRG(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext)
 	{
+		PROFILE_SCOPE("Upload scene", Geometry);
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, Geometry);
 		// shared textures and materials changed since the last upload; the ring flush below sends them
 		GPUResources& Resources = *Graph.Device->Resources;
 		Resources.Flush();
@@ -381,6 +387,7 @@ namespace Columbus
 		// Lights
 		if (Graph.Scene->Lights.Size() > 0)
 		{
+			PROFILE_SCOPE("Write lights", Shading);
 			u32 NumLights = (u32)Graph.Scene->Lights.Size();
 			void* Ptr = Graph.Device->Uploads.MapBuffer(Graph.Scene->LightsBuffer, 0, NumLights * sizeof(GPULightCompact));
 
@@ -393,6 +400,8 @@ namespace Columbus
 		// Meshes
 		if (Graph.Scene->Meshes.Size() > 0)
 		{
+			PROFILE_SCOPE("Upload mesh records", Geometry);
+			PROFILE_TEXT("%u meshes", (u32)Graph.Scene->Meshes.Size());
 			const u32 NumMeshes = (u32)Graph.Scene->Meshes.Size();
 			const u32 NumMeshInstances = (u32)Graph.Scene->MeshInstances.Size();
 			std::vector<u32> SkinMatrixOffsets(NumMeshInstances, (u32)-1);
@@ -463,53 +472,57 @@ namespace Columbus
 				}
 			}
 
-			void* Ptr = Graph.Device->Uploads.MapBuffer(Graph.Scene->MeshesBuffer, 0, NumMeshes * sizeof(GPUSceneMeshCompact));
+			// The place in the uploads is taken here; the workers fill it, each its own records
+			GPUSceneMeshCompact* Records = (GPUSceneMeshCompact*)Graph.Device->Uploads.MapBuffer(Graph.Scene->MeshesBuffer, 0, NumMeshes * sizeof(GPUSceneMeshCompact));
 
-			for (u32 i = 0; i < NumMeshes; i++)
+			TaskSystem::Get().ParallelFor("Write mesh records", NumMeshes, 512, [&](u32 Begin, u32 End)
 			{
-				GPUSceneMesh& Mesh = Graph.Scene->Meshes[i];
-				GPUSceneMeshInstance* Instance = Graph.Scene->MeshInstances.Get(Mesh.Instance);
-				assert(Instance != nullptr);
+				for (u32 i = Begin; i < End; i++)
+				{
+					GPUSceneMesh& Mesh = Graph.Scene->Meshes[i];
+					GPUSceneMeshInstance* Instance = Graph.Scene->MeshInstances.Get(Mesh.Instance);
+					assert(Instance != nullptr);
 
-				Matrix NormalMatrix = Mesh.Transform.GetInverted().GetTransposed();
-				const bool bHasUploadedSkinning =
-					Mesh.MeshResource->BoneIndices != 0 &&
-					Mesh.MeshResource->BoneWeights != 0 &&
-					Instance->SkinMatricesAddress != 0 &&
-					Instance->SkinMatrixCount > 0;
-				const bool bHasUploadedMorphing =
-					Mesh.MeshResource->MorphDeltas != 0 &&
-					Mesh.MeshResource->MorphTargetCount > 0 &&
-					Instance->MorphWeightsAddress != 0 &&
-					Instance->MorphWeightCount > 0;
-				if (bHasUploadedMorphing)
-					assert(Instance->MorphWeightCount == Mesh.MeshResource->MorphTargetCount);
+					Matrix NormalMatrix = Mesh.Transform.GetInverted().GetTransposed();
+					const bool bHasUploadedSkinning =
+						Mesh.MeshResource->BoneIndices != 0 &&
+						Mesh.MeshResource->BoneWeights != 0 &&
+						Instance->SkinMatricesAddress != 0 &&
+						Instance->SkinMatrixCount > 0;
+					const bool bHasUploadedMorphing =
+						Mesh.MeshResource->MorphDeltas != 0 &&
+						Mesh.MeshResource->MorphTargetCount > 0 &&
+						Instance->MorphWeightsAddress != 0 &&
+						Instance->MorphWeightCount > 0;
+					if (bHasUploadedMorphing)
+						assert(Instance->MorphWeightCount == Mesh.MeshResource->MorphTargetCount);
 
-				const GPUMeshDeform* Deform = Mesh.Deform;
-				const bool bUseDeform =
-					(bHasUploadedSkinning || bHasUploadedMorphing) &&
-					Deform != nullptr &&
-					Deform->Header != 0;
-				if (bUseDeform)
-					AddProfilingCount(CountingCounter_GPUScene_DeformableMeshes, 1);
-				if (bUseDeform && bHasUploadedMorphing)
-					AddProfilingCount(CountingCounter_GPUScene_MorphVertices, (u64)Deform->VertexCount * Instance->MorphWeightCount);
+					const GPUMeshDeform* Deform = Mesh.Deform;
+					const bool bUseDeform =
+						(bHasUploadedSkinning || bHasUploadedMorphing) &&
+						Deform != nullptr &&
+						Deform->Header != 0;
+					if (bUseDeform)
+						AddProfilingCount(CountingCounter_GPUScene_DeformableMeshes, 1);
+					if (bUseDeform && bHasUploadedMorphing)
+						AddProfilingCount(CountingCounter_GPUScene_MorphVertices, (u64)Deform->VertexCount * Instance->MorphWeightCount);
 
-				GPUSceneMeshCompact Compact{
-					.Transform = Mesh.Transform,
-					.PrevTransform = Mesh.PrevTransform,
-					.NormalMatrix = NormalMatrix,
-					.GeometryAddress = bUseDeform ? Deform->Header : Mesh.MeshResource->Geometry, // a deformed instance: its own header
-					.MaterialId = Resources.Slot(Mesh.MaterialId),
-					.LightmapId = Graph.Scene->GetLightmapTextureIndex(Mesh.LightmapId), // bindless atlas texture
-					.Flags = (Mesh.MotionHistoryValid ? 1u : 0u) | (bUseDeform ? 2u : 0u) | (Mesh.CastShadows ? 4u : 0u) | (Mesh.VisibleInMainView ? 0u : 8u) | ((Mesh.DecalLayers & 0xFFu) << 8),
-					.LightmapAtlasSize = (u32)Mesh.LightmapAtlasSize,
-					.LightmapScaleOffset = Mesh.LightmapScaleOffset,
-				};
+					GPUSceneMeshCompact Compact{
+						.Transform = Mesh.Transform,
+						.PrevTransform = Mesh.PrevTransform,
+						.NormalMatrix = NormalMatrix,
+						.GeometryAddress = bUseDeform ? Deform->Header : Mesh.MeshResource->Geometry, // a deformed instance: its own header
+						.MaterialId = Resources.Slot(Mesh.MaterialId),
+						.LightmapId = Graph.Scene->GetLightmapTextureIndex(Mesh.LightmapId), // bindless atlas texture
+						.Flags = (Mesh.MotionHistoryValid ? 1u : 0u) | (bUseDeform ? 2u : 0u) | (Mesh.CastShadows ? 4u : 0u) | (Mesh.VisibleInMainView ? 0u : 8u) | ((Mesh.DecalLayers & 0xFFu) << 8),
+						.LightmapAtlasSize = (u32)Mesh.LightmapAtlasSize,
+						.LightmapScaleOffset = Mesh.LightmapScaleOffset,
+					};
 
-				((GPUSceneMeshCompact*)Ptr)[i] = Compact;
-				Mesh.UploadedThisFrame = true;
-			}
+					Records[i] = Compact; // whole and in order: this memory is slow to read back
+					Mesh.UploadedThisFrame = true;
+				}
+			}, EProfileColour::Geometry);
 		}
 
 		// Decals: the visible ones, read by the tile prepare pass and every pass that applies them
@@ -520,6 +533,7 @@ namespace Columbus
 
 		// Particles
 		{
+			PROFILE_SCOPE("Write particles", Simulation);
 			u32 NumEmitters = (u32)Graph.Scene->Particles.Size();
 			for (u32 i = 0; i < NumEmitters; i++)
 			{
@@ -563,22 +577,26 @@ namespace Columbus
 
 			// TLAS
 			{
+				PROFILE_SCOPE("Upload instances", Geometry);
 				AccelerationStructureDesc& Desc = Context.Scene->TLAS->GetDescMut();
-				Desc.Instances.clear();
+				Desc.Instances.resize(Context.Scene->Meshes.Size());
 
-				for (int i = 0; i < (int)Context.Scene->Meshes.Size(); i++)
+				TaskSystem::Get().ParallelFor("Gather instances", (u32)Desc.Instances.size(), 1024, [&](u32 Begin, u32 End)
 				{
-					const GPUSceneMesh& Mesh = Context.Scene->Meshes.Data()[i];
+					for (u32 i = Begin; i < End; i++)
+					{
+						GPUSceneMesh& Mesh = Context.Scene->Meshes[i];
 
-					AccelerationStructureInstance& Instance = Desc.Instances.emplace_back();
-					Instance.Blas = MeshNeedsDeform(*Context.Scene, Context.Scene->Meshes[i]) ? Context.Device->BLASes->Get(Mesh.Deform->BLAS) : nullptr;
-					if (Instance.Blas == nullptr)
-						Instance.Blas = Context.Device->BLASes->Get(Mesh.MeshResource->BLAS);
-					Instance.Transform = Mesh.Transform;
+						AccelerationStructureInstance& Instance = Desc.Instances[i];
+						Instance.Blas = MeshNeedsDeform(*Context.Scene, Mesh) ? Context.Device->BLASes->Get(Mesh.Deform->BLAS) : nullptr;
+						if (Instance.Blas == nullptr)
+							Instance.Blas = Context.Device->BLASes->Get(Mesh.MeshResource->BLAS);
+						Instance.Transform = Mesh.Transform;
 
-					Instance.AlphaTested = Context.Scene->GetShadingMode(Mesh) == MaterialShadingMode::Masked;
-					Instance.Mask        = (Mesh.CastShadows ? RTInstanceMaskShadowCaster : u8(0)) | (Mesh.VisibleInMainView ? RTInstanceMaskVisible : u8(0));
-				}
+						Instance.AlphaTested = Context.Scene->GetShadingMode(Mesh) == MaterialShadingMode::Masked;
+						Instance.Mask        = (Mesh.CastShadows ? RTInstanceMaskShadowCaster : u8(0)) | (Mesh.VisibleInMainView ? RTInstanceMaskVisible : u8(0));
+					}
+				}, EProfileColour::Geometry);
 
 				Context.Device->UpdateAccelerationStructureBuffer(Context.Scene->TLAS, (u32)Context.Scene->Meshes.Size());
 				Context.CommandBuffer->BuildAccelerationStructure(Context.Scene->TLAS, (u32)Context.Scene->Meshes.Size());

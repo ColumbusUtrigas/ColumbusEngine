@@ -1,4 +1,5 @@
 #include "GPUScene.h"
+#include "Profiling/Profiling.h"
 #include "Graphics/StreamingSystem.h"
 #include "GPUResources.h"
 #include "BLASSystem.h"
@@ -396,6 +397,7 @@ namespace Columbus
 
 	void GPUScene::Update()
 	{
+		PROFILE_SCOPE("Update scene", Geometry);
 		// Shadow casters depend on the materials' shading and alpha, which change through
 		// GPUResources::UpdateMaterial: the shared table is small, hash it.
 		size_t MaterialHash = 0;
@@ -546,7 +548,7 @@ namespace Columbus
 
 	void GPUScene::UpdateShadowCaster(HStableMeshId Id, bool Removed)
 	{
-		PROFILE_CPU(CpuCounterShadowInteractions);
+		PROFILE_CPU(CpuCounterShadowInteractions, Shadows);
 
 		const u64 Key = (u64(Id.generation) << 32) | Id.index;
 		const auto* Mesh = Removed ? nullptr : Meshes.Get(Id);
@@ -595,7 +597,7 @@ namespace Columbus
 
 	void GPUScene::RebuildShadowCasters(GPULight& Light)
 	{
-		PROFILE_CPU(CpuCounterShadowInteractions);
+		PROFILE_CPU(CpuCounterShadowInteractions, Shadows);
 
 		Light.ShadowCasters.clear();
 		Light.ShadowCasterCounts.fill(0);
@@ -635,6 +637,7 @@ namespace Columbus
 
 	HStableMeshInstanceId GPUScene::AddMeshInstance(Mesh2& MeshAsset, const GPUSceneMeshInstanceState& State)
 	{
+		PROFILE_SCOPE("Add mesh instance", Geometry);
 		assert(State.Materials.size() == MeshAsset.Primitives.size());
 		assert(State.MorphWeights.size() == MeshAsset.Morphs.size());
 
@@ -805,6 +808,7 @@ namespace Columbus
 
 	void GPUScene::SavePreviousMeshTransforms()
 	{
+		PROFILE_SCOPE("Save previous transforms", Geometry);
 		for (u32 i = 0; i < (u32)Meshes.Size(); i++)
 		{
 			Meshes[i].PrevTransform      = Meshes[i].Transform;

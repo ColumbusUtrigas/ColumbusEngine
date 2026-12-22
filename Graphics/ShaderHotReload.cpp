@@ -1,4 +1,5 @@
 #include <Graphics/ShaderHotReload.h>
+#include "Profiling/Profiling.h"
 
 #include <Core/CVar.h>
 #include <Graphics/ShaderCache.h>
@@ -106,6 +107,7 @@ namespace Columbus
 				return true;
 			}
 
+			PROFILE_SCOPE("Compile shaders", Stall);
 			const std::string Command = "\"" COLUMBUS_CMAKE_COMMAND "\" --build \"" + BuildDir.string() + "\" --target Shaders --config " COLUMBUS_CMAKE_BUILD_CONFIG;
 			const int Result = RunCommandAndLogOutput(Command);
 			if (Result != 0)
@@ -117,6 +119,13 @@ namespace Columbus
 			GShaderReloadGeneration++;
 			Log::Message("[ShaderHotReload] Shader build succeeded; reload generation is now %llu", (unsigned long long)GShaderReloadGeneration);
 			return false;
+		}
+
+		CompiledShaderData LoadShaderFile(const char* Path)
+		{
+			PROFILE_SCOPE("Load shader file", Stall);
+			PROFILE_TEXT("%s", Path);
+			return LoadCompiledShaderData(Path);
 		}
 
 		bool GetShaderFileWriteTime(const char* Path, std::filesystem::file_time_type& OutWriteTime)
@@ -156,7 +165,7 @@ namespace Columbus
 
 		if (!bLoadedBytecode)
 		{
-			PackedBytecode = LoadCompiledShaderData(Path);
+			PackedBytecode = LoadShaderFile(Path);
 			bLoadedBytecode = true;
 			State.bHasLastWriteTime = GetShaderFileWriteTime(Path, State.LastWriteTime);
 			State.SeenReloadGeneration = GShaderReloadGeneration;
@@ -177,7 +186,7 @@ namespace Columbus
 		if (!bTimestampChanged && !bGenerationChanged)
 			return false;
 
-		PackedBytecode = LoadCompiledShaderData(Path);
+		PackedBytecode = LoadShaderFile(Path);
 		State.LastWriteTime = CurrentWriteTime;
 		State.bHasLastWriteTime = bHasCurrentWriteTime;
 		State.SeenReloadGeneration = GShaderReloadGeneration;

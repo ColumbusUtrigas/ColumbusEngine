@@ -3,6 +3,7 @@
 #include "AccelerationStructureVulkan.h"
 #include "Graphics/Core/AccelerationStructure.h"
 #include "Profiling/Profiling.h"
+#include "Core/Tasks.h"
 
 #include <algorithm>
 
@@ -41,32 +42,27 @@ namespace Columbus
 		return result;
 	}
 
-	static std::vector<VkAccelerationStructureInstanceKHR> FillInstancesTLAS(const AccelerationStructureDesc& Desc)
+	static VkAccelerationStructureInstanceKHR MakeInstanceTLAS(const AccelerationStructureInstance& Instance, u32 Index)
 	{
-		std::vector<VkAccelerationStructureInstanceKHR> instances(Desc.Instances.size());
+		VkAccelerationStructureInstanceKHR Result{};
+		*((Columbus::Vector4*)Result.transform.matrix[0]) = Instance.Transform.GetRow(0);
+		*((Columbus::Vector4*)Result.transform.matrix[1]) = Instance.Transform.GetRow(1);
+		*((Columbus::Vector4*)Result.transform.matrix[2]) = Instance.Transform.GetRow(2);
 
-		for (int i = 0; i < Desc.Instances.size(); i++)
-		{
-			VkTransformMatrixKHR transformMatrix;
-			*((Columbus::Vector4*)transformMatrix.matrix[0]) = Desc.Instances[i].Transform.GetRow(0);
-			*((Columbus::Vector4*)transformMatrix.matrix[1]) = Desc.Instances[i].Transform.GetRow(1);
-			*((Columbus::Vector4*)transformMatrix.matrix[2]) = Desc.Instances[i].Transform.GetRow(2);
-
-			instances[i].transform = transformMatrix;
-			instances[i].instanceCustomIndex = i; // TODO
-			instances[i].mask = Desc.Instances[i].Mask;
-			instances[i].instanceShaderBindingTableRecordOffset = 0;
-			instances[i].flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
-				(Desc.Instances[i].AlphaTested ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
-			instances[i].accelerationStructureReference = Desc.Instances[i].Blas == nullptr ? 0 : static_cast<AccelerationStructureVulkan*>(Desc.Instances[i].Blas)->_DeviceAddress; // TODO
-		}
-
-		return instances;
+		Result.instanceCustomIndex = Index; // TODO
+		Result.mask = Instance.Mask;
+		Result.instanceShaderBindingTableRecordOffset = 0;
+		Result.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
+			(Instance.AlphaTested ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR : VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR);
+		Result.accelerationStructureReference = Instance.Blas == nullptr ? 0 : static_cast<AccelerationStructureVulkan*>(Instance.Blas)->_DeviceAddress; // TODO
+		return Result;
 	}
 
 	static VkAccelerationStructureGeometryInstancesDataKHR PrepareInstancesTLAS(const AccelerationStructureDesc& Desc, DeviceVulkan* Device, Buffer*& InstancesBuffer)
 	{
-		std::vector<VkAccelerationStructureInstanceKHR> instances = FillInstancesTLAS(Desc);
+		std::vector<VkAccelerationStructureInstanceKHR> instances(Desc.Instances.size());
+		for (size_t i = 0; i < instances.size(); i++)
+			instances[i] = MakeInstanceTLAS(Desc.Instances[i], (u32)i);
 
 		BufferDesc InstancesDesc(instances.size() * sizeof(VkAccelerationStructureInstanceKHR), BufferType::AccelerationStructureInput);
 		InstancesDesc.Alignment = TransformAlignment;
@@ -272,10 +268,18 @@ namespace Columbus
 
 		assert(AS->GetDesc().Type == AccelerationStructureType::TLAS);
 
-		std::vector<VkAccelerationStructureInstanceKHR> instances = FillInstancesTLAS(AS->GetDesc());
+		const std::vector<AccelerationStructureInstance>& Instances = AS->GetDesc().Instances;
+		COLUMBUS_ASSERT(NumPrimitives <= Instances.size());
+		if (NumPrimitives == 0)
+			return;
 
-		COLUMBUS_ASSERT(NumPrimitives <= instances.size());
-		Uploads.UploadBuffer(vkas->_InstancesBuffer, 0, instances.data(), sizeof(VkAccelerationStructureInstanceKHR) * NumPrimitives);
+		// Each made on the stack and stored whole: its bitfields would read this memory back, which is slow
+		auto* Records = (VkAccelerationStructureInstanceKHR*)Uploads.MapBuffer(vkas->_InstancesBuffer, 0, sizeof(VkAccelerationStructureInstanceKHR) * NumPrimitives);
+		TaskSystem::Get().ParallelFor("Write instances", NumPrimitives, 1024, [&](u32 Begin, u32 End)
+		{
+			for (u32 i = Begin; i < End; i++)
+				Records[i] = MakeInstanceTLAS(Instances[i], i);
+		}, EProfileColour::Geometry);
 	}
 
 	void CommandBufferVulkan::BuildAccelerationStructure(AccelerationStructure* AS, u32 NumPrimitives, AccelerationStructureBuildMode Mode)

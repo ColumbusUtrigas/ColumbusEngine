@@ -416,6 +416,7 @@ namespace Columbus
 
 	void RenderApplyIrradianceProbes(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& DeferredContext)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, GI);
 		const IrradianceVolumes::Prepared& PreparedVolumes = DeferredContext.BakedLighting.IrradianceVolumes;
 
 		iVector2 Size = View.RenderSize;

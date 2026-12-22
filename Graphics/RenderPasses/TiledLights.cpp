@@ -103,7 +103,8 @@ namespace Columbus
 
 	void PrepareTiledLights(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext)
 	{
-		PROFILE_CPU(CpuCounterPrepareTiledLights);
+		PROFILE_CPU(CpuCounterPrepareTiledLights, Shading);
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "Tiled lights", Shading);
 		DeferredContext.LightTiles = -1;
 		DeferredContext.DecalTiles = -1;
 

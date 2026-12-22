@@ -513,6 +513,7 @@ namespace Columbus
 	// After the decal tiles (PrepareTiledLights): decals change the reflection lobe
 	void RenderThinGBuffer(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, const DeferredRenderContext& DeferredContext)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, Geometry);
 		ThinGBufferShader::Parameters Params;
 		Params.VisBuffer = Textures.VisBuffer;
 		Params.Decals     = Graph.Scene->DecalsBuffers;
@@ -616,6 +617,7 @@ namespace Columbus
 
 	void RenderGBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, const ClusterCullingRG& Culling)
 	{
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "Visibility buffer", Geometry);
 		RenderVisibilityBufferPass(Graph, View, Textures, Culling, false);
 		CullClustersPhaseTwo(Graph, Culling, Textures.GBufferDS);
 		RenderVisibilityBufferPass(Graph, View, Textures, Culling, true);
@@ -718,6 +720,7 @@ namespace Columbus
 
 	RenderGraphTextureRef RenderShadingPass(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext)
 	{
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "Shading", Shading);
 		static constexpr uint32_t MaxShadowTextures = RTShadowMaskDescriptorCount;
 
 		TextureDesc2 Desc {
@@ -962,6 +965,7 @@ namespace Columbus
 
 	RenderGraphTextureRef RenderDeferred(RenderGraph& Graph, RenderView& View, DeferredRenderContext& DeferredContext)
 	{
+		PROFILE_SCOPE("Set up passes", Frame);
 		if (Graph.Scene->ResetHistory)
 		{
 			DeferredContext.History.RTGI_History.Valid    = false;

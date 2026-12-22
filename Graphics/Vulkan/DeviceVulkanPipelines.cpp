@@ -1,4 +1,5 @@
 #include "Core/Core.h"
+#include "Profiling/Profiling.h"
 #include "DeviceVulkan.h"
 #include "PipelinesVulkan.h"
 #include "Counters.h"
@@ -40,6 +41,8 @@ namespace Columbus
 
 	ComputePipeline* DeviceVulkan::CreateComputePipeline(const ComputePipelineDesc &Desc)
 	{
+		PROFILE_SCOPE("Create compute pipeline", Stall);
+		PROFILE_TEXT("%s", Desc.Name.c_str());
 		auto result = new ComputePipelineVulkan(Desc);
 
 		result->layout = _CreatePipelineLayout(*Desc.Shader.Reflection, result->SetLayouts);
@@ -73,6 +76,8 @@ namespace Columbus
 
 	GraphicsPipeline* DeviceVulkan::CreateGraphicsPipeline(const GraphicsPipelineDesc& Desc, VkRenderPass RenderPass)
 	{
+		PROFILE_SCOPE("Create graphics pipeline", Stall);
+		PROFILE_TEXT("%s", Desc.Name.c_str());
 		auto pipeline = new GraphicsPipelineVulkan(Desc);
 
 		fixed_vector<VkVertexInputBindingDescription, 16> inputBindings;
@@ -290,6 +295,8 @@ namespace Columbus
 
 	RayTracingPipeline* DeviceVulkan::CreateRayTracingPipeline(const RayTracingPipelineDesc &Desc)
 	{
+		PROFILE_SCOPE("Create ray tracing pipeline", Stall);
+		PROFILE_TEXT("%s", Desc.Name.c_str());
 		auto Pipeline = new RayTracingPipelineVulkan(Desc);
 
 		Pipeline->layout = _CreatePipelineLayout(*Desc.Shader.Reflection, Pipeline->SetLayouts);

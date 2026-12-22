@@ -1,4 +1,5 @@
 #include "Asset.h"
+#include "Profiling/Profiling.h"
 #include "System/Log.h"
 #include "Serialisation.h"
 
@@ -118,12 +119,15 @@ namespace Columbus
 			return nullptr;
 		}
 
+		PROFILE_SCOPE("Parse asset", Loading);
 		nlohmann::json json = nlohmann::json::parse(fs, nullptr, false);
 		return MakePlainStructAsset(RealPath, Type, json);
 	}
 
 	static void* LoadPlainStructAssetFromMemory(const std::string& RealPath, const Reflection::Struct* Type, const u8* Data, u64 Size)
 	{
+		PROFILE_SCOPE("Parse asset", Loading);
+		PROFILE_TEXT("%s", RealPath.c_str());
 		nlohmann::json json = nlohmann::json::parse(Data, Data + Size, nullptr, false);
 		return MakePlainStructAsset(RealPath, Type, json);
 	}
@@ -289,6 +293,8 @@ namespace Columbus
 
 	void* AssetSystem::LoadAssetObject(const std::string& Path, const Reflection::Struct* Type, void* Previous)
 	{
+		PROFILE_SCOPE("Load asset", Loading);
+		PROFILE_TEXT("%s", Path.c_str());
 		std::string RealPath = (std::filesystem::path(DataPath) / Path).string();
 		std::replace(RealPath.begin(), RealPath.end(), '\\', '/');
 
@@ -383,6 +389,8 @@ namespace Columbus
 			std::vector<u8> Bytes;
 			if (IO.TakeBytes(Record->LoadRequest, Bytes))
 			{
+				PROFILE_SCOPE("Make asset", Loading);
+				PROFILE_TEXT("%s", RealPath.c_str());
 				if (AssetMemoryLoaderFunctions.contains(Record->Type))
 					Asset = AssetMemoryLoaderFunctions[Record->Type](RealPath.c_str(), Bytes.data(), Bytes.size());
 				else
@@ -416,6 +424,7 @@ namespace Columbus
 
 	void AssetSystem::Update()
 	{
+		PROFILE_SCOPE("Finish background loads", Loading);
 		if (Loading.empty())
 			return;
 
@@ -473,6 +482,8 @@ namespace Columbus
 
 	bool AssetSystem::ReloadAsset(const std::string& Path)
 	{
+		PROFILE_SCOPE("Reload asset", Loading);
+		PROFILE_TEXT("%s", Path.c_str());
 		auto It = LoadedAssets.find(Path);
 		if (It == LoadedAssets.end())
 			return false;

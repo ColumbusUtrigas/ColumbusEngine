@@ -248,6 +248,7 @@ namespace Columbus
 		// used), 0: needs more input, -1: the sound is decoded to its end.
 		int Decode()
 		{
+			PROFILE_SCOPE("Decode packet", Audio);
 			const HSoundData& Sound = *Data;
 			u64 Available = 0;
 			const u8*  In     = GetInput(Available);
@@ -462,6 +463,8 @@ namespace Columbus
 
 	void AudioStreamer::Run()
 	{
+		SetProfilingThreadName("Audio decode", 1001);
+
 		std::vector<std::unique_ptr<HStream>> Streams; // this thread's
 		bool bWork = false;
 

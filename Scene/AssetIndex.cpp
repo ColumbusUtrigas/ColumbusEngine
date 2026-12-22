@@ -1,4 +1,5 @@
 #include "Scene/AssetIndex.h"
+#include "Profiling/Profiling.h"
 
 #include "Core/Asset.h"
 #include "Core/Serialisation.h"
@@ -500,6 +501,7 @@ namespace Columbus
 
 	bool HAssetIndex::Scan(HAssetIndexScanStats& OutStats, bool bFull, const std::atomic<bool>* bCancel, const std::function<void(u32, u32)>& Progress)
 	{
+		PROFILE_SCOPE("Scan assets", Loading);
 		OutStats = HAssetIndexScanStats();
 		if (!Database)
 			return Fail("The asset index is not open.");
@@ -1219,6 +1221,7 @@ namespace Columbus
 
 	bool HAssetIndex::UpdateTextureThumbnails(u32 MaxCount, const std::atomic<bool>* bCancel, u32& OutMade)
 	{
+		PROFILE_SCOPE("Texture thumbnails", UI);
 		OutMade = 0;
 		std::vector<HAssetThumbnailWork> Work;
 		if (!FindThumbnailWork({ "Texture2" }, MaxCount, Work))
@@ -1290,6 +1293,8 @@ namespace Columbus
 
 	void HAssetIndexer::Run(std::string DatabasePath)
 	{
+		SetProfilingThreadName("Asset index", 1002);
+		
 		HAssetIndex Index;
 		if (!Index.Open(DataPath, DatabasePath))
 		{

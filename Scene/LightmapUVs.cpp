@@ -1,4 +1,5 @@
 #include "LightmapUVs.h"
+#include "Profiling/Profiling.h"
 
 #include "System/Log.h"
 #include "Lib/xatlas/xatlas.h"
@@ -85,6 +86,7 @@ namespace Columbus
 
 	bool GenerateLightmapUVs(Mesh2& Mesh, std::string* OutError)
 	{
+		PROFILE_SCOPE("Generate lightmap UVs", Loading);
 		// built from the UVs too: rebuilt with the runtime resources
 		for (MeshPrimitive& Primitive : Mesh.Primitives)
 			Primitive.Clusters = {};

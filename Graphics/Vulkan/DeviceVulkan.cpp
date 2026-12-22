@@ -187,6 +187,12 @@ namespace Columbus
 			extensions.push_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
 		}
 
+#ifdef TRACY_ENABLE
+		const bool bGPUTrace = _Vulkan12Features.hostQueryReset && IsDeviceExtensionSupported(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+		if (bGPUTrace)
+			extensions.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+#endif
+
 		VkDeviceCreateInfo info;
 		info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 		info.pNext = &_DeviceFeatures;
@@ -247,6 +253,13 @@ namespace Columbus
 		// initialise profiling
 		_Profiler.Device = this;
 		_Profiler.Init();
+#ifdef TRACY_ENABLE
+		if (bGPUTrace)
+		{
+			Trace.Init("Frame", Instance, PhysicalDevice, _Device);
+			UploadTrace.Init("Uploads", Instance, PhysicalDevice, _Device);
+		}
+#endif
 
 		Uploads.Init(this);
 
@@ -393,6 +406,8 @@ namespace Columbus
 		DefaultTextures.Transparent = nullptr;
 
 		_Profiler.Shutdown();
+		Trace.Shutdown();
+		UploadTrace.Shutdown();
 		Uploads.Shutdown();
 
 		VmaTotalStatistics TotalStats{};
@@ -639,7 +654,9 @@ namespace Columbus
 		VkCommandBuffer result;
 		VK_CHECK(vkAllocateCommandBuffers(_Device, &commandBufferInfo, &result));
 
-		return new CommandBufferVulkan(_Device, _CmdPool, result, VkFunctions);
+		CommandBufferVulkan* CommandBuffer = new CommandBufferVulkan(_Device, _CmdPool, result, VkFunctions);
+		CommandBuffer->Trace = &Trace;
+		return CommandBuffer;
 	}
 
 	SPtr<CommandBufferVulkan> DeviceVulkan::CreateCommandBufferShared()
@@ -1479,9 +1496,18 @@ namespace Columbus
 
 	void DeviceVulkan::BeginFrame()
 	{
+		PROFILE_FRAME();
+		PROFILE_SCOPE("Device begin frame", Frame);
+		PROFILE_PLOT("Uploaded MB", MemoryCounter_Vulkan_Uploaded.Memory / 1048576.0); // by the frame before
+		PROFILE_PLOT("Pipelines", CountingCounter_Vulkan_Pipelines.Count); // steps up when one is created
+		if (IsProfilerConnected())
+			PROFILE_PLOT("GPU memory MB", GetUsedDeviceLocalMemoryBytes() / 1048576.0);
+
 		_Profiler.BeginFrame();
 		_CBufPool.BeginFrame();
 		Uploads.BeginFrame();
+		Trace.BeginFrame();
+		UploadTrace.BeginFrame();
 
 		// run deferred destroy logic
 
@@ -1513,13 +1539,15 @@ namespace Columbus
 
 	void DeviceVulkan::EndFrame()
 	{
+		// Blocks until the GPU has done the frame before: what paces the CPU, not only a readback
+		PROFILE_SCOPE("Wait for GPU (last frame's timings)", Wait);
 		_Profiler.EndFrame();
 	}
 
 
 	void DeviceVulkan::WaitForFence(SPtr<FenceVulkan> fence, uint64_t timeout)
 	{
-		PROFILE_CPU(CpuCounter_Vulkan_FenceWaitTime);
+		PROFILE_CPU(CpuCounter_Vulkan_FenceWaitTime, Wait);
 
 		vkWaitForFences(_Device, 1, &fence->_Fence, true, timeout);
 	}
@@ -1531,7 +1559,7 @@ namespace Columbus
 
 	bool DeviceVulkan::AcqureNextImage(SwapchainVulkan* swapchain, VkSemaphore signalSemaphore, uint32_t& imageIndex)
 	{
-		PROFILE_CPU(CpuCounter_Vulkan_AcquireImageTime);
+		PROFILE_CPU(CpuCounter_Vulkan_AcquireImageTime, Wait);
 
 		VkResult Result = vkAcquireNextImageKHR(_Device, swapchain->swapChain, UINT64_MAX, signalSemaphore, nullptr, &imageIndex);
 
@@ -1546,7 +1574,7 @@ namespace Columbus
 
 	void DeviceVulkan::Submit(CommandBufferVulkan* Buffer, SPtr<FenceVulkan> fence, uint32_t waitSemaphoresCount, VkSemaphore* waitSemaphores, uint32_t signalSemaphoresCount, VkSemaphore* signalSemaphores)
 	{
-		PROFILE_CPU(CpuCounter_Vulkan_SubmitTime);
+		PROFILE_CPU(CpuCounter_Vulkan_SubmitTime, Frame);
 		Uploads.Flush(); // what is submitted sees them
 
 		VkPipelineStageFlags waitStages[] = {
@@ -1578,7 +1606,7 @@ namespace Columbus
 
 	void DeviceVulkan::Submit(CommandBufferVulkan* Buffer)
 	{
-		PROFILE_CPU(CpuCounter_Vulkan_SubmitTime);
+		PROFILE_CPU(CpuCounter_Vulkan_SubmitTime, Frame);
 		Uploads.Flush(); // what is submitted sees them
 
 		VkSubmitInfo submit_info;
@@ -1597,7 +1625,7 @@ namespace Columbus
 
 	void DeviceVulkan::QueueWaitIdle()
 	{
-		PROFILE_CPU(CpuCounter_Vulkan_QueueWaitIdleTime);
+		PROFILE_CPU(CpuCounter_Vulkan_QueueWaitIdleTime, Stall);
 		Uploads.Flush();
 
 		VK_CHECK(vkQueueWaitIdle(_ComputeQueue));
@@ -1605,7 +1633,7 @@ namespace Columbus
 
 	void DeviceVulkan::Present(SwapchainVulkan* swapchain, uint32_t imageIndex, VkSemaphore waitSemaphore)
 	{
-		PROFILE_CPU(CpuCounter_Vulkan_PresentTime);
+		PROFILE_CPU(CpuCounter_Vulkan_PresentTime, Wait);
 
 		VkPresentInfoKHR presentInfo{};
 		presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;

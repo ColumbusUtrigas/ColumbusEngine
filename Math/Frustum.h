@@ -4,6 +4,7 @@
 #include <Math/Vector4.h>
 #include <Math/Box.h>
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <span>
 #include "Geometry.h"
@@ -79,6 +80,53 @@ namespace Columbus
 			}
 
 			return true;
+		}
+
+		// Boxes to test against many frustums: what the test needs of each, in arrays the compiler can
+		// go through several at a time.
+		template <size_t Capacity>
+		struct BoxBatch
+		{
+			float CenterX[Capacity], CenterY[Capacity], CenterZ[Capacity];
+			float ExtentX[Capacity], ExtentY[Capacity], ExtentZ[Capacity];
+			float Tolerance[Capacity];
+			size_t Count = 0;
+
+			void Add(const Box& Bounds)
+			{
+				const bool    Valid  = Bounds.IsValid(); // unknown bounds remain visible
+				const Vector3 Center = Valid ? Bounds.CalcCenter() : Vector3(0);
+				const Vector3 Extent = Valid ? Bounds.CalcSize() * 0.5f : Vector3(0);
+
+				CenterX[Count] = Center.X; CenterY[Count] = Center.Y; CenterZ[Count] = Center.Z;
+				ExtentX[Count] = Extent.X; ExtentY[Count] = Extent.Y; ExtentZ[Count] = Extent.Z;
+				Tolerance[Count] = !Valid ? FLT_MAX : 0.0001f * std::max({ 1.0f, fabsf(Center.X) + Extent.X, fabsf(Center.Y) + Extent.Y, fabsf(Center.Z) + Extent.Z });
+				Count++;
+			}
+		};
+
+		// The same as Intersects(Box) for each: box i does when OutMargin[i] >= 0.
+		template <size_t Capacity>
+		void CalcMargins(const BoxBatch<Capacity>& Boxes, float (&OutMargin)[Capacity]) const
+		{
+			for (size_t i = 0; i < Boxes.Count; i++)
+			{
+				OutMargin[i] = FLT_MAX;
+			}
+
+			for (const Vector4& Plane : Planes)
+			{
+				const float X = Plane.X, Y = Plane.Y, Z = Plane.Z, W = Plane.W;
+				const float AbsX = fabsf(X), AbsY = fabsf(Y), AbsZ = fabsf(Z);
+
+				for (size_t i = 0; i < Boxes.Count; i++)
+				{
+					const float Distance = X * Boxes.CenterX[i] + Y * Boxes.CenterY[i] + Z * Boxes.CenterZ[i] + W;
+					const float Radius   = AbsX * Boxes.ExtentX[i] + AbsY * Boxes.ExtentY[i] + AbsZ * Boxes.ExtentZ[i];
+					const float Margin   = Distance + Radius + Boxes.Tolerance[i];
+					OutMargin[i] = Margin < OutMargin[i] ? Margin : OutMargin[i];
+				}
+			}
 		}
 
 		bool Intersects(const Geometry::Sphere& Bounds) const

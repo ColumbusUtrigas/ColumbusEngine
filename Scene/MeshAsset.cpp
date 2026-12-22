@@ -1,4 +1,5 @@
 #include "MeshAsset.h"
+#include "Profiling/Profiling.h"
 
 #include "Core/Asset.h"
 #include "Core/Serialisation.h"
@@ -167,6 +168,7 @@ namespace Columbus
 
 		static void PostProcessMeshAsset(Mesh2& Mesh)
 		{
+			PROFILE_SCOPE("Finish mesh", Loading);
 			Mesh.BoundingBox = Box(Vector3(FLT_MAX), Vector3(-FLT_MAX));
 
 			for (MeshPrimitive& Primitive : Mesh.Primitives)
@@ -243,6 +245,8 @@ namespace Columbus
 
 		static Mesh2* LoadMeshAssetBinaryInternal(const char* Path)
 		{
+			PROFILE_SCOPE("Read mesh", Loading);
+			PROFILE_TEXT("%s", Path);
 			DataStream Stream = DataStream::CreateFromFile(Path, "rb");
 			if (!Stream.IsValid())
 			{
@@ -354,6 +358,7 @@ namespace Columbus
 
 	bool CookMeshAsset(Mesh2& Mesh)
 	{
+		PROFILE_SCOPE("Cook mesh", Loading);
 		PostProcessMeshAsset(Mesh);
 
 		bool bCooked = false;

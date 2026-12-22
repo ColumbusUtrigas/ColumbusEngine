@@ -1,8 +1,10 @@
 #include "World.h"
+#include "Profiling/Profiling.h"
 
 #include <Math/Quaternion.h>
 #include <Animation/AnimationAsset.h>
 #include <Animation/AnimPreview.h>
+#include <Core/Tasks.h>
 #include <Audio/SoundEmitter.h>
 #include <Core/Serialisation.h>
 #include <Scene/Project.h>
@@ -66,6 +68,7 @@ namespace Columbus
 
 	EngineWorld::EngineWorld(SPtr<DeviceVulkan> InDevice, bool EnableAudioPlayback) : Assets(AssetSystem::Get()), Audio(EnableAudioPlayback), Device(InDevice)
 	{
+		PROFILE_SCOPE("Create world", Loading);
 		EnforcePhysicsThingTypesLinkage();
 		EnforceAnimationThingTypesLinkage();
 		EnforceAudioThingTypesLinkage();
@@ -84,6 +87,7 @@ namespace Columbus
 			{
 				StreamingSystem* Streaming = Device->Streaming;
 				const bool bStream = Streaming != nullptr && StreamingSystem::IsTextureStreamingEnabled();
+				PROFILE_SCOPE("Create texture", Loading);
 				Texture2* tex = LoadTextureAssetForRuntime(Device, Path, bStream);
 				if (!tex)
 					return nullptr;
@@ -405,8 +409,13 @@ namespace Columbus
 	// Inverse of SerialiseThingJson; prefab instances are rebuilt from their asset's template.
 	static AThing* DeserialiseThingJson(EngineWorld* World, nlohmann::json& Json)
 	{
+		PROFILE_SCOPE("Create thing", Loading);
 		AThing* NewThing = Reflection_DeserialiseStructJson_NewInstance<AThing>(Json);
-		if (NewThing == nullptr)
+		if (NewThing != nullptr)
+		{
+			PROFILE_TEXT("%s (%s)", NewThing->Name.c_str(), NewThing->GetTypeVirtual()->Name);
+		}
+		else
 		{
 			const std::string Type = Json.contains("0_type_guid") && Json["0_type_guid"].is_string() ? Json["0_type_guid"].get<std::string>() : "(none)";
 			const std::string Name = Json.contains("Name") && Json["Name"].is_string() ? Json["Name"].get<std::string>() : "";
@@ -478,6 +487,7 @@ namespace Columbus
 	// LevelPath (may be empty) finds the default lighting data and names the level in messages.
 	static HLevel* LoadLevelJson(EngineWorld* World, nlohmann::json& json, const std::filesystem::path& LevelPath)
 	{
+		PROFILE_SCOPE("Create level", Loading);
 		AssetSystem& Assets = World->Assets;
 
 		HLevel* Level = new HLevel{};
@@ -532,6 +542,8 @@ namespace Columbus
 
 	HLevel* EngineWorld::LoadLevelCLVL(const char* Path)
 	{
+		PROFILE_SCOPE("Load level", Loading);
+		PROFILE_TEXT("%s", Path);
 		std::filesystem::path LevelPath = Path;
 		if (!LevelPath.is_absolute() && !Assets.IsPathInBakedFolder(Path))
 		{
@@ -547,8 +559,11 @@ namespace Columbus
 		}
 
 		nlohmann::json json;
-		fs >> json;
-		fs.close();
+		{
+			PROFILE_SCOPE("Parse level", Loading);
+			fs >> json;
+			fs.close();
+		}
 
 		return LoadLevelJson(this, json, LevelPath);
 	}
@@ -567,6 +582,7 @@ namespace Columbus
 
 	HLevel* EngineWorld::ReloadLevel(const std::string& LevelText, EWorldType Type, const char* Path)
 	{
+		PROFILE_SCOPE("Reload level", Loading);
 		HAssetKeepAlive KeepAssets;
 
 		ClearWorld();
@@ -587,6 +603,7 @@ namespace Columbus
 
 	void EngineWorld::ClearWorld()
 	{
+		PROFILE_SCOPE("Clear world", Loading);
 		if (SceneGPU != nullptr)
 		{
 			SceneGPU->ResetHistory = true;
@@ -683,6 +700,9 @@ namespace Columbus
 
 	void EngineWorld::AddLevel(HLevel* Level)
 	{
+		PROFILE_SCOPE("Add level", Loading);
+		PROFILE_TEXT("%zu things", (size_t)Level->Things.size());
+
 		for (AThing* Thing : Level->Things)
 		{
 			Thing->World = this;
@@ -697,10 +717,13 @@ namespace Columbus
 			}
 		}
 
-		for (AThing* Thing : Level->Things)
 		{
-			Thing->OnCreate();
-			TrackVolume(Thing);
+			PROFILE_SCOPE("Create things", Loading);
+			for (AThing* Thing : Level->Things)
+			{
+				Thing->OnCreate();
+				TrackVolume(Thing);
+			}
 		}
 
 		// Once all are created: updating a thing updates the things below it, which may come later in the level.
@@ -716,6 +739,7 @@ namespace Columbus
 
 	void EngineWorld::ApplyLevelLightingData(AssetRef<HLevelLightingData> LightingData)
 	{
+		PROFILE_SCOPE("Apply level lighting", Loading);
 		if (LightingData.IsValid())
 		{
 			BakedLighting::Apply(*this, *LightingData.Get());
@@ -724,6 +748,7 @@ namespace Columbus
 
 	bool EngineWorld::BakeLighting(const HLightingBakeRequest& Request, std::string* OutError)
 	{
+		PROFILE_SCOPE("Bake lighting", GI);
 		if (!LightingBake.Start(*this, Request, OutError))
 			return false;
 
@@ -1113,6 +1138,8 @@ namespace Columbus
 
 	void EngineWorld::BuildMeshRuntimeResources(Mesh2* MeshAsset, const std::string& AssetDebugName)
 	{
+		PROFILE_SCOPE("Create mesh resources", Loading);
+		PROFILE_TEXT("%s", AssetDebugName.c_str());
 		if (MeshAsset == nullptr)
 			return;
 
@@ -1401,7 +1428,10 @@ namespace Columbus
 
 	void EngineWorld::BeginFrame()
 	{
+		PROFILE_SCOPE("World begin frame", World);
 		ResetProfiling();
+
+		TaskSystem::Get().RunMainTasks();
 
 		MainView.CameraPrev = MainView.CameraCur;
 
@@ -1413,6 +1443,7 @@ namespace Columbus
 
 	void EngineWorld::Update(float DeltaTime)
 	{
+		PROFILE_SCOPE("World update", World);
 		GlobalTime += DeltaTime;
 		FrameDeltaTime = DeltaTime;
 
@@ -1421,6 +1452,7 @@ namespace Columbus
 			AThing* Thing = AllThings[i];
 			if (Thing->bNeedsTicking)
 			{
+				PROFILE_SCOPE_DYNAMIC(Thing->GetTypeVirtual()->Name, EProfileColour::World);
 				Thing->OnTick(DeltaTime);
 			}
 		}
@@ -1490,6 +1522,7 @@ namespace Columbus
 
 	void EngineWorld::UpdateViewEffects()
 	{
+		PROFILE_SCOPE("Update view effects", World);
 		// update effects volumes
 		HEffectsSettings EffectsSettings = {};
 		{
@@ -1519,15 +1552,17 @@ namespace Columbus
 
 	void EngineWorld::UpdateTransforms()
 	{
-		PROFILE_CPU(CpuCounter_SceneTransformUpdate);
+		PROFILE_CPU(CpuCounter_SceneTransformUpdate, World);
 	}
 
 	void EngineWorld::PostUpdate()
 	{
+		PROFILE_SCOPE("World post update", World);
 		for (AThing* Thing : AllThings)
 		{
 			if (Thing->bNeedsPostPhysicsTicking)
 			{
+				PROFILE_SCOPE_DYNAMIC(Thing->GetTypeVirtual()->Name, EProfileColour::World);
 				Thing->OnPostPhysics();
 			}
 		}
@@ -1537,6 +1572,7 @@ namespace Columbus
 
 	void EngineWorld::UpdateRenderStates()
 	{
+		PROFILE_SCOPE("Update render states", World);
 		for (AThing* Thing : AllThings)
 		{
 			if (Thing->bRenderStateDirty)
@@ -1550,6 +1586,7 @@ namespace Columbus
 
 	void EngineWorld::EndFrame()
 	{
+		PROFILE_SCOPE("World end frame", World);
 		// Assets loading in the background whose files are in (AssetRef::LoadAsync)
 		Assets.Update();
 

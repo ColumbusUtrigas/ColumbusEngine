@@ -1,4 +1,5 @@
 #include "Input/Input.h"
+#include <Profiling/Profiling.h>
 
 #include "Core/CVar.h"
 #include "Core/Serialisation.h"
@@ -266,6 +267,7 @@ namespace Columbus
 
 	void HInput::Init()
 	{
+		PROFILE_SCOPE("Start input", Loading);
 		SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1"); // the editor reads pads while another window has focus
 		if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD | SDL_INIT_HAPTIC))
 			Log::Error("Input: %s", SDL_GetError());

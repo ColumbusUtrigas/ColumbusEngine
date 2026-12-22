@@ -369,7 +369,7 @@ namespace Columbus
 
 	static RenderGraphTextureRef DenoiseReflectionsFFX(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, RenderGraphTextureRef InputRadiance)
 	{
-		RENDER_GRAPH_SCOPED_MARKER(Graph, "RayTracedReflections FFX Denoise");
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "RayTracedReflections FFX Denoise", Reflections);
 
 		const iVector2 Size = View.RenderSize;
 		Buffer* ConstantsBuffer = GetReflectionDenoiserConstantsBuffer(Graph, View);
@@ -509,7 +509,7 @@ namespace Columbus
 	// TODO: sample lighting in reflection (requires volumetric GI)
 	void RayTracedReflectionsPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& DeferredContext)
 	{
-		RENDER_GRAPH_SCOPED_MARKER(Graph, "RayTracedReflections");
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "RayTracedReflections", Reflections);
 
 		iVector2 TraceSize = View.RenderSize;
 

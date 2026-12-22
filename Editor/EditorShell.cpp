@@ -1,4 +1,5 @@
 #include "Editor/EditorShell.h"
+#include "Profiling/Profiling.h"
 #include "Core/CommandLine.h"
 #include "Editor/EditorPanels.h"
 #include "Editor/LevelEditor.h"
@@ -1299,7 +1300,7 @@ namespace Columbus
 
 		while (bRunning)
 		{
-			PROFILE_CPU(CpuCounter_Scene_Total);
+			PROFILE_CPU(CpuCounter_Scene_Total, Frame);
 			float DeltaTime = 0.0f;
 
 			// The asset index follows the open project
@@ -1325,6 +1326,7 @@ namespace Columbus
 				Editor.LeftClicked = false;
 				Editor.LeftReleased = false;
 
+				PROFILE_SCOPE("Input events", World);
 				SDL_Event event;
 				while (SDL_PollEvent(&event))
 				{
@@ -1401,6 +1403,7 @@ namespace Columbus
 
 			// update
 			{
+				PROFILE_SCOPE("Update", World);
 				Editor.DeltaTime = DeltaTime;
 				Editor.EditorTime += DeltaTime;
 
@@ -1437,6 +1440,7 @@ namespace Columbus
 
 			// main render graph and viewport widget
 			{
+				PROFILE_SCOPE("Render", Frame);
 				renderGraph.Clear();
 				if (ActiveWorkspace.AddRenderPasses)
 					ActiveWorkspace.AddRenderPasses(Editor, World, renderGraph);
@@ -1458,6 +1462,7 @@ namespace Columbus
 
 				// UI
 				{
+					PROFILE_SCOPE("Editor UI", UI);
 					EditorUI::ApplyEditorTheme(Editor);
 					EditorUI::DrawToolbarIcon(WindowFrame);
 					EditorUI::UpdateWorkspaceBarLayout();

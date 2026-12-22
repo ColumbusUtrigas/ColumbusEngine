@@ -1,4 +1,5 @@
 #include "DebugUI.h"
+#include "Profiling/Profiling.h"
 #include "UIIcons.h"
 #include "Core/EmbeddedFiles.h"
 #include "Core/CVar.h"
@@ -630,6 +631,7 @@ namespace Columbus::DebugUI
 
 	Context* Create(WindowVulkan* Window)
 	{
+		PROFILE_SCOPE("Create UI", Loading);
 		Context* Ctx = new Context();
 		Ctx->Window = Window;
 		Ctx->Graph = new RenderGraph(Window->Device, nullptr);
@@ -653,6 +655,7 @@ namespace Columbus::DebugUI
 
 	void BeginFrame(Context* Ctx)
 	{
+		PROFILE_SCOPE("UI begin frame", UI);
 		FlushRetiredImguiTextures();
 
 		ImGuiIO& io = ImGui::GetIO(); (void)io;
@@ -670,6 +673,7 @@ namespace Columbus::DebugUI
 
 	RenderResult Render(Context* Ctx, VkSemaphore WaitSemaphore)
 	{
+		PROFILE_SCOPE("Render UI", UI);
 		RenderGraphTextureRef UITexture;
 
 		iVector2 OutputSize = Ctx->Window->Size;
@@ -690,6 +694,7 @@ namespace Columbus::DebugUI
 			RenderPassDependencies Dependencies(Graph.Allocator);
 
 			// empty pass just to clear the texture
+			RENDER_GRAPH_SCOPED_COLOUR(Graph, UI);
 			Graph.AddPass("ClearDebugUI", RenderGraphPassType::Raster, Parameters, Dependencies, [](RenderGraphContext& Context)
 			{}
 			);
@@ -697,6 +702,7 @@ namespace Columbus::DebugUI
 			// then set the internal render pass to use ImGUIs internal pass
 			Parameters.ExternalRenderPass = Ctx->InternalRenderPass;
 
+			RENDER_GRAPH_SCOPED_COLOUR(Graph, UI);
 			Graph.AddPass("DebugUI", RenderGraphPassType::Raster, Parameters, Dependencies, [UITexture](RenderGraphContext& Context)
 			{
 				ImGui::Render();
@@ -718,6 +724,7 @@ namespace Columbus::DebugUI
 
 	RenderResult RenderOverlay(Context* Ctx, VkSemaphore WaitSemaphore, SPtr<Texture2> OverlayTexture)
 	{
+		PROFILE_SCOPE("Render UI overlay", UI);
 		RenderGraphTextureRef UITexture;
 
 		iVector2 OutputSize = Ctx->Window->Size;
@@ -733,6 +740,7 @@ namespace Columbus::DebugUI
 			Parameters.ExternalRenderPass = Ctx->InternalRenderPass;
 			RenderPassDependencies Dependencies(Graph.Allocator);
 
+			RENDER_GRAPH_SCOPED_COLOUR(Graph, UI);
 			Graph.AddPass("DebugUI", RenderGraphPassType::Raster, Parameters, Dependencies, [OverlayTexture](RenderGraphContext& Context)
 			{
 				ImGui::Render();
@@ -834,6 +842,7 @@ namespace Columbus::DebugUI
 			Parameters.ExternalRenderPass = Ctx->RenderPass;
 			RenderPassDependencies Dependencies(Graph.Allocator);
 
+			RENDER_GRAPH_SCOPED_COLOUR(Graph, UI);
 			Graph.AddPass("OverlayUI", RenderGraphPassType::Raster, Parameters, Dependencies, [](RenderGraphContext& Context)
 			{
 				ImGui::Render();

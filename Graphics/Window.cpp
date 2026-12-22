@@ -1,4 +1,5 @@
 #include "Window.h"
+#include <Profiling/Profiling.h>
 
 // Third party
 #include <SDL3/SDL.h>
@@ -10,6 +11,7 @@ namespace Columbus
 
 	WindowVulkan::WindowVulkan(InstanceVulkan& Instance, SPtr<DeviceVulkan> Device) : Instance(Instance), Device(Device)
 	{
+		PROFILE_SCOPE("Create window", Loading);
 		// Input devices (joysticks, gamepads, haptics, sensors) are the input system's to start
 		if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_EVENTS))
 			Log::Fatal("SDL video: %s", SDL_GetError());
@@ -38,6 +40,7 @@ namespace Columbus
 
 	void WindowVulkan::RecreateSwapchain()
 	{
+		PROFILE_SCOPE("Recreate swapchain", Stall);
 		SwapchainVulkan* newSwapchain = Device->CreateSwapchain(Surface, Swapchain);
 		delete Swapchain;
 		Swapchain = newSwapchain;

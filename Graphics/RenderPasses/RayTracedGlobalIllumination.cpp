@@ -549,6 +549,7 @@ namespace Columbus
 
 	void RayTracedGlobalIlluminationPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& DeferredContext)
 	{
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "RayTracedGI", GI);
 		RTGIDenoiserHistory& History = Textures.History.RTGI_History;
 		const bool UseDenoiser = View.DeferredSettings.RTGIUseDenoiser;
 		const bool UseRadianceCache = View.DeferredSettings.RTGIUseRadianceCache && Textures.RadianceCache.Query.Enabled;

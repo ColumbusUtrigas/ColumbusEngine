@@ -104,6 +104,7 @@ namespace Columbus
 
 	RenderGraphTextureRef RenderContactShadowsSun(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, const DeferredRenderContext& DeferredContext)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, Shadows);
 		const GPULightCompact* Sun = nullptr;
 		for (const GPULightCompact& Light : DeferredContext.Shadows.Frame.Lights)
 		{

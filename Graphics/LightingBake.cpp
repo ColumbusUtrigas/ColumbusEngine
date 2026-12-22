@@ -335,6 +335,7 @@ namespace Columbus
 
 	void LightingBakeSystem::AddPasses(RenderGraph& Graph, EngineWorld& World)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, GI);
 		if (!Active || StepPending || !WaitForTextures())
 			return;
 

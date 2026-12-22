@@ -73,6 +73,7 @@ namespace Columbus::Antialiasing
 
 	RenderGraphTextureRef RenderTAA(RenderGraph& Graph, RenderView& View, SceneTextures& Textures)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, PostProcess);
 		TextureDesc2 Desc = Graph.GetTextureDesc(Textures.FinalBeforeTonemap);
 		Desc.Usage = TextureUsage::StorageSampled;
 		Graph.CreateHistoryTexture(&Textures.History.TAAHistory, Desc, "FinalHistory");

@@ -187,6 +187,7 @@ namespace
 			"    --profile-json FILE                    Also save performance and run metadata; implies --profile\n"
 			"    --profile-frames                        Include individual measured frames; implies --profile\n"
 			"      --warmup is excluded; --frames sets measured sample count. Profiling needs no image capture.\n"
+			"    -waitforprofiler                       Wait for Tracy to connect before starting\n"
 			"    --overwrite                            Explicitly allow replacing output files\n"
 			"  Paths for output/debug/graph files are relative to the invoking working directory.\n"
 			"  PNG clamps channels to [0,1]; EXR retains float values. Normals are raw packed data.\n"
@@ -248,6 +249,7 @@ namespace
 			if (Command == "render" && Arg == "--inspect-graph") { O.InspectGraph = true; continue; }
 			if (Command == "render" && Arg == "--list-resources") { O.ListResources = true; continue; }
 			if (Command == "render" && Arg == "--overwrite") { O.Overwrite = true; continue; }
+			if (Command == "render" && Arg == "-waitforprofiler") continue; // InitializeEngine's
 			if (Command == "render" && Arg == "--profile") { O.Profile = true; continue; }
 			if (Command == "render" && Arg == "--profile-frames") { O.Profile = O.ProfileFrames = true; continue; }
 			if (Command == "render" && Arg == "--lightmap-layout") { O.LightmapLayout = true; continue; }
@@ -571,9 +573,9 @@ namespace
 				}
 				return {};
 			};
-			CLI_CHECK(Add(0, GetProfilerCategoryListCPU(), GetProfilerCategoryCPU, [](auto* C) { return Json(C->Time); }));
+			CLI_CHECK(Add(0, GetProfilerCategoryListCPU(), GetProfilerCategoryCPU, [](auto* C) { return Json((double)C->Time); }));
 			CLI_CHECK(Add(1, GetProfilerCategoryListGPU(), GetProfilerCategoryGPU, [&](auto* C) { auto It = GPU.find(C->Id); return It == GPU.end() ? Json(nullptr) : Json(It->second); }));
-			CLI_CHECK(Add(2, GetProfilerCategoryListMemory(), GetProfilerCategoryMemory, [](auto* C) { return Json(C->Memory); }));
+			CLI_CHECK(Add(2, GetProfilerCategoryListMemory(), GetProfilerCategoryMemory, [](auto* C) { return Json((u64)C->Memory); }));
 			CLI_CHECK(Add(3, GetProfilerCategoryListCounting(), GetProfilerCategoryCounting, [](auto* C) { return Json(C->Count.load()); }));
 			const u64 Usage = Device.GetUsedDeviceLocalMemoryBytes();
 			Wall.push_back(WallMs); DeviceMemory.push_back(double(Usage));
@@ -648,6 +650,7 @@ namespace
 			{"--profile", { {"type", "flag"}, {"description", "Stat timings, memory and counts; excludes warmup"} }},
 			{"--profile-json", { {"type", "path"}, {"implies", "--profile"} }},
 			{"--profile-frames", { {"type", "flag"}, {"implies", "--profile"}, {"description", "Include individual measured frames"} }},
+			{"-waitforprofiler", { {"type", "flag"}, {"description", "Wait for Tracy (tracy-profiler or tracy-capture) to connect before starting"} }},
 			{"--overwrite", { {"type", "flag"}, {"default", false} }}
 		};
 		for (auto& Field : Fields) { Field["default"] = Field["value"]; Field.erase("value"); }

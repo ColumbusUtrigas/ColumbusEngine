@@ -1,4 +1,5 @@
 #include "Editor/AssetThumbnails.h"
+#include "Profiling/Profiling.h"
 #include "Editor/AssetEditors.h"
 
 #include "Animation/Skeleton.h"
@@ -192,6 +193,7 @@ namespace Columbus
 
 	void HAssetThumbnails::Update(EngineWorld& World, const HAssetIndexer& Indexer)
 	{
+		PROFILE_SCOPE("Thumbnails", UI);
 		Frame++;
 		Device = World.Device;
 		OnScreenLastFrame.swap(OnScreen);

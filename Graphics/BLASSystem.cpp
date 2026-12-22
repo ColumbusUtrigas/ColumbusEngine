@@ -59,6 +59,7 @@ namespace Columbus
 
 	void BLASSystem::BeginFrame()
 	{
+		PROFILE_SCOPE("Compact BLASes", Geometry);
 		for (int i = 0; i < CompactionsPerFrame && !Compactions.empty(); i++)
 		{
 			const HCompaction& Next = Compactions.front();

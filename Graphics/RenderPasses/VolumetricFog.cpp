@@ -119,7 +119,7 @@ namespace Columbus
 
 	RenderGraphTextureRef RenderVolumetricFog(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, RenderGraphTextureRef SceneTexture)
 	{
-		RENDER_GRAPH_SCOPED_MARKER(Graph, "VolumetricFog");
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "VolumetricFog", Atmosphere);
 
 		const HVolumetricFogSettings& Fog = View.EffectsSettings.VolumetricFog;
 		const bool bFogEnabled = Fog.EnableVolumetricFog;

@@ -1,4 +1,5 @@
 #include "GPUResources.h"
+#include "Profiling/Profiling.h"
 #include "BLASSystem.h"
 #include "Mesh.h"
 #include "Core/Assert.h"
@@ -127,6 +128,7 @@ namespace Columbus
 
 	void GPUResources::CreateGeometryPool(u64 Size)
 	{
+		PROFILE_SCOPE("Create geometry pool", Loading);
 		if (GeometryBuffer != nullptr)
 		{
 			if (Size != GeometryCapacity)
@@ -273,6 +275,7 @@ namespace Columbus
 
 	bool GPUResources::AddMesh(GPUMeshResource& Mesh, const MeshPrimitive& Primitive, const MeshImportSettings& Settings, const std::string& Name)
 	{
+		PROFILE_SCOPE("Add mesh to pool", Loading);
 		const MeshClusterData& Clusters = Primitive.Clusters;
 		COLUMBUS_ASSERT(Mesh.Geometry == 0 && Mesh.HasBounds);
 		if (Clusters.LODs.empty())
@@ -726,6 +729,7 @@ namespace Columbus
 
 	void GPUResources::Flush()
 	{
+		PROFILE_SCOPE("Update material resources", Geometry);
 		for (HGPUTexture Handle : NewTextures)
 		{
 			for (int Copy = 0; Copy < MaxFramesInFlight; Copy++)

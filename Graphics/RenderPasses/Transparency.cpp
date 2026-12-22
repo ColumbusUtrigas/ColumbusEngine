@@ -337,6 +337,7 @@ namespace Columbus
 
 	void RenderDeferredTransparency(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, DeferredRenderContext& Context)
 	{
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "Transparents", Atmosphere);
 		TextureDesc2 PyramidDesc = Graph.GetTextureDesc(Textures.FinalBeforeTonemap);
 		PyramidDesc.Format = TextureFormat::RGBA16F;
 		PyramidDesc.Mips   = 1;

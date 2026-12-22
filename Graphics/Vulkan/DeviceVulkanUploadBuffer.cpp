@@ -1,4 +1,5 @@
 #include "DeviceVulkan.h"
+#include "Profiling/Profiling.h"
 #include "Counters.h"
 
 #include <algorithm>
@@ -201,6 +202,8 @@ namespace Columbus
 
 	void HUploadQueue::RecordBuilds(HBatch& Batch)
 	{
+		PROFILE_SCOPE("Record BLAS builds", Geometry);
+		PROFILE_TEXT("%zu", Batch.Builds.size());
 		constexpr u64 Alignment = 256; // the most a device can ask for
 		const VkCommandBuffer Cmd = Batch.CommandBuffer->_CmdBuf;
 
@@ -293,6 +296,7 @@ namespace Columbus
 		{
 			auto Batch = std::make_unique<HBatch>();
 			Batch->CommandBuffer = Device->CreateCommandBuffer();
+			Batch->CommandBuffer->Trace = &Device->UploadTrace;
 			Batch->Fence         = Device->CreateFence(false);
 			Device->SetDebugName(Batch->CommandBuffer, "Uploads");
 			FreeBatches.push_back(std::move(Batch));
@@ -303,7 +307,7 @@ namespace Columbus
 		Current->Id = Submitted + 1;
 		Current->CommandBuffer->Reset();
 		Current->CommandBuffer->Begin();
-		Current->CommandBuffer->BeginDebugMarker("Uploads");
+		Current->CommandBuffer->BeginDebugMarker("Uploads", EProfileColour::Streaming);
 		// frames before may still read what is overwritten
 		Barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
 		return *Current;
@@ -314,6 +318,7 @@ namespace Columbus
 		if (Current == nullptr)
 			return;
 
+		PROFILE_SCOPE("Submit uploads", Streaming);
 		if (!Current->Builds.empty())
 			RecordBuilds(*Current);
 
@@ -366,6 +371,7 @@ namespace Columbus
 			Flush();
 		while (Completed < Batch && !InFlight.empty())
 		{
+			PROFILE_SCOPE("Wait for uploads", Wait);
 			Device->WaitForFence(InFlight.front()->Fence, UINT64_MAX);
 			Reclaim();
 		}

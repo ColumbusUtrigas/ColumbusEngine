@@ -1,4 +1,5 @@
 #include <Physics/Rigidbody.h>
+#include "Profiling/Profiling.h"
 #include <Graphics/Mesh.h>
 #include <System/Log.h>
 
@@ -690,6 +691,7 @@ namespace Columbus::Physics
 
 	bool CookMeshCollision(Mesh2& Mesh)
 	{
+		PROFILE_SCOPE("Cook collision", Loading);
 		ResetStaleCollision(Mesh);
 		const bool bTree = Mesh.Collision.TriMeshTree.Empty() && std::any_of(Mesh.Primitives.begin(), Mesh.Primitives.end(), HasTriangles);
 		const bool bHull = Mesh.Collision.HullPoints.empty() && UsesConvexHull(Mesh.DefaultCollisionSettings.Shape);
@@ -844,6 +846,7 @@ namespace Columbus::Physics
 
 	btCollisionShape* CreatePhysicsShapeFromDesc(const HCollisionShapeDesc& Desc, Mesh2* Mesh)
 	{
+		PROFILE_SCOPE("Create collision shape", Loading);
 		auto ToBulletTransformNoScale = [](const Transform& InTransform) -> btTransform
 		{
 			btTransform Result;

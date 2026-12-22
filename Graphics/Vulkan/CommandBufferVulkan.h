@@ -2,17 +2,43 @@
 
 #include <Graphics/Core/GraphicsCore.h>
 #include <Core/Types.h>
+#include <Profiling/Profiling.h>
 
 #include "BufferVulkan.h"
 #include "DeviceVulkanFunctions.h"
 #include <vulkan/vulkan.h>
+#include <vector>
 
 namespace Columbus
 {
 
+	class CommandBufferVulkan;
+
+	// Debug markers as scopes on a row of Tracy's GPU timeline (Profiling/Profiling.h). Nothing without
+	// a viewer. Scopes of one row must nest in the order they are recorded, so command buffers that are
+	// recorded at the same time need a row each: the frame's and the uploads'.
+	class HGPUTrace
+	{
+	public:
+		// Needs calibrated timestamps, which put the CPU and the GPU on one clock; does nothing without
+		void Init(const char* Name, VkInstance Instance, VkPhysicalDevice PhysicalDevice, VkDevice Device);
+		void Shutdown();
+		void BeginFrame(); // sends the scopes the GPU is done with
+
+		void BeginScope(CommandBufferVulkan& CommandBuffer, const char* Name, EProfileColour Colour);
+		void EndScope(CommandBufferVulkan& CommandBuffer);
+
+	private:
+		void* Context = nullptr;         // tracy::VkCtx
+		int   FramesDisconnected = 0;
+	};
+
 	class CommandBufferVulkan
 	{
 	public:
+		HGPUTrace* Trace = nullptr;
+		std::vector<void*> TraceScopes; // open ones, HGPUTrace's
+
 		VkDevice _Device;
 		VkCommandPool _Pool;
 		VkCommandBuffer _CmdBuf;
@@ -25,7 +51,7 @@ namespace Columbus
 		void Begin();
 		void End();
 
-		void BeginDebugMarker(const char* Name);
+		void BeginDebugMarker(const char* Name, EProfileColour Colour = EProfileColour::Frame);
 		void EndDebugMarker();
 		void InsertDebugLabel(const char* Name);
 

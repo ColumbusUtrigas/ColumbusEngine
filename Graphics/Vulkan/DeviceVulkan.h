@@ -323,6 +323,8 @@ namespace Columbus
 		HUploadQueue Uploads;
 
 		GPUProfilerVulkan _Profiler;
+		HGPUTrace         Trace;       // all command buffers but the uploads'
+		HGPUTrace         UploadTrace;
 		CBufferPoolVulkan _CBufPool;
 		std::unique_ptr<Columbus::ShaderCache> ShaderCache;
 		std::unique_ptr<Columbus::ShaderHotReload> ShaderHotReload;

@@ -1,4 +1,5 @@
 #include "Game/Game.h"
+#include "Profiling/Profiling.h"
 
 #include "Core/Core.h"
 #include "Core/Assert.h"
@@ -22,9 +23,15 @@ namespace Columbus
 {
 	void UpdateGameFrame(Game& TheGame, float DeltaTime)
 	{
-		TheGame.Tick(DeltaTime);
+		{
+			PROFILE_SCOPE("Game tick", World);
+			TheGame.Tick(DeltaTime);
+		}
 		TheGame.World.Update(DeltaTime);
-		TheGame.PostPhysics(DeltaTime);
+		{
+			PROFILE_SCOPE("Game post physics", World);
+			TheGame.PostPhysics(DeltaTime);
+		}
 		TheGame.World.UpdateTransforms();
 		TheGame.World.PostUpdate();
 	}
@@ -189,7 +196,10 @@ namespace Columbus
 			ConsoleCommand QuitCommand("quit", "Closes the game", [&Host](std::span<const std::string>) { Host.RequestQuit(); });
 
 			std::unique_ptr<Game> TheGame = Config.CreateGame(World, Host);
-			TheGame->Start(GetGameStartFromCommandLine());
+			{
+				PROFILE_SCOPE("Start game", Loading);
+				TheGame->Start(GetGameStartFromCommandLine());
+			}
 
 			Timer FrameTimer;
 			FrameTimer.Reset();
@@ -207,6 +217,7 @@ namespace Columbus
 				SDL_Event Event;
 				while (SDL_PollEvent(&Event))
 				{
+					PROFILE_SCOPE("Input event", World);
 					DebugUI::ProcessInputSDL(UiContext, &Event);
 					Input.ProcessEvent(Event);
 
@@ -236,8 +247,11 @@ namespace Columbus
 				UpdateGameFrame(*TheGame, DeltaTime);
 				ApplyGameView(World, TheGame->GetView(), Window.GetSize());
 
-				DrawStandaloneDebugWindows(World, DeltaTime);
-				TheGame->DrawUI();
+				{
+					PROFILE_SCOPE("Game UI", UI);
+					DrawStandaloneDebugWindows(World, DeltaTime);
+					TheGame->DrawUI();
+				}
 				if (DebugUI::DropDownConsole(Host.bConsoleOpen, DeltaTime) == DebugUI::EConsoleInput::Cancelled)
 					Host.SetConsoleOpen(false);
 

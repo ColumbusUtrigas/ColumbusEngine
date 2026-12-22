@@ -91,6 +91,7 @@ namespace Columbus
 
 	RenderGraphTextureRef RenderPathTraced(RenderGraph& Graph, const RenderView& View, PathTracingRenderContext& PathContext)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, GI);
 		TextureDesc2 PTTextureDesc {
 			.Usage = TextureUsage::StorageSampled,
 			.Width = (uint32)View.OutputSize.X, .Height = (uint32)View.OutputSize.Y,

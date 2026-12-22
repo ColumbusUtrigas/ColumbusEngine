@@ -505,6 +505,7 @@ namespace Columbus
 		const char* Name; // pointer to temporary allocator
 		RenderGraphPassId Id; // index to internal Passes array
 		RenderGraphPassType Type;
+		EProfileColour Colour; // the group's it was added in
 		RenderPassParameters Parameters;
 		RenderPassDependencies Dependencies;
 		RenderGraphExecutionFunc ExecutionFunc;
@@ -558,17 +559,22 @@ namespace Columbus
 		const char* Marker; // pointer to internal allocator memory
 		RenderGraphPassId PassId;
 		MarkerType Type;
+		EProfileColour Colour;
 	};
 
 	struct RenderGraphScopedMarker
 	{
-		RenderGraphScopedMarker(RenderGraph& Graph, const char* Marker);
+		RenderGraphScopedMarker(RenderGraph& Graph, const char* Marker, EProfileColour Colour); // null: only a colour
 		~RenderGraphScopedMarker();
 
 		RenderGraph& Graph;
+		EProfileColour PreviousColour;
+		bool bMarker;
 	};
 
-	#define RENDER_GRAPH_SCOPED_MARKER(Graph, Marker) RenderGraphScopedMarker COLUMBUS_UNIQUE_NAME(_RG_ScopedMarker_)(Graph, Marker);
+	// The passes added in the scope: a named group in profilers and RenderDoc, or only their colour
+	#define RENDER_GRAPH_SCOPED_MARKER(Graph, Marker, Colour) RenderGraphScopedMarker COLUMBUS_UNIQUE_NAME(_RG_ScopedMarker_)(Graph, Marker, EProfileColour::Colour);
+	#define RENDER_GRAPH_SCOPED_COLOUR(Graph, Colour) RenderGraphScopedMarker COLUMBUS_UNIQUE_NAME(_RG_ScopedMarker_)(Graph, nullptr, EProfileColour::Colour);
 
 	struct RenderGraphExecuteParameters
 	{
@@ -589,6 +595,7 @@ namespace Columbus
 
 	class RenderGraph
 	{
+		friend struct RenderGraphScopedMarker;
 	public:
 		RenderGraph(SPtr<DeviceVulkan> Device, SPtr<GPUScene> Scene);
 		~RenderGraph();
@@ -618,7 +625,7 @@ namespace Columbus
 		void AddPass(const char* Name, RenderGraphPassType Type, RenderPassParameters Parameters, RenderPassDependencies Dependencies, RenderGraphExecutionFunc ExecuteCallback);
 
 		// Use with scoped marker
-		void PushMarker(const char* Marker);
+		void PushMarker(const char* Marker, EProfileColour Colour);
 		void PopMarker();
 
 		// copies Src graph texture into Dst after execution
@@ -663,6 +670,7 @@ namespace Columbus
 		std::vector<RenderGraphBuffer> Buffers;   // buffers that are used in the current graph
 		std::vector<RenderGraphTextureExtraction> Extractions;
 		std::queue<RenderGraphMarker> MarkersStack;
+		EProfileColour CurrentColour = EProfileColour::Frame; // of the passes being added
 		std::vector<RenderGraphHistoryInvalidation> TextureInvalidations;
 
 		std::vector<std::pair<RenderGraphPassParametersRHI, VkRenderPass>> VulkanRenderPasses;

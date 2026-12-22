@@ -67,6 +67,7 @@ namespace Columbus
 
 	AudioSystem::AudioSystem(bool bEnablePlayback) : Mixer(SampleRate), Random(std::random_device{}()), StartTime(std::chrono::steady_clock::now())
 	{
+		PROFILE_SCOPE("Start audio", Loading);
 		// Music and UI aren't in the world: they don't reach its reverb
 		for (EAudioBus Bus : { EAudioBus::Music, EAudioBus::UI })
 		{
@@ -642,7 +643,7 @@ namespace Columbus
 
 	void AudioSystem::Update(float DeltaTime)
 	{
-		PROFILE_CPU(CpuCounter_Audio_Update);
+		PROFILE_CPU(CpuCounter_Audio_Update, Audio);
 		CollectFinished();
 		UpdateVelocities(DeltaTime);
 		StartPending();

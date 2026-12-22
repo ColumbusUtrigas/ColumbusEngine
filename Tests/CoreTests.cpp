@@ -5,6 +5,7 @@
 #include "Core/CVar.h"
 #include "Core/Reflection.h"
 #include "Core/Serialisation.h"
+#include "Core/Stacktrace.h"
 #include "Graphics/World.h"
 #include "System/Log.h"
 
@@ -529,4 +530,13 @@ TEST_CASE(Core, ConsoleCommands)
 	CHECK_MSG(!bRan, "the variable keeps the name");
 
 	CHECK(ConsoleVariableSystem::FindEntry("help").has_value());
+}
+
+// What a crash report has: functions by name. Other users of DbgHelp in the process (profilers) can break it
+TEST_CASE(Core, StacktraceNamesFunctions)
+{
+	const size_t First = Log::GetData().size();
+	WriteStacktraceToLog();
+	const std::vector<Log::Msg>& Messages = Log::GetData();
+	CHECK(std::any_of(Messages.begin() + First, Messages.end(), [](const Log::Msg& Message) { return Message.text.find(" main ") != std::string::npos; }));
 }

@@ -722,6 +722,15 @@ namespace Columbus
 		if (Frames == 0)
 			return;
 
+		static thread_local bool bNamed = false;
+		if (!bNamed)
+		{
+			SetProfilingThreadName("Audio mixer", 1001);
+			bNamed = true;
+		}
+		PROFILE_SCOPE("Mix audio", Audio);
+		PROFILE_TEXT("%u frames", Frames);
+
 		// Its time, and its load: that time against how long what it made plays for
 		Timer CallbackTimer;
 		const double PlaysMs = 1000.0 * Frames / Device.Mixer.GetSampleRate();

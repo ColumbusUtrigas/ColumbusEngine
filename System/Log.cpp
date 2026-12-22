@@ -1,4 +1,5 @@
 #include <System/Log.h>
+#include "Profiling/Profiling.h"
 #include <Core/Stacktrace.h>
 #include <Core/Platform.h>
 #include <stdarg.h>
@@ -76,6 +77,13 @@ namespace Columbus
 		vsnprintf(&Text.front(), Text.size(), Fmt, ArgsCopy);
 		va_end(ArgsCopy);
 		Text.resize(strlen(Text.c_str()));
+
+#ifdef TRACY_ENABLE
+		const tracy::MessageSeverity Severity = Type == Log::Type_Fatal ? tracy::MessageSeverity::Fatal
+			: Type == Log::Type_Error ? tracy::MessageSeverity::Error
+			: Type == Log::Type_Warning ? tracy::MessageSeverity::Warning : tracy::MessageSeverity::Info;
+		TracyLogString(Severity, 0, 0, std::min<size_t>(Text.size(), 60000), Text.c_str()); // Tracy asserts from 64 KB
+#endif
 
 		std::lock_guard<std::recursive_mutex> Lock(g_LogMutex);
 

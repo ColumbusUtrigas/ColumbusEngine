@@ -148,6 +148,7 @@ namespace Columbus
 
 	RenderGraphTextureRef TonemapPass(RenderGraph& Graph, const RenderView& View, RenderGraphTextureRef SceneTexture)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, PostProcess);
 		TonemapTextures Textures;
 		ComputeColourGradingLUT(Graph, Textures);
 

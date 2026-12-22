@@ -88,6 +88,7 @@ namespace Columbus
 	// TODO: adding those screen-size and compute renderpasses seems repetative, create a common util for that task (requires a shader system)
 	RenderGraphTextureRef ApplyFSR1(RenderGraph& Graph, RenderGraphTextureRef Texture, const TextureDesc2& DstDesc, iVector2 UpscaleTo, bool IsHdr, bool UseSharpening, float Sharpening)
 	{
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "FSR", PostProcess);
 		COLUMBUS_ASSERT(DstDesc.Usage != TextureUsage::Sampled);
 		COLUMBUS_ASSERT(DstDesc.Usage != TextureUsage::RenderTargetDepth);
 

@@ -73,6 +73,7 @@ namespace Columbus
 		BlurContextDesc.floatPrecision = FFX_BLUR_FLOAT_PRECISION_32BIT;
 		BlurContextDesc.backendInterface = *GetFfxInterface(pContext);
 
+		PROFILE_SCOPE("Create FidelityFX blur", Stall); // its pipelines
 		FfxErrorCode Err = ffxBlurContextCreate(BlurContext, &BlurContextDesc);
 		if (Err != FFX_OK)
 		{
@@ -122,6 +123,7 @@ namespace Columbus
 			ContextDesc.backendInterface = *GetFfxInterface(pContext);
 			ContextDesc.cocLimitFactor = CocLimitFactor;
 
+			PROFILE_SCOPE("Create FidelityFX DoF", Stall); // its pipelines
 			FfxErrorCode Err = ffxDofContextCreate(DofState->DofContext, &ContextDesc);
 			if (Err != FFX_OK)
 			{
@@ -237,6 +239,7 @@ namespace FFX
 
 	RenderGraphTextureRef DispatchGaussianBlurRG(RenderGraph& Graph, RenderGraphTextureRef Source, FidelityFXContext* FXContext, EFFXBlurSigma Sigma, EFFXBlurKernelSize KernelSize)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, PostProcess);
 		RenderPassParameters Parameters;
 
 		//char NameBuf[512];
@@ -259,6 +262,7 @@ namespace FFX
 
 	RenderGraphTextureRef DispatchDepthOfFieldRG(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, FidelityFXContext* FXContext)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, PostProcess);
 		RenderGraphTextureRef Source = Textures.FinalBeforeTonemap;
 		RenderGraphTextureRef Depth = Textures.GBufferDS;
 

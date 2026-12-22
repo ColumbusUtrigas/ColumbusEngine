@@ -1,4 +1,5 @@
 #include "InstanceVulkan.h"
+#include <Profiling/Profiling.h>
 #include "Graphics/GPUResources.h"
 #include "Graphics/BLASSystem.h"
 #include "Graphics/StreamingSystem.h"
@@ -16,6 +17,7 @@ namespace Columbus
 
     InstanceVulkan::InstanceVulkan()
     {
+		PROFILE_SCOPE("Create Vulkan instance", Loading);
 		VkApplicationInfo appInfo;
 		appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
 		appInfo.pNext = nullptr;
@@ -91,6 +93,7 @@ namespace Columbus
 
 	SPtr<DeviceVulkan> InstanceVulkan::CreateDevice()
 	{
+		PROFILE_SCOPE("Create device", Loading);
 		// enumerate physical devices
 		uint32_t count;
 		if (vkEnumeratePhysicalDevices(instance, &count, nullptr) != VK_SUCCESS)

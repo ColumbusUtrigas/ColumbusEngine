@@ -72,7 +72,7 @@ namespace Columbus
 
 	void PhysicsWorld::Step(float aDeltaTime, int aSubSteps)
 	{
-		PROFILE_CPU(CPUCounter_PhysicsStep);
+		PROFILE_CPU(CPUCounter_PhysicsStep, Simulation);
 
 		float fixedDelta = 1.0f / 600.f;
 		float maxDt = aSubSteps * fixedDelta;

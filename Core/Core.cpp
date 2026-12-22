@@ -1,4 +1,6 @@
 #include "Core.h"
+#include "Profiling/Profiling.h"
+#include "Core/Tasks.h"
 #include "Reflection.h"
 #include "Asset.h"
 
@@ -16,12 +18,18 @@ void InitializeEngine(int argc, char** argv)
 	Log::Initialization("Crash Handler was set up");
 	Log::Initialization("Current working directory: %s", std::filesystem::current_path().c_str());
 
+	SetProfilingThreadName("Main thread", -1);
+
+	// Here, so that it ends, and what runs with it, before the statics tasks may use
+	Log::Initialization("Task workers: %d", TaskSystem::Get().GetWorkerCount());
+
 	Reflection::Initialise();
 	Log::Initialization("Reflection initialised");
 
 	{
 		// Register args
 		GCommandLine.RegisterGlobalArg("-waitforattach", "Wait for debugger to attach before continuing");
+		GCommandLine.RegisterGlobalArg("-waitforprofiler", "Wait for Tracy to connect before continuing, to profile the start");
 		GCommandLine.RegisterGlobalArg("-commandlet", "Run a specific commandlet");
 		GCommandLine.RegisterGlobalArg("-project", "Path to the game project root folder");
 		GCommandLine.RegisterGlobalArg("-assets", "Path to assets directory");
@@ -41,6 +49,9 @@ void InitializeEngine(int argc, char** argv)
 
 	GCommandLine.Parse(argc, argv);
 	Log::Initialization("Command line arguments parsed");
+
+	if (GCommandLine.HasArg("-waitforprofiler"))
+		WaitForProfiler();
 
 	if (GCommandLine.HasArg("-waitforattach"))
 	{

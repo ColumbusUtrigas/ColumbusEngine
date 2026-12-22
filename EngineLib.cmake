@@ -112,6 +112,7 @@ target_link_libraries(${TARGET} xatlas)
 target_link_libraries(${TARGET} meshoptimizer)
 target_link_libraries(${TARGET} sqlite3)
 target_link_libraries(${TARGET} spirv_reflect)
+target_link_libraries(${TARGET} tracy) # its definitions reach the editor and the games
 target_link_libraries(${TARGET} ShaderBytecode)
 target_link_libraries(${TARGET} ffx_backend_vk_x64)
 target_link_libraries(${TARGET} ffx_dof_x64)
@@ -161,12 +162,13 @@ add_executable(EngineTests EXCLUDE_FROM_ALL
     Tests/AudioStreamTests.cpp
     Tests/AudioBench.cpp
     Tests/AsyncIOTests.cpp
+    Tests/TaskTests.cpp
 )
 target_link_libraries(EngineTests PRIVATE ColumbusEditor)
 target_include_engine_directories(EngineTests)
 set_target_properties(EngineTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES FOLDER "Engine/Tests")
 
-set(ENGINE_TEST_CPU_SUITES Core Rendering Editor Input Audio AsyncIO)
+set(ENGINE_TEST_CPU_SUITES Core Rendering Editor Input Audio AsyncIO Tasks)
 set(ENGINE_TEST_GPU_SUITES World RenderGraph EditorWorld)
 foreach(Suite IN LISTS ENGINE_TEST_CPU_SUITES ENGINE_TEST_GPU_SUITES)
     add_test(NAME Engine.${Suite} COMMAND EngineTests --suite ${Suite} WORKING_DIRECTORY $<TARGET_FILE_DIR:EngineTests>)

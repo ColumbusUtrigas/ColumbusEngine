@@ -61,6 +61,7 @@ namespace Columbus
 
 	void RenderUIPass(RenderGraph& Graph, RenderView& View, RenderGraphTextureRef TextureToDrawTo)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, UI);
 		if (View.UI == nullptr)
 			return;
 

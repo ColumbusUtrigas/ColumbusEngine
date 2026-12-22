@@ -73,6 +73,7 @@ struct SkyShader
 
 void RenderPrepareSkyLut(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, DeferredRenderContext& Context)
 {
+	RENDER_GRAPH_SCOPED_COLOUR(Graph, Atmosphere);
 	// essentially a preparation step that just creates a spherical harmonic of the sky for diffuse lookups
 
 	RenderPassParameters Parameters;
@@ -95,6 +96,7 @@ void RenderPrepareSkyLut(RenderGraph& Graph, RenderView& View, SceneTextures& Te
 
 void RenderDeferredSky(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, DeferredRenderContext& DeferredContext, RenderGraphTextureRef OverTexture)
 {
+	RENDER_GRAPH_SCOPED_COLOUR(Graph, Atmosphere);
 	RenderPassParameters Parameters;
 	Parameters.ColorAttachments[0] = RenderPassAttachment{ AttachmentLoadOp::Load, OverTexture };
 	Parameters.DepthStencilAttachment = RenderPassAttachment{ AttachmentLoadOp::Load, Textures.GBufferDS, AttachmentClearValue{ {}, 0.0f, 0 } };

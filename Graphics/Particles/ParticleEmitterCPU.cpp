@@ -40,7 +40,7 @@ namespace Columbus
 		if (ActiveSettings == nullptr)
 			return;
 
-		PROFILE_CPU(Counter_Particles_UpdateTime);
+		PROFILE_CPU(Counter_Particles_UpdateTime, Simulation);
 
 		Particles.Allocate(ActiveSettings->MaxParticles);
 

@@ -308,6 +308,7 @@ namespace Columbus
 
 	void FoliageCaptureSystem::AddPasses(RenderGraph& Graph, EngineWorld& World)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, Geometry);
 		if (!IsPending() || Pending.Submitted)
 			return;
 
@@ -509,6 +510,7 @@ namespace Columbus
 
 	void PrepareFoliageFrame(RenderGraph& Graph, const RenderView& View)
 	{
+		PROFILE_SCOPE("Prepare foliage", Geometry);
 		GPUScene& Scene = *Graph.Scene;
 		GPUFoliageFrame& Frame = Scene.FoliageFrame;
 		Frame = GPUFoliageFrame{};
@@ -723,7 +725,7 @@ namespace Columbus
 		if (Frame.Dispatches.empty())
 			return Result;
 
-		RENDER_GRAPH_SCOPED_MARKER(Graph, "Foliage");
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "Foliage", Geometry);
 
 		const RenderGraphBufferRef Counters = Graph.CreateBuffer(BufferDesc(16, BufferType::UAV), "FoliageCount");
 		Result.Count     = Counters;

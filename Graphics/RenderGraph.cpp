@@ -247,14 +247,18 @@ namespace Columbus
 		return Graph.Buffers[Ref].Buffer;
 	}
 
-	RenderGraphScopedMarker::RenderGraphScopedMarker(RenderGraph& Graph, const char* Marker) : Graph(Graph)
+	RenderGraphScopedMarker::RenderGraphScopedMarker(RenderGraph& Graph, const char* Marker, EProfileColour Colour) : Graph(Graph), PreviousColour(Graph.CurrentColour), bMarker(Marker != nullptr)
 	{
-		Graph.PushMarker(Marker);
+		Graph.CurrentColour = Colour;
+		if (bMarker)
+			Graph.PushMarker(Marker, Colour);
 	}
 
 	RenderGraphScopedMarker::~RenderGraphScopedMarker()
 	{
-		Graph.PopMarker();
+		if (bMarker)
+			Graph.PopMarker();
+		Graph.CurrentColour = PreviousColour;
 	}
 
 	RenderGraph::RenderGraph(SPtr<DeviceVulkan> Device, SPtr<GPUScene> Scene) : Device(Device), Scene(Scene)
@@ -604,7 +608,7 @@ namespace Columbus
 	{
 		int PassId = static_cast<int>(Passes.size());
 		RenderPass Pass {
-			Allocator.StrDup(Name), PassId, Type, Parameters, Dependencies, ExecuteCallback,
+			Allocator.StrDup(Name), PassId, Type, CurrentColour, Parameters, Dependencies, ExecuteCallback,
 			RenderGraphDynamicArray<RenderGraphTextureBarrier>(Allocator),
 			RenderGraphDynamicArray<RenderGraphBufferBarrier>(Allocator),
 		};
@@ -696,17 +700,17 @@ namespace Columbus
 		Passes.emplace_back(std::move(Pass));
 	}
 
-	void RenderGraph::PushMarker(const char* Marker)
+	void RenderGraph::PushMarker(const char* Marker, EProfileColour Colour)
 	{
 		MarkersStack.push(RenderGraphMarker{
-			.Marker = Allocator.StrDup(Marker), .PassId = (RenderGraphPassId)Passes.size(), .Type = RenderGraphMarker::TypePush
+			.Marker = Allocator.StrDup(Marker), .PassId = (RenderGraphPassId)Passes.size(), .Type = RenderGraphMarker::TypePush, .Colour = Colour
 		});
 	}
 
 	void RenderGraph::PopMarker()
 	{
 		MarkersStack.push(RenderGraphMarker{
-			.Marker = "", .PassId = (RenderGraphPassId)Passes.size(), .Type = RenderGraphMarker::TypePop
+			.Marker = "", .PassId = (RenderGraphPassId)Passes.size(), .Type = RenderGraphMarker::TypePop, .Colour = EProfileColour::Frame
 		});
 	}
 
@@ -739,7 +743,7 @@ namespace Columbus
 
 	void RenderGraph::Clear()
 	{
-		PROFILE_CPU(Counter_RenderGraphClear);
+		PROFILE_CPU(Counter_RenderGraphClear, Frame);
 
 		ExecutionHasFinished = false;
 		Passes.clear();
@@ -981,7 +985,7 @@ namespace Columbus
 
 	void RenderGraph::Build()
 	{
-		PROFILE_CPU(Counter_RenderGraphBuild);
+		PROFILE_CPU(Counter_RenderGraphBuild, Frame);
 		// TODO: topological sort and graph reordering
 
 		// virtual resources allocation on build
@@ -1247,7 +1251,7 @@ namespace Columbus
 
 		Build();
 
-		PROFILE_CPU(Counter_RenderGraphExecute);
+		PROFILE_CPU(Counter_RenderGraphExecute, Frame);
 
 		int CmdBufferSubmissions = 1;
 		for (RenderPass& Pass : Passes)
@@ -1278,7 +1282,7 @@ namespace Columbus
 			RenderGraphMarker Marker = MarkersStack.front();
 			switch (Marker.Type)
 			{
-				case RenderGraphMarker::TypePush: CommandBuffer->BeginDebugMarker(Marker.Marker); break;
+				case RenderGraphMarker::TypePush: CommandBuffer->BeginDebugMarker(Marker.Marker, Marker.Colour); break;
 				case RenderGraphMarker::TypePop:  CommandBuffer->EndDebugMarker(); break;
 				default: COLUMBUS_ASSERT_MESSAGE(false, "Invalid marker"); break;
 			}
@@ -1339,6 +1343,7 @@ namespace Columbus
 			}
 
 			Context.CurrentPass = Pass.Id;
+			PROFILE_SCOPE_DYNAMIC(Pass.Name, Pass.Colour);
 
 			while (!MarkersStack.empty() && MarkersStack.front().PassId == Pass.Id)
 			{
@@ -1356,7 +1361,7 @@ namespace Columbus
 			}
 
 			// pass marker
-			CommandBuffer->BeginDebugMarker(Pass.Name);
+			CommandBuffer->BeginDebugMarker(Pass.Name, Pass.Colour);
 
 			// issue barriers for this pass
 			for (const auto& Barrier : Pass.TextureBarriers)

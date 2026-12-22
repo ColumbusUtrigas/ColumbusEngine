@@ -431,6 +431,28 @@ static void TestShadowCulling()
 	REQUIRE_MSG(!frustum.Intersects(Sphere{ Vector3(0, 0, -12), 1 }), "Light sphere beyond far plane accepted");
 	REQUIRE_MSG(frustum.Intersects(Sphere{ Vector3(0), -1 }), "Unknown light sphere must remain visible");
 
+	// Many boxes at once give what one at a time does, also at the planes and for unknown bounds
+	Frustum::BoxBatch<256> Boxes;
+	std::array<Box, 256> Single;
+	u32 Seed = 1;
+	const auto Next = [&Seed](float Range) { Seed = Seed * 1664525u + 1013904223u; return ((Seed >> 8) / float(1 << 24) * 2.0f - 1.0f) * Range; };
+	for (size_t i = 0; i < Single.size(); i++)
+	{
+		const Vector3 Center(Next(12), Next(12), Next(12));
+		const Vector3 Extent(fabsf(Next(3)), fabsf(Next(3)), fabsf(Next(3)));
+		Single[i] = i % 32 == 0 ? Box(Vector3(1), Vector3(-1)) : Box(Center - Extent, Center + Extent);
+		Boxes.Add(Single[i]);
+	}
+	float Margins[256];
+	frustum.CalcMargins(Boxes, Margins);
+	int Visible = 0;
+	for (size_t i = 0; i < Single.size(); i++)
+	{
+		REQUIRE_MSG((Margins[i] >= 0.0f) == frustum.Intersects(Single[i]), "A batch of boxes disagrees with the single test");
+		Visible += Margins[i] >= 0.0f ? 1 : 0;
+	}
+	REQUIRE_MSG(Visible > 16 && Visible < 240, "The boxes should be a mix of visible and not");
+
 	const std::array<Vector3, 4> Outside = { Vector3(3, -1, -1), Vector3(3, 1, -1), Vector3(3, -1, -2), Vector3(3, 1, -2) };
 	REQUIRE_MSG(!frustum.Intersects(Outside), "Convex bounds outside frustum accepted");
 	REQUIRE_MSG(frustum.Intersects(Outside, 2), "World-space receiver bias margin was ignored");

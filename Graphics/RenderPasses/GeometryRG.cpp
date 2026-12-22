@@ -144,6 +144,7 @@ namespace Columbus
 
 	void PrepareClusterFrame(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext)
 	{
+		PROFILE_SCOPE("Prepare cluster culling", Geometry);
 		GPUScene& Scene = *Graph.Scene;
 		const GPUResources& Resources = *Graph.Device->Resources;
 		GPUClusterFrame& Frame = Scene.ClusterFrame;
@@ -460,7 +461,7 @@ namespace Columbus
 		const FoliageFrameRG Foliage = PlaceFoliage(Graph);
 		Result.Foliage = Foliage.Instances;
 
-		RENDER_GRAPH_SCOPED_MARKER(Graph, "ClusterCulling");
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "ClusterCulling", Geometry);
 
 		const u32 CountersSize = ViewCount * ClusterCountersPerView * sizeof(u32);
 		Result.Counters = Graph.CreateBuffer(BufferDesc(CountersSize, BufferType::IndirectArgs), "ClusterCounters");
@@ -704,7 +705,7 @@ namespace Columbus
 		if (Culling.Counters == -1 || Frame.PhaseTwoView == ~0u || Frame.HZBCurrent == nullptr)
 			return;
 
-		RENDER_GRAPH_SCOPED_MARKER(Graph, "ClusterCullingPhaseTwo");
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "ClusterCullingPhaseTwo", Geometry);
 
 		const GPUCullView& View = Frame.Views[Frame.PhaseTwoView];
 		const RenderGraphBufferRef HZB = Graph.RegisterExternalBuffer(Frame.HZBCurrent, "HZB");

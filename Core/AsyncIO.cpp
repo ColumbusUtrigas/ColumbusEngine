@@ -1,4 +1,5 @@
 #include "Core/AsyncIO.h"
+#include "Profiling/Profiling.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -29,6 +30,8 @@ namespace Columbus
 		WorkReady.notify_all();
 		if (Thread.joinable())
 			Thread.join();
+		for (const auto& [Id, State] : Requests)
+			TaskSystem::Get().Cancel(State->Task);
 	}
 
 	HIORequest AsyncIO::Request(const std::string& Path, EIOPriority Priority, u64 Offset, u64 Size)
@@ -74,17 +77,34 @@ namespace Columbus
 		return true;
 	}
 
-	void AsyncIO::Cancel(HIORequest Request)
+	HTask AsyncIO::GetTask(HIORequest Request)
 	{
 		std::lock_guard Lock(Mutex);
 		auto It = Requests.find(Request.Id);
-		if (It == Requests.end())
-			return;
+		if (It == Requests.end() || It->second->Status == EIOStatus::Done || It->second->Status == EIOStatus::Failed)
+			return {};
+		if (!It->second->Task.IsValid())
+			It->second->Task = TaskSystem::Get().MakeEvent("Read file");
+		return It->second->Task;
+	}
 
-		// A queued request stays in its queue, marked; the thread skips it
-		It->second->bCancelled = true;
-		Requests.erase(It);
-		WorkDone.notify_all();
+	void AsyncIO::Cancel(HIORequest Request)
+	{
+		// The task system is called without the lock: dropped tasks may own requests
+		HTask Task;
+		{
+			std::lock_guard Lock(Mutex);
+			auto It = Requests.find(Request.Id);
+			if (It == Requests.end())
+				return;
+
+			// A queued request stays in its queue, marked; the thread skips it
+			It->second->bCancelled = true;
+			Task = It->second->Task;
+			Requests.erase(It);
+			WorkDone.notify_all();
+		}
+		TaskSystem::Get().Cancel(Task);
 	}
 
 	void AsyncIO::Wait(HIORequest Request)
@@ -115,6 +135,8 @@ namespace Columbus
 
 	void AsyncIO::Run()
 	{
+		SetProfilingThreadName("File reads", 1000);
+
 		std::unique_lock Lock(Mutex);
 		while (true)
 		{
@@ -167,12 +189,22 @@ namespace Columbus
 				Next->Error           = std::move(Error);
 				Next->CompletionIndex = ++Completed;
 			}
+			const HTask Task = Next->bCancelled ? HTask{} : Next->Task;
 			WorkDone.notify_all();
+
+			if (Task.IsValid())
+			{
+				Lock.unlock();
+				TaskSystem::Get().Signal(Task);
+				Lock.lock();
+			}
 		}
 	}
 
 	bool AsyncIO::Read(const std::string& Path, u64 Offset, u64 RequestedSize, std::vector<u8>& OutBytes, std::string& OutError)
 	{
+		PROFILE_SCOPE("Read file", Loading);
+		PROFILE_TEXT("%s", Path.c_str());
 		std::FILE* File = nullptr;
 #ifdef _WIN32
 		// Asset paths are narrow (the ANSI code page), as DataStream opens them

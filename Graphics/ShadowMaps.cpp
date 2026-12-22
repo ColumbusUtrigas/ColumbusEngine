@@ -6,6 +6,7 @@
 #include "Graphics/ShaderCache.h"
 #include "Graphics/Material.h"
 #include "Graphics/RenderPasses/RenderPasses.h"
+#include <Core/Tasks.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -592,37 +593,6 @@ namespace Columbus
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Shadow caster preparation
 
-	struct ShadowCaster
-	{
-		u32 ObjectId;
-		Box Bounds;
-	};
-
-	static std::vector<ShadowCaster> GatherShadowCasters(GPUScene& Scene, bool Cull)
-	{
-		std::vector<ShadowCaster> Casters;
-		Casters.reserve(Scene.Meshes.Size());
-
-		for (u32 i = 0; i < Scene.Meshes.Size(); ++i)
-		{
-			const auto&     Mesh     = Scene.Meshes[i];
-			const MaterialShadingMode Mode = Scene.GetShadingMode(Mesh);
-
-			const bool HasGeometry   = Mesh.MeshResource && Mesh.MeshResource->Geometry != 0;
-			const bool IsTransparent = Mode == MaterialShadingMode::Transparent;
-			const bool IsRefractive  = Mode == MaterialShadingMode::Refractive;
-
-			if (!Mesh.CastShadows || !HasGeometry || IsTransparent || IsRefractive)
-			{
-				continue;
-			}
-
-			Casters.push_back({ i, Cull ? Scene.GetMeshBounds(Mesh) : Box() });
-		}
-
-		return Casters;
-	}
-
 	static u32 RasterShadowViewCount(const GPULightCompact& Light)
 	{
 		switch (Light.Type)
@@ -702,34 +672,134 @@ namespace Columbus
 		return true;
 	}
 
-	static void CullShadowView(ShadowDrawView& View, const std::vector<ShadowCaster>& Casters, const std::vector<size_t>& Candidates, bool Cull, const ShadowVisibility& Visibility, const GPULightCompact& Light)
+	static bool CastsRasterShadow(const GPUScene& Scene, const GPUSceneMesh& Mesh)
 	{
-		if (!PrepareShadowViewVisibility(View, Visibility, Light))
+		if (!Mesh.CastShadows || !Mesh.MeshResource || Mesh.MeshResource->Geometry == 0)
 		{
-			return;
+			return false;
 		}
 
-		const Frustum ViewFrustum(View.RasterWorldToClip, Frustum::DepthRange::ZeroToOne);
-		View.Casters.reserve(Candidates.size());
+		const MaterialShadingMode Mode = Scene.GetShadingMode(Mesh);
+		return Mode != MaterialShadingMode::Transparent && Mode != MaterialShadingMode::Refractive;
+	}
 
-		for (size_t Candidate : Candidates)
+	// Directional projections follow the camera, so their casters are found each frame: every mesh is
+	// tested against all their views, on the task workers. Returns how many meshes cast shadows.
+	static u32 CullDirectionalViews(GPUScene& Scene, ShadowFrameData& Frame, const ShadowVisibility& Visibility, bool Cull)
+	{
+		std::vector<ShadowDrawView*> Views;
+		std::vector<Frustum> Frustums;
+
+		for (const auto& Light : Frame.Lights)
 		{
-			const auto& Caster = Casters[Candidate];
-
-			if (!Cull || ViewFrustum.Intersects(Caster.Bounds))
+			for (u32 i = 0; Light.Type == LightType::Directional && i < Light.ShadowViewCount; ++i)
 			{
-				View.Casters.push_back(Caster.ObjectId);
+				auto& View = Frame.Views[Light.FirstShadowView + i];
+				PrepareShadowViewVisibility(View, Visibility, Light);
+				Views.push_back(&View);
+				Frustums.emplace_back(View.RasterWorldToClip, Frustum::DepthRange::ZeroToOne);
 			}
 		}
+
+		if (Views.empty())
+		{
+			return 0;
+		}
+
+		// Each batch has its own results: put together in order, the casters stay in scene draw order.
+		struct Batch
+		{
+			std::vector<std::vector<u32>> Casters; // per view
+			u32 CasterCount = 0;
+		};
+
+		constexpr u32 BatchSize = 512; // tens of microseconds
+		const u32 MeshCount = (u32)Scene.Meshes.Size();
+		std::vector<Batch> Batches((MeshCount + BatchSize - 1) / BatchSize);
+
+		TaskSystem::Get().ParallelFor("Cull shadow casters", MeshCount, BatchSize, [&](u32 Begin, u32 End)
+		{
+			std::array<u32, BatchSize> Ids;
+			Frustum::BoxBatch<BatchSize> Bounds;
+			u32 Count = 0;
+
+			for (u32 ObjectId = Begin; ObjectId < End; ++ObjectId)
+			{
+				const auto& Mesh = Scene.Meshes[ObjectId];
+
+				if (CastsRasterShadow(Scene, Mesh))
+				{
+					Ids[Count++] = ObjectId;
+
+					if (Cull)
+					{
+						Bounds.Add(Scene.GetMeshBounds(Mesh));
+					}
+				}
+			}
+
+			Batch& Result = Batches[Begin / BatchSize];
+			Result.CasterCount = Count;
+			Result.Casters.resize(Views.size());
+
+			for (size_t View = 0; View < Views.size(); ++View)
+			{
+				if (!Cull)
+				{
+					Result.Casters[View].assign(Ids.begin(), Ids.begin() + Count);
+					continue;
+				}
+
+				float Margins[BatchSize];
+				Frustums[View].CalcMargins(Bounds, Margins);
+
+				std::array<u32, BatchSize> Visible;
+				u32 VisibleCount = 0;
+
+				for (u32 i = 0; i < Count; ++i)
+				{
+					Visible[VisibleCount] = Ids[i]; // kept when the next one doesn't replace it
+					VisibleCount += Margins[i] >= 0.0f ? 1 : 0;
+				}
+
+				Result.Casters[View].assign(Visible.begin(), Visible.begin() + VisibleCount);
+			}
+		}, EProfileColour::Shadows);
+
+		PROFILE_SCOPE("Join shadow casters", Shadows);
+		u32 CasterCount = 0;
+
+		for (const Batch& Result : Batches)
+		{
+			CasterCount += Result.CasterCount;
+		}
+
+		for (size_t View = 0; View < Views.size(); ++View)
+		{
+			auto& Casters = Views[View]->Casters;
+			size_t Size = 0;
+
+			for (const Batch& Result : Batches)
+			{
+				Size += Result.Casters[View].size();
+			}
+
+			Casters.reserve(Size);
+
+			for (const Batch& Result : Batches)
+			{
+				Casters.insert(Casters.end(), Result.Casters[View].begin(), Result.Casters[View].end());
+			}
+		}
+
+		return CasterCount;
 	}
 
 	static void PrepareShadowCasters(GPUScene& Scene, ShadowFrameData& Frame, const ShadowVisibility& Visibility)
 	{
-		PROFILE_CPU(CpuCounterShadowCulling);
+		PROFILE_CPU(CpuCounterShadowCulling, Shadows);
 
-		std::vector<ShadowCaster> Casters;
-		std::vector<size_t> Candidates;
-		const bool Cull = CVar_ShadowCasterCulling.GetValue();
+		const u32 DirectionalCasters = CullDirectionalViews(Scene, Frame, Visibility, CVar_ShadowCasterCulling.GetValue());
 
 		for (u32 LightIndex = 0; LightIndex < Frame.Lights.size(); ++LightIndex)
 		{
@@ -741,18 +811,6 @@ namespace Columbus
 				continue;
 			}
 
-			// Directional projections follow the camera and retain per-frame culling.
-			if (Light.Type == LightType::Directional && Candidates.empty())
-			{
-				Casters = GatherShadowCasters(Scene, Cull);
-				Candidates.reserve(Casters.size());
-
-				for (size_t i = 0; i < Casters.size(); ++i)
-				{
-					Candidates.push_back(i);
-				}
-			}
-
 			for (u32 i = 0; i < Light.ShadowViewCount; ++i)
 			{
 				auto& View = Frame.Views[Light.FirstShadowView + i];
@@ -760,7 +818,6 @@ namespace Columbus
 
 				if (Light.Type == LightType::Directional)
 				{
-					CullShadowView(View, Casters, Candidates, Cull, Visibility, Light);
 					Empty = View.Casters.empty();
 				}
 				else
@@ -801,8 +858,8 @@ namespace Columbus
 					AddProfilingCount(CountCachedShadowViews, View.Render ? 0 : 1);
 				}
 
-				const u64 Possible = Light.Type == LightType::Directional ? Casters.size() : Scene.Meshes.Size();
-				const u64 InRange  = Light.Type == LightType::Directional ? Casters.size() : Source.ShadowCasters.size();
+				const u64 Possible = Light.Type == LightType::Directional ? DirectionalCasters : Scene.Meshes.Size();
+				const u64 InRange  = Light.Type == LightType::Directional ? DirectionalCasters : Source.ShadowCasters.size();
 				const u64 InView   = Light.Type == LightType::Directional ? View.Casters.size() : Source.ShadowCasterCounts[i];
 				AddProfilingCount(CountShadowDrawsPossible, Possible);
 				AddProfilingCount(CountShadowRangeRejects, Possible - InRange);
@@ -985,6 +1042,7 @@ namespace Columbus
 
 	static void UploadShadowViews(RenderGraph& Graph, ShadowRenderState& State)
 	{
+		RENDER_GRAPH_SCOPED_COLOUR(Graph, Shadows);
 		auto& Frame = State.Frame;
 
 		// A valid one-record buffer also supports frames without any raster lights.
@@ -1021,7 +1079,7 @@ namespace Columbus
 
 	void PrepareShadows(RenderGraph& Graph, const RenderView& View, ShadowRenderState& State)
 	{
-		PROFILE_CPU(CpuCounterShadowPreparation);
+		PROFILE_CPU(CpuCounterShadowPreparation, Shadows);
 
 		const u32 AtlasSize = (u32)Math::UpperPowerOf2(std::clamp(CVar_ShadowAtlasSize.GetValue(), 256, 4096));
 
@@ -1047,13 +1105,16 @@ namespace Columbus
 			}
 		}
 
-		PrepareFrameLights(Graph, State);
-
-		for (u32 i = 0; i < State.Frame.Lights.size(); ++i)
 		{
-			if (State.Frame.Lights[i].ShadowViewCount)
+			PROFILE_SCOPE("Build shadow views", Shadows);
+			PrepareFrameLights(Graph, State);
+
+			for (u32 i = 0; i < State.Frame.Lights.size(); ++i)
 			{
-				BuildLightViews(Graph, View, State, i);
+				if (State.Frame.Lights[i].ShadowViewCount)
+				{
+					BuildLightViews(Graph, View, State, i);
+				}
 			}
 		}
 
@@ -1190,7 +1251,7 @@ namespace Columbus
 
 	void RenderShadowMaps(RenderGraph& Graph, const ShadowFrameData& Frame, const ClusterCullingRG& Culling)
 	{
-		RENDER_GRAPH_SCOPED_MARKER(Graph, "Raster Shadows");
+		RENDER_GRAPH_SCOPED_MARKER(Graph, "Raster Shadows", Shadows);
 
 		for (u32 Atlas = 0; Atlas < Frame.Atlases.size(); ++Atlas)
 		{
