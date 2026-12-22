@@ -1545,6 +1545,7 @@ std::optional<int> Columbus::RunEditorCLI(int argc, char** argv, const std::stri
 		Help |= Arg == "--help" || Arg == "-h" || Arg == "help";
 	}
 	if (!Requested) return std::nullopt;
+	Log::AttachTerminal();
 	// Rendering owns its options and command-specific help in a separate translation unit.
 	if (const auto RenderingResult = RunRenderingCLI(argc, argv, DefaultProject)) return *RenderingResult;
 	if (Help || argc == 2)

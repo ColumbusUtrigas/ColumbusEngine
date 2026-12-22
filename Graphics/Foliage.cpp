@@ -29,7 +29,11 @@ namespace Columbus
 			Log::Error("Couldn't load foliage height map %s", Path);
 			return nullptr;
 		}
+		return ReadFoliageHeightmap(Path, Stream);
+	}
 
+	HFoliageHeightmap* ReadFoliageHeightmap(const char* Path, DataStream& Stream)
+	{
 		HFoliageHeightmap* Heightmap = new HFoliageHeightmap();
 		if (!Reflection_DeserialiseStructBinary(Stream, *Heightmap))
 		{
@@ -795,9 +799,9 @@ namespace Columbus
 	void RegisterFoliageAssetLoaders(AssetSystem& Assets)
 	{
 		const Reflection::Struct* Type = Reflection::FindStruct<HFoliageHeightmap>();
-		Assets.AssetLoaderFunctions[Type] = [](const char* Path, void*) -> void*
+		Assets.AssetLoaders[Type].Make = [](const char* Path, DataStream& File)
 		{
-			return LoadFoliageHeightmapFromFile(Path);
+			return MakeAssetObject(ReadFoliageHeightmap(Path, File));
 		};
 		Assets.AssetUnloaderFunctions[Type] = [](void* Asset)
 		{

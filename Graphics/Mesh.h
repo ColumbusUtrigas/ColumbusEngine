@@ -334,6 +334,10 @@ namespace Columbus
 	// (normals, tangents, UV1 for every vertex)
 	void BuildMeshClusters(MeshPrimitive& Primitive, const MeshImportSettings& Settings);
 
+	// What the GPU upload needs of a loaded mesh, worked out from its CPU geometry: missing streams,
+	// clusters that aren't current, bounds. Touches only the mesh, on any thread.
+	void PrepareMeshRuntimeData(Mesh2& MeshAsset);
+
 	struct MeshSocket
 	{
 		std::string Name;

@@ -848,7 +848,7 @@ namespace Columbus
 					ImGui::TableNextRow();
 					ImGui::TableNextColumn(); ImGui::TextUnformatted(entry.Path.data());
 					ImGui::TableNextColumn(); ImGui::TextUnformatted(entry.Data && entry.Data->Type ? entry.Data->Type->Name : "Unknown");
-					ImGui::TableNextColumn(); ImGui::Text("%d", entry.Data ? entry.Data->RefCount : 0);
+					ImGui::TableNextColumn(); ImGui::Text("%d", entry.Data ? entry.Data->RefCount.load() : 0);
 				}
 				ImGui::EndTable();
 			}

@@ -3,7 +3,10 @@
 #include "Audio/AudioAssets.h"
 #include "Core/Asset.h"
 #include "Core/AsyncIO.h"
+#include "Core/Tasks.h"
+#include "System/File.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -67,18 +70,17 @@ namespace
 		return true;
 	}
 
-	// Points the asset system at a Data folder of the test's own, with Sound loaders that touch no
-	// AudioSystem, and puts back what was there.
+	// Points the asset system at a Data folder of the test's own, with a Sound loader that touches no
+	// AudioSystem, and puts back what was there. Without bStages sounds load from their path.
 	struct HScopedAssetData
 	{
 		std::filesystem::path Root;
 		std::string           PreviousDataPath;
-		AssetSystem::AssetLoaderFn       PreviousLoader;
-		AssetSystem::AssetMemoryLoaderFn PreviousMemoryLoader;
-		AssetSystem::AssetUnloaderFn     PreviousUnloader;
-		bool bHadLoader = false, bHadMemoryLoader = false, bHadUnloader = false;
+		decltype(AssetSystem::AssetLoaders)           PreviousLoaders;
+		decltype(AssetSystem::AssetLoaderFunctions)   PreviousFunctions;
+		decltype(AssetSystem::AssetUnloaderFunctions) PreviousUnloaders;
 
-		explicit HScopedAssetData(const char* Name, bool bMemoryLoader = true)
+		explicit HScopedAssetData(const char* Name, bool bStages = true)
 		{
 			AssetSystem& Assets = AssetSystem::Get();
 			const Reflection::Struct* SoundType = Reflection::FindStruct<Sound>();
@@ -89,30 +91,29 @@ namespace
 			PreviousDataPath = Assets.DataPath;
 			Assets.DataPath  = Root.string();
 
-			if ((bHadLoader = Assets.AssetLoaderFunctions.contains(SoundType)))
-				PreviousLoader = Assets.AssetLoaderFunctions[SoundType];
-			if ((bHadMemoryLoader = Assets.AssetMemoryLoaderFunctions.contains(SoundType)))
-				PreviousMemoryLoader = Assets.AssetMemoryLoaderFunctions[SoundType];
-			if ((bHadUnloader = Assets.AssetUnloaderFunctions.contains(SoundType)))
-				PreviousUnloader = Assets.AssetUnloaderFunctions[SoundType];
+			PreviousLoaders   = Assets.AssetLoaders;
+			PreviousFunctions = Assets.AssetLoaderFunctions;
+			PreviousUnloaders = Assets.AssetUnloaderFunctions;
 
-			Assets.AssetLoaderFunctions[SoundType] = [](const char* Path, void*) -> void* { return LoadSoundAsset(Path); };
-			if (bMemoryLoader)
-				Assets.AssetMemoryLoaderFunctions[SoundType] = [](const char* Path, const u8* Data, u64 Size) -> void* { return LoadSoundAssetFromMemory(Path, Data, Size); };
+			Assets.AssetLoaders.erase(SoundType);
+			if (bStages)
+				Assets.AssetLoaders[SoundType].Make = [](const char* Path, DataStream& File)
+				{
+					return MakeAssetObject(File.GetType() == DataStreamType::Memory ? LoadSoundAssetFromMemory(Path, File.Memory, File.MemorySize) : LoadSoundAsset(Path));
+				};
 			else
-				Assets.AssetMemoryLoaderFunctions.erase(SoundType);
+				Assets.AssetLoaderFunctions[SoundType] = [](const char* Path, void*) -> void* { return LoadSoundAsset(Path); };
 			Assets.AssetUnloaderFunctions[SoundType] = [](void* Asset) { delete static_cast<Sound*>(Asset); };
 		}
 
 		~HScopedAssetData()
 		{
 			AssetSystem& Assets = AssetSystem::Get();
-			const Reflection::Struct* SoundType = Reflection::FindStruct<Sound>();
 			Assets.DataPath = PreviousDataPath;
 
-			if (bHadLoader) Assets.AssetLoaderFunctions[SoundType] = PreviousLoader; else Assets.AssetLoaderFunctions.erase(SoundType);
-			if (bHadMemoryLoader) Assets.AssetMemoryLoaderFunctions[SoundType] = PreviousMemoryLoader; else Assets.AssetMemoryLoaderFunctions.erase(SoundType);
-			if (bHadUnloader) Assets.AssetUnloaderFunctions[SoundType] = PreviousUnloader; else Assets.AssetUnloaderFunctions.erase(SoundType);
+			Assets.AssetLoaders           = PreviousLoaders;
+			Assets.AssetLoaderFunctions   = PreviousFunctions;
+			Assets.AssetUnloaderFunctions = PreviousUnloaders;
 		}
 
 		// Updates the asset system until Ref has loaded (or failed)
@@ -186,8 +187,8 @@ TEST_CASE(AsyncIO, ReadsTheMostUrgentFirst)
 	CHECK_MSG(IO.GetStatus(Stream) == EIOStatus::Pending, "nothing is read while paused");
 	IO.SetPaused(false);
 
-	for (HIORequest Request : { Background, Load1, Stream, Load2 })
-		IO.Wait(Request);
+	// not with Wait, which reads what it waits for next
+	REQUIRE(WaitUntil([&] { return IO.GetStatus(Background) == EIOStatus::Done && IO.GetStatus(Load2) == EIOStatus::Done; }));
 
 	CHECK(IO.GetCompletionIndex(Stream) < IO.GetCompletionIndex(Load1));
 	CHECK_MSG(IO.GetCompletionIndex(Load1) < IO.GetCompletionIndex(Load2), "in order within a priority");
@@ -269,7 +270,7 @@ TEST_CASE(AsyncIO, AssetsLoadInTheBackground)
 	CHECK_MSG(Event->Clips[0].Clip.IsValid(), "its references load with it");
 	Event.Unsubscribe(&Notified);
 
-	// A type with a loader from memory
+	// A type with a loader of its own
 	AssetRef<Sound> Clip("Step.wav");
 	Clip.Resolve(); // shared with the event's: loaded already
 	CHECK(Clip.IsValid() && !Clip.IsLoading());
@@ -335,7 +336,7 @@ TEST_CASE(AsyncIO, FailedLoadsLeaveTheReferenceEmpty)
 	CHECK(Again.IsValid());
 }
 
-TEST_CASE(AsyncIO, TypesWithoutAMemoryLoaderLoadInUpdate)
+TEST_CASE(AsyncIO, TypesWithALoaderFunctionLoadInUpdate)
 {
 	HScopedAssetData Data("AsyncAssetsPath", false);
 	WriteWav(Data.Root / "Path.wav", 11, 480);
@@ -347,4 +348,105 @@ TEST_CASE(AsyncIO, TypesWithoutAMemoryLoaderLoadInUpdate)
 
 	AssetSystem::Get().Update();
 	CHECK(Clip.IsValid() && !Clip.IsLoading());
+}
+
+// An event with a clip, both loading in stages of the test's own
+TEST_CASE(AsyncIO, AssetsFinishAfterWhatTheyReferTo)
+{
+	HScopedAssetData Data("AsyncAssetsStages");
+	AssetSystem& Assets = AssetSystem::Get();
+	WriteWav(Data.Root / "A.wav", 1, 480);
+	WriteText(Data.Root / "A.csnd", R"({ "0_type_guid": "26F098D7-DB05-41F2-B255-B9D0FC85FC1A", "0_version": 2,
+	"Clips": [ { "Clip": "D8CFCF19-4688-4039-BC40-81C4B796C254===A.wav", "Weight": 1.0 }, { "Clip": "D8CFCF19-4688-4039-BC40-81C4B796C254===None.wav", "Weight": 1.0 } ] })");
+
+	std::vector<std::string> Finished;
+	std::atomic<int> MadeOnMain = 0;
+	const auto MakeSound = Assets.AssetLoaders[Reflection::FindStruct<Sound>()].Make;
+	Assets.AssetLoaders[Reflection::FindStruct<Sound>()].Make = [&, MakeSound](const char* Path, DataStream& File)
+	{
+		MadeOnMain += TaskSystem::IsMainThread() ? 1 : 0;
+		return MakeSound(Path, File);
+	};
+	Assets.AssetLoaders[Reflection::FindStruct<Sound>()].Finish = [&](const char*, AssetObject Object, void*) { Finished.push_back("Clip"); return Object.release(); };
+	bool bClipThere = false;
+	Assets.AssetLoaders[Reflection::FindStruct<SoundEvent>()].Finish = [&](const char*, AssetObject Object, void*)
+	{
+		Finished.push_back("Event");
+		bClipThere = static_cast<SoundEvent*>(Object.get())->Clips[0].Clip.IsValid();
+		return Object.release();
+	};
+
+	const std::vector<std::string> Order = { "Clip", "Event" };
+	{
+		AssetRef<SoundEvent> Event("A.csnd");
+		Event.LoadAsync();
+		// one thing per update
+		REQUIRE(WaitUntil([&] { Assets.Update(0.0); return !Event.IsLoading(); }));
+		CHECK(Event.IsValid() && bClipThere);
+		CHECK(Finished == Order);
+		CHECK_MSG(MadeOnMain == 0, "made by a worker");
+		CHECK_MSG(!Event->Clips[1].Clip.IsValid(), "one that isn't there doesn't hold the rest");
+	}
+	CHECK_MSG(Assets.LoadedAssets.empty() || (!Assets.HasPath("A.csnd") && !Assets.HasPath("A.wav") && !Assets.HasPath("None.wav")), "all let go");
+
+	// The same when waited for, and when loaded at once
+	for (const bool bAsync : { true, false })
+	{
+		Finished.clear();
+		bClipThere = false;
+		AssetRef<SoundEvent> Event("A.csnd");
+		if (bAsync)
+			Event.LoadAsync();
+		Event.Resolve();
+		CHECK(Event.IsValid() && bClipThere);
+		CHECK(Finished == Order);
+	}
+
+	// Dropped at each point on the way
+	for (int Updates = 0; Updates < 6; Updates++)
+	{
+		{
+			AssetRef<SoundEvent> Event("A.csnd");
+			Event.LoadAsync();
+			for (int i = 0; i < Updates; i++)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				Assets.Update(0.0);
+			}
+		}
+		CHECK(!Assets.HasPath("A.csnd") && !Assets.HasPath("A.wav") && Assets.GetLoadingCount() == 0);
+	}
+}
+
+// Copies of a reference to a loading asset don't wait for it
+TEST_CASE(AsyncIO, CopiesOfLoadingReferencesShareTheLoad)
+{
+	HScopedAssetData Data("AsyncAssetsCopy");
+	WriteWav(Data.Root / "Copy.wav", 5, 480);
+
+	AsyncIO::Get().SetPaused(true);
+	AssetRef<Sound> First("Copy.wav");
+	First.LoadAsync();
+	AssetRef<Sound> Second = First; // with the reads paused, waiting would hang
+	CHECK(Second.IsLoading() && Second.Record == First.Record);
+	First.Unload();
+	CHECK(Second.IsLoading());
+	AsyncIO::Get().SetPaused(false);
+
+	REQUIRE(Data.FinishLoading(Second));
+	CHECK(Second.IsValid());
+}
+
+TEST_CASE(AsyncIO, ReadsWithAFunction)
+{
+	AsyncIO IO;
+	const std::string Path = WriteBytes(Testing::GetTempDirectory() / "AsyncIO/Function.bin", MakeBytes(100, 1));
+
+	u64 Size = 0;
+	const HIORequest Good = IO.Request(Path, EIOPriority::Load, [&](const std::string& File, std::string&) { Size = std::filesystem::file_size(File); return true; });
+	const HIORequest Bad  = IO.Request(Path, EIOPriority::Load, [](const std::string&, std::string& OutError) { OutError = "no"; return false; });
+	IO.Wait(Good);
+	IO.Wait(Bad);
+	CHECK(Size == 100 && IO.GetStatus(Good) == EIOStatus::Done);
+	CHECK(IO.GetStatus(Bad) == EIOStatus::Failed && IO.GetError(Bad) == "no");
 }

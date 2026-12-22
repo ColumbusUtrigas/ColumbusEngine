@@ -47,6 +47,7 @@ namespace Columbus
 	};
 
 	HFoliageHeightmap* LoadFoliageHeightmapFromFile(const char* Path);
+	HFoliageHeightmap* ReadFoliageHeightmap(const char* Path, DataStream& File); // on any thread
 	bool SaveFoliageHeightmapToFile(const HFoliageHeightmap& Heightmap, const char* Path);
 
 	// <level folder>/<level name>_Foliage_<volume guid>.cfoliage, relative to the data folder.

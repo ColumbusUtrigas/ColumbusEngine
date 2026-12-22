@@ -254,17 +254,24 @@ namespace Columbus
 				return nullptr;
 			}
 
-			Mesh2* Mesh = new Mesh2();
-			if (!Reflection_DeserialiseStructBinary(Stream, *Mesh))
-			{
-				delete Mesh;
-				Log::Error("Couldn't deserialize mesh asset %s", Path);
-				return nullptr;
-			}
-
-			PostProcessMeshAsset(*Mesh);
-			return Mesh;
+			return ReadMeshAsset(Path, Stream);
 		}
+	}
+
+	Mesh2* ReadMeshAsset(const char* Path, DataStream& File)
+	{
+		PROFILE_SCOPE("Unpack mesh", Loading);
+		PROFILE_TEXT("%s", Path);
+		Mesh2* Mesh = new Mesh2();
+		if (!Reflection_DeserialiseStructBinary(File, *Mesh))
+		{
+			delete Mesh;
+			Log::Error("Couldn't deserialize mesh asset %s", Path);
+			return nullptr;
+		}
+
+		PostProcessMeshAsset(*Mesh);
+		return Mesh;
 	}
 
 	Mesh2* LoadMeshAssetFromFile(const char* Path)

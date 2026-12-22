@@ -7,6 +7,8 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -20,16 +22,27 @@
 // AssetSystem should not be used directly as much as possible, use AssetRef instead
 // By default, AssetSystem will treat any asset as a serialised struct, but you can register custom loaders and unloaders for specific types (like textures and sounds)
 //
-// Loading in the background: AssetRef::LoadAsync reads the file on the IO thread (AsyncIO) and returns
-// at once; the asset is made on the main thread by AssetSystem::Update once the bytes are in, after
-// which Get() returns it and the record's subscribers are told. Types with a loader from memory
-// (AssetMemoryLoaderFunctions; reflected JSON structs have one built in) are made from those bytes;
-// the others are loaded from their path in Update. Resolve on an asset still loading waits for it.
+// Loading goes in stages, described per type (AssetLoader), so that most of it runs off the main thread:
+//
+//   read      the IO thread reads the file (AsyncIO)
+//   make      a worker makes the asset from it (Core/Tasks.h), touching nothing else
+//   wait      for the assets it refers to, which load the same way, each started here
+//   finish    the main thread gives it what it shares: GPU slots and memory
+//
+// AssetRef::LoadAsync starts that and returns; AssetSystem::Update takes the main thread's part, once a
+// frame and within a budget. Then Get() returns the asset and the record's subscribers are told: a
+// loaded asset is a complete one, with everything it refers to.
+//
+// AssetRef::Resolve does the same stages at once, where it's called. On an asset that is still loading
+// it waits for that, first in line. A type with a loader function instead (AssetLoaderFn) loads from
+// its path, all on the main thread.
 
 namespace Columbus
 {
 
 	struct AssetSystem;
+	struct DataStream;
+	template <typename T> struct AssetRef;
 
 	struct AssetSubscriber
 	{
@@ -37,16 +50,73 @@ namespace Columbus
 		std::function<void(void* Asset)> Callback;
 	};
 
+	// An object of any type that knows how to delete itself
+	using AssetObject = std::unique_ptr<void, std::function<void(void*)>>;
+
+	template <typename T>
+	AssetObject MakeAssetObject(T* Object)
+	{
+		return AssetObject(Object, [](void* Data) { delete static_cast<T*>(Data); });
+	}
+
+	using AssetTime        = std::chrono::steady_clock::time_point;
+	using AssetReferenceFn = std::function<void(AssetRef<void>& Ref, const Reflection::Struct* Type)>;
+
+	// How a type is loaded, see above.
+	struct AssetLoader
+	{
+		// Files with this extension only (".cas"); the others go to AssetLoaderFunctions. Empty: all.
+		std::string Extension;
+
+		// Makes an object of the asset's type (or one derived from it, or anything with References and
+		// Finish) from its file, with the paths of
+		// what it refers to not resolved. Null, logged, when it can't. On a worker: it touches nothing shared.
+		// Empty: the type is a reflected struct saved as JSON.
+		std::function<AssetObject(const char* Path, DataStream& File)> Make;
+
+		// Make wants a part of a large file: it gets the file itself, on the IO thread, instead of the
+		// whole of it in memory on a worker. It should do little more than read.
+		bool bReadsParts = false;
+
+		// Calls Fn for each asset the object refers to. Empty: those in its reflected fields; needed
+		// when Make gives something else than the asset's type.
+		std::function<void(void* Object, const AssetReferenceFn& Fn)> References;
+
+		// Main thread, with what the object refers to loaded, before Finish: a part of the work for an
+		// asset that takes long to finish, until about End. Called again, in later frames, until it
+		// returns true. Empty: Finish does it all.
+		std::function<bool(void* Object, AssetTime End)> Step;
+
+		// Main thread, with what the object refers to loaded: returns the asset, the object itself
+		// (released) or one made from it. Null when it can't. Empty: the object is the asset.
+		// Previous as for AssetSystem::AssetLoaderFn.
+		std::function<void*(const char* Path, AssetObject Object, void* Previous)> Finish;
+	};
+
+	// Of an asset loading in the background, shared with the tasks that work on it
+	struct AssetLoad
+	{
+		AssetObject     Object{ nullptr, nullptr }; // made
+		EIOPriority     Priority = EIOPriority::Load;
+
+		// main thread
+		HTask                            Task;      // done when the asset is made; none: loaded from its path
+		bool                             bReferencesStarted = false;
+		bool                             bFinishing = false; // being made on the main thread
+		std::vector<struct AssetRecord*> WaitsFor;  // of what it refers to, what was still loading
+	};
+
 	struct AssetRecord
 	{
 		std::string Path;
 		const Reflection::Struct* Type = nullptr;
 		void* Asset = nullptr;
-		int RefCount = 0;
+		std::atomic<int> RefCount = 0; // workers copy references of loaded assets
 
 		// Loading in the background (AssetRef::LoadAsync): Asset is null until Update makes it
 		bool       bLoading = false;
 		HIORequest LoadRequest; // the read of its file; none for types loaded from their path
+		std::shared_ptr<AssetLoad> Load;
 
 		std::vector<AssetRecord*> Dependencies;
 		std::vector<AssetRecord*> Dependents;
@@ -91,9 +161,15 @@ namespace Columbus
 			Unload();
 			Path = Other.Path;
 
-			if (Other.Record != nullptr)
+			if (Other.Record != nullptr && Other.Record->Path == Path)
 			{
-				Resolve(); // increase refcount
+				// The same record, also when it is still loading
+				Record = Other.Record;
+				Record->RefCount++;
+			}
+			else if (Other.Record != nullptr)
+			{
+				Resolve(); // the path was changed since
 			}
 
 			return *this;
@@ -268,8 +344,12 @@ namespace Columbus
 
 		void LoadRefAsync(AssetRef<void>& Ref, const Reflection::Struct* Type, EIOPriority Priority);
 
-		// Once a frame on the main thread: makes the assets whose files have been read.
+		// Once a frame on the main thread: takes the main thread's part of what loads in the background,
+		// for at most this long, but at least one asset (CVar assets.MainBudget). The rest stay for the
+		// next frame.
 		void Update();
+		void Update(double BudgetMilliseconds);
+		static double GetMainBudget(); // milliseconds, from the CVar
 
 		// Assets loading in the background
 		u32 GetLoadingCount() const { return (u32)Loading.size(); }
@@ -345,13 +425,11 @@ namespace Columbus
 		// a loader can hand over what should keep its identity (e.g. GPU slots) on success.
 		using AssetLoaderFn = std::function<void* (const char* Path, void* Previous)>;
 		using AssetUnloaderFn = std::function<void(void* Asset)>;
-		// Makes an asset from its file's bytes, read in the background. Path names it, for messages.
-		using AssetMemoryLoaderFn = std::function<void* (const char* Path, const u8* Data, u64 Size)>;
 
 		std::unordered_map<const Reflection::Struct*, const char*>     AssetExtensions; // for asset picker
+		std::unordered_map<const Reflection::Struct*, AssetLoader>     AssetLoaders; // none, and no function: a reflected JSON struct
 		std::unordered_map<const Reflection::Struct*, AssetLoaderFn>   AssetLoaderFunctions;
 		std::unordered_map<const Reflection::Struct*, AssetUnloaderFn> AssetUnloaderFunctions;
-		std::unordered_map<const Reflection::Struct*, AssetMemoryLoaderFn> AssetMemoryLoaderFunctions;
 
 		std::string SourceDataPath; // path to the source data folder, used for relative paths
 		std::string DataPath; // baked data path
@@ -364,8 +442,12 @@ namespace Columbus
 
 	private:
 		void* LoadAssetObject(const std::string& Path, const Reflection::Struct* Type, void* Previous);
-		// Makes a loading record's asset: waits for its read with bWait, else false while it isn't in.
-		bool FinishLoad(AssetRecord* Record, bool bWait);
+		// The type's loader for the file, null when it goes to the functions
+		const AssetLoader* FindLoader(const std::string& Path, const Reflection::Struct* Type) const;
+		std::string        GetRealPath(const std::string& Path) const;
+		// Takes a loading record on as far as it goes: true once it isn't loading any more. With bWait
+		// it gets there now, else it stops at about End.
+		bool FinishLoad(AssetRecord* Record, bool bWait, AssetTime End = AssetTime::max());
 	};
 
 	// Keeps every asset loaded at its creation loaded until it is destroyed, so that what is unloaded

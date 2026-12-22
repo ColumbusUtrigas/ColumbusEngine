@@ -3,6 +3,7 @@
 #include "Common/Image/Image.h"
 #include "Lib/bc7enc/rgbcx.h"
 #include "Core/CVar.h"
+#include "Core/Platform.h"
 #include "Core/Reflection.h"
 #include "Core/Serialisation.h"
 #include "Core/Stacktrace.h"
@@ -240,6 +241,37 @@ TEST_CASE(Core, SerialisationJsonRoundTrip)
 	nlohmann::json Resaved;
 	Reflection_SerialiseStructJson(Loaded, Resaved);
 	CHECK_MSG(Json == Resaved, "re-serialised JSON must match the original");
+}
+
+// Fields added to a type after a file was saved keep their defaults and are counted by type
+TEST_CASE(Core, SerialisationJsonCountsMissingFields)
+{
+	TestStruct Source = MakeSerialisationFixture();
+	Source.NestedArray.resize(3);
+
+	nlohmann::json Json;
+	Reflection_SerialiseStructJson(Source, Json);
+	Json.erase("b");
+	Json["Nested"].erase("Id");
+	for (nlohmann::json& Element : Json["NestedArray"])
+		Element.erase("Id");
+
+	TestStruct Loaded;
+	Loaded.b = 77;
+	HMissingFields Missing;
+	Reflection_DeserialiseStructJson(Loaded, Json, &Missing);
+	CHECK_MSG(Loaded.b == 77 && Loaded.c == Source.c && Loaded.NestedArray.size() == 3, "the others are read");
+	CHECK_MSG(Missing.Counts.size() == 2, "each field once");
+	CHECK_MSG((Missing.Counts[{ "TestStruct", "b" }] == 1 && Missing.Counts[{ "TestInner", "Id" }] == 4), "with how often");
+}
+
+TEST_CASE(Core, RunCommandReadsOutput)
+{
+	std::vector<std::string> Lines;
+	const int Result = RunCommand("echo one&& echo \"two words\" 1>&2&& exit 3", [&](const std::string& Line) { Lines.push_back(Line); });
+	CHECK_MSG(Result == 3, "the command's exit code");
+	REQUIRE_MSG(Lines.size() == 2, "a call per line, errors too");
+	CHECK_MSG(Lines[0] == "one" && Lines[1].find("two words") != std::string::npos, "without line ends");
 }
 
 // Loading into an object that already holds data replaces its arrays (editor undo restores live objects).

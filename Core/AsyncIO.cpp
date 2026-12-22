@@ -40,7 +40,19 @@ namespace Columbus
 		State->Path   = Path;
 		State->Offset = Offset;
 		State->Size   = Size;
+		return Add(std::move(State), Priority);
+	}
 
+	HIORequest AsyncIO::Request(const std::string& Path, EIOPriority Priority, ReadFn Read)
+	{
+		auto State = std::make_shared<HRequestState>();
+		State->Path   = Path;
+		State->Reader = std::move(Read);
+		return Add(std::move(State), Priority);
+	}
+
+	HIORequest AsyncIO::Add(std::shared_ptr<HRequestState> State, EIOPriority Priority)
+	{
 		{
 			std::lock_guard Lock(Mutex);
 			State->Id = NextId++;
@@ -110,6 +122,12 @@ namespace Columbus
 	void AsyncIO::Wait(HIORequest Request)
 	{
 		std::unique_lock Lock(Mutex);
+		if (auto It = Requests.find(Request.Id); It != Requests.end() && It->second->Status == EIOStatus::Pending)
+		{
+			for (auto& Queue : Queues)
+				std::erase(Queue, It->second);
+			Queues[0].push_front(It->second);
+		}
 		WorkDone.wait(Lock, [&]
 		{
 			auto It = Requests.find(Request.Id);
@@ -174,12 +192,24 @@ namespace Columbus
 			const std::string Path   = Next->Path;
 			const u64         Offset = Next->Offset;
 			const u64         Size   = Next->Size;
+			ReadFn            Reader = std::move(Next->Reader);
 
 			// Read without the lock: new requests and polling go on meanwhile
 			Lock.unlock();
 			std::vector<u8> Bytes;
 			std::string     Error;
-			const bool      bRead = Read(Path, Offset, Size, Bytes, Error);
+			bool            bRead = false;
+			if (Reader)
+			{
+				PROFILE_SCOPE("Read file", Loading);
+				PROFILE_TEXT("%s", Path.c_str());
+				bRead = Reader(Path, Error);
+				Reader = {}; // it may own what it read into
+			}
+			else
+			{
+				bRead = Read(Path, Offset, Size, Bytes, Error);
+			}
 			Lock.lock();
 
 			if (!Next->bCancelled)

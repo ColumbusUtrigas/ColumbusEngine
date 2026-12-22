@@ -1,5 +1,8 @@
 #include "TestFramework.h"
 
+#include <chrono>
+#include <thread>
+
 #include "Core/Reflection.h"
 #include "Core/Serialisation.h"
 #include "Common/Image/Image.h"
@@ -13,6 +16,7 @@
 #include "Scene/Project.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -51,6 +55,21 @@ class AStage3PrefabRootThing : public ALevelThing
 	using Super = ALevelThing;
 public:
 	int RootValue = 0;
+
+	static inline std::atomic<int> PreparedCount = 0;
+	static inline int              CreatedCount = 0;
+
+	virtual void OnPrepareAsync() override
+	{
+		Super::OnPrepareAsync();
+		PreparedCount++;
+	}
+
+	virtual void OnCreate() override
+	{
+		Super::OnCreate();
+		CreatedCount++;
+	}
 };
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(AStage3PrefabRootThing, ALevelThing, 1, "AE8CC55C-98D4-49B7-98B8-B43E4E321E5E");
 
@@ -1830,4 +1849,104 @@ TEST_CASE(World, RaysFindBodiesByTheirLayers)
 
 	for (Rigidbody* Body : { Prop, Wall, Blocker, Picking })
 		RemoveTestBox(World, Body);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Levels loading in the background
+
+TEST_CASE(World, LevelsLoadInTheBackground)
+{
+	EngineWorld& World = GetTestWorld();
+	const std::filesystem::path TestDir = GetPrefabTestDirectory();
+	const std::filesystem::path LevelPath = TestDir / "async_level.clvl";
+
+	CloseCurrentLevelDocument();
+	REQUIRE(SaveTemplatePrefab(World, TestDir / "async_prefab.clvl"));
+	World.ClearWorld();
+
+	// A level of two prefab instances, a light and a light below it
+	for (int i = 0; i < 2; i++)
+	{
+		ALevelThing* Instance = World.AddLevelInstance(AssetRef<HLevel>("PrefabTests/async_prefab.clvl"));
+		REQUIRE(Instance != nullptr);
+		Instance->Guid = HGuid();
+		Instance->Trans.Position = Vector3((float)i, 0.0f, 0.0f);
+	}
+	ALight* Parent = new ALight();
+	ALight* Child  = new ALight();
+	for (ALight* Light : { Parent, Child })
+	{
+		Light->World = &World;
+		Light->Guid  = HGuid();
+		World.AddThing(Light);
+	}
+	REQUIRE(World.SetThingParent(Child, Parent));
+	const u64 ParentGuid = Parent->Guid, ChildGuid = Child->Guid;
+	World.SaveWorldLevel(LevelPath.string().c_str());
+	const size_t ThingCount = World.AllThings.Size();
+	World.ClearWorld();
+	REQUIRE(!World.Assets.HasPath("PrefabTests/async_prefab.clvl"));
+
+	const auto Finish = [&](HLevelLoad& Load)
+	{
+		float Progress = 0.0f;
+		for (int i = 0; i < 5000 && !Load.IsReady() && !Load.HasFailed(); i++)
+		{
+			World.UpdateLoading();
+			CHECK(Load.GetProgress() >= Progress);
+			Progress = Load.GetProgress();
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+	};
+	const auto CheckWorld = [&]
+	{
+		CHECK(World.AllThings.Size() == ThingCount);
+		CHECK(CountThingsByExactType(World, Reflection::FindStruct<AStage3PrefabRootThing>()) == 2);
+		AThing* LoadedChild = World.FindThingByGuid(ChildGuid);
+		CHECK(LoadedChild != nullptr && LoadedChild->Parent != nullptr && (u64)LoadedChild->Parent->Guid == ParentGuid);
+	};
+
+	// Asked for, ready some updates later, applied
+	AStage3PrefabRootThing::PreparedCount = 0;
+	AStage3PrefabRootThing::CreatedCount  = 0;
+	std::shared_ptr<HLevelLoad> Load = World.LoadLevelAsync(LevelPath.string());
+	Finish(*Load);
+	REQUIRE(Load->IsReady());
+	CHECK_MSG(AStage3PrefabRootThing::PreparedCount == 2 && AStage3PrefabRootThing::CreatedCount == 0, "prepared, not created");
+	CHECK(Load->GetProgress() == 1.0f);
+	CHECK_MSG(World.AllThings.Size() == 0, "nothing of it is in the world before");
+	HLevel* Level = World.ApplyLevel(*Load);
+	REQUIRE(Level != nullptr);
+	CheckWorld();
+	CHECK_MSG(AStage3PrefabRootThing::PreparedCount == 2 && AStage3PrefabRootThing::CreatedCount == 2, "created with what was prepared");
+	CHECK_MSG(World.ApplyLevel(*Load) == nullptr, "only once");
+	World.ClearWorld();
+	DeleteLoadedLevelShellAfterWorldClear(Level);
+
+	// Applied at once: waits
+	Load = World.LoadLevelAsync(LevelPath.string());
+	Level = World.ApplyLevel(*Load);
+	REQUIRE(Level != nullptr);
+	CheckWorld();
+	World.ClearWorld();
+	DeleteLoadedLevelShellAfterWorldClear(Level);
+
+	// Let go of on the way, and once ready
+	for (int Updates : { 0, 1, 2, 3, 5000 })
+	{
+		Load = World.LoadLevelAsync(LevelPath.string());
+		for (int i = 0; i < Updates && !Load->IsReady(); i++)
+		{
+			World.UpdateLoading();
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		Load = nullptr;
+		CHECK(World.Assets.GetLoadingCount() == 0 && !World.Assets.HasPath("PrefabTests/async_prefab.clvl"));
+	}
+
+	// Not there
+	Load = World.LoadLevelAsync("PrefabTests/no_such_level.clvl");
+	Finish(*Load);
+	CHECK(Load->HasFailed());
+	CHECK(World.ApplyLevel(*Load) == nullptr);
 }

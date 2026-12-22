@@ -35,6 +35,11 @@ namespace Columbus
 		static void Command(const char* Fmt, ...);
 		static void _InternalStack(const char* Fmt, ...);
 
+		// For command-line use of a program that has no console: prints to the terminal it was started
+		// from, unless its output is redirected already. Without a terminal its output goes nowhere, but
+		// stdout and stderr are open either way.
+		static void AttachTerminal();
+
 		// Main thread only: also takes in messages logged on other threads since the last call.
 		static std::vector<Msg>& GetData();
 		static std::string GetDataAsString();

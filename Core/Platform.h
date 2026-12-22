@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,10 @@ namespace Columbus
 		void* Handle = nullptr; // Windows: the process handle
 		int Pid = 0;
 	};
+
+	// Runs a line of the system's command shell and waits for it, without a console window. OnLine (may be
+	// empty) gets each line it prints, errors too. Its exit code; -1 when it didn't start.
+	int RunCommand(const std::string& Command, const std::function<void(const std::string&)>& OnLine = {});
 
 	#define USE_SIMD_EXTENSIONS 1
 

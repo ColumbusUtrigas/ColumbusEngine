@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <unordered_set>
 #include "Reflection.h"
 #include "Blob.h"
 #include "Guid.h"
@@ -265,6 +267,21 @@ namespace Reflection
 		}
 	}
 
+	// Visited: types may contain arrays of themselves
+	static bool FindThingRefs(const Struct& Type, std::unordered_set<const Struct*>& Visited)
+	{
+		if (!Visited.insert(&Type).second)
+			return false;
+
+		return std::any_of(Type.Fields.begin(), Type.Fields.end(), [&](const Field& F)
+		{
+			const Field& Value = F.Type == FieldType::Array && F.Array != nullptr ? F.Array->ElementField : F;
+			if (Value.Type == FieldType::ThingRef || Value.Type == FieldType::Array) // arrays of arrays aren't looked into
+				return true;
+			return Value.Type == FieldType::Struct && Value.Struct != nullptr && !Value.Struct->IsNativeBinary && FindThingRefs(*Value.Struct, Visited);
+		});
+	}
+
 	void Initialise()
 	{
 		using namespace Columbus;
@@ -333,8 +350,11 @@ namespace Reflection
 			}
 		}
 
-		auto inst = ReflectionData::Instance();
-		int asd = 123;
+		for (Struct* sstruct : ReflectionData::Instance().AllStructs)
+		{
+			std::unordered_set<const Struct*> Visited;
+			sstruct->bHasThingRefs = FindThingRefs(*sstruct, Visited);
+		}
 	}
 
 }

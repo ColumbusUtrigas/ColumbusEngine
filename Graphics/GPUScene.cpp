@@ -237,7 +237,7 @@ namespace Columbus
 		*Deform = {};
 	}
 
-	static GPUMeshDeform* CreateSceneMeshDeform(SPtr<DeviceVulkan> Device, const Mesh2* MeshAsset, const MeshPrimitive& Primitive, const std::string& DebugName)
+	static GPUMeshDeform* CreateSceneMeshDeform(SPtr<DeviceVulkan> Device, const Mesh2* MeshAsset, const MeshPrimitive& Primitive)
 	{
 		if (Device == nullptr || MeshAsset == nullptr)
 			return nullptr;
@@ -249,6 +249,10 @@ namespace Columbus
 		const bool bMorphed = GPU.MorphDeltas != 0 && GPU.MorphTargetCount > 0;
 		if (GPU.Geometry == 0 || (!bSkinned && !bMorphed))
 			return nullptr;
+
+		std::string DebugName = std::filesystem::path(MeshAsset->SourcePath).filename().string();
+		if (!Primitive.Name.empty())
+			DebugName += DebugName.empty() ? Primitive.Name : (" " + Primitive.Name);
 
 		// One range of the geometry pool: the instance's header, then the deform outputs, LOD 0's
 		// positions, previous positions and normals, starting as the rest pose, and every LOD's
@@ -666,13 +670,7 @@ namespace Columbus
 			Mesh.VisibleInMainView = State.VisibleInMainView;
 			Mesh.DecalLayers = State.DecalLayers;
 
-			std::string DebugName;
-			if (!MeshAsset.SourcePath.empty())
-				DebugName = std::filesystem::path(MeshAsset.SourcePath).filename().string();
-			if (!Primitive.Name.empty())
-				DebugName += DebugName.empty() ? Primitive.Name : (" " + Primitive.Name);
-
-			Mesh.Deform = CreateSceneMeshDeform(Device, &MeshAsset, Primitive, DebugName);
+			Mesh.Deform = CreateSceneMeshDeform(Device, &MeshAsset, Primitive);
 			StoredInstance->Primitives.push_back(Meshes.Add(Mesh));
 			MarkMeshChanged(StoredInstance->Primitives.back());
 		}

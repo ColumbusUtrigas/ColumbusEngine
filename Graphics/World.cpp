@@ -66,6 +66,37 @@ namespace Columbus
 		Reflection::EnforceTypeLinkage<AFoliageVolume>();
 	}
 
+	// An asset something refers to, to load it
+	struct HAssetReference
+	{
+		AssetRef<void>            Ref;
+		const Reflection::Struct* Type = nullptr;
+	};
+
+	// What a level file has, read on any thread, and how far the main thread is with it. See Loading levels
+	struct HLevelFile
+	{
+		// As saved: made of the file alone, with no assets loaded and no world
+		struct HSavedThing
+		{
+			AThing* Thing      = nullptr; // null when taken into the level, or of an unknown type
+			u64     ParentGuid = 0;
+		};
+
+		std::string                  Path;
+		std::vector<HAssetReference> References;      // all of the level's, kept loaded until it has them itself
+		std::string                  DefaultLighting; // next to the level, if it's there
+		std::unique_ptr<HLevel>      Level;           // its settings and instance template, then its things
+		std::vector<HSavedThing>     Things;
+		size_t                       NextThing = 0;
+		std::vector<u64>             ParentGuids;     // of the level's things
+		bool                         bHasSettings = false; // the level's settings have their assets
+
+		~HLevelFile();
+	};
+	static std::unique_ptr<HLevelFile> ReadLevelFile(const AssetSystem& Assets, const char* Path, DataStream& Stream);
+	static bool CreateLevelThings(EngineWorld* World, HLevelFile& File, AssetTime End);
+
 	EngineWorld::EngineWorld(SPtr<DeviceVulkan> InDevice, bool EnableAudioPlayback) : Assets(AssetSystem::Get()), Audio(EnableAudioPlayback), Device(InDevice)
 	{
 		PROFILE_SCOPE("Create world", Loading);
@@ -83,12 +114,9 @@ namespace Columbus
 			RegisterAudioAssetLoaders(Assets, Audio);
 			RegisterFoliageAssetLoaders(Assets);
 
-			Assets.AssetLoaderFunctions[Reflection::FindStruct<Texture2>()] = [this](const char* Path, void* Previous) -> void*
+			// A texture made for its asset: counted, in the bindless table, and streaming when only its tail is there
+			const auto AddTexture = [this](Texture2* tex, const char* Path, void* Previous) -> void*
 			{
-				StreamingSystem* Streaming = Device->Streaming;
-				const bool bStream = Streaming != nullptr && StreamingSystem::IsTextureStreamingEnabled();
-				PROFILE_SCOPE("Create texture", Loading);
-				Texture2* tex = LoadTextureAssetForRuntime(Device, Path, bStream);
 				if (!tex)
 					return nullptr;
 				AddProfilingMemory(MemoryCounter_SceneTextures, tex->GetSize());
@@ -106,9 +134,30 @@ namespace Columbus
 				}
 
 				// loaded with only its tail mips: the rest stream in
-				if (bStream && tex->GetDesc().Mips < (u32)tex->Cooked.Mips)
-					Streaming->RegisterTexture(tex, Path);
+				if (Device->Streaming != nullptr && StreamingSystem::IsTextureStreamingEnabled() && tex->GetDesc().Mips < (u32)tex->Cooked.Mips)
+					Device->Streaming->RegisterTexture(tex, Path);
 				return tex;
+			};
+			Assets.AssetLoaderFunctions[Reflection::FindStruct<Texture2>()] = [this, AddTexture](const char* Path, void* Previous) -> void*
+			{
+				PROFILE_SCOPE("Create texture", Loading);
+				return AddTexture(LoadTextureAssetForRuntime(Device, Path), Path, Previous); // a source file
+			};
+			AssetLoader& TextureLoader = Assets.AssetLoaders[Reflection::FindStruct<Texture2>()];
+			TextureLoader.Extension   = ".cas";
+			TextureLoader.bReadsParts = true;
+			TextureLoader.Make = [](const char* Path, DataStream& File) -> AssetObject
+			{
+				return MakeAssetObject(ReadTextureTail(Path, File));
+			};
+			TextureLoader.Finish = [this, AddTexture](const char* Path, AssetObject Object, void* Previous) -> void*
+			{
+				PROFILE_SCOPE("Create texture", Loading);
+				const HTextureTail& Tail = *static_cast<const HTextureTail*>(Object.get());
+				// without streaming all of it is needed
+				const bool bStream = Device->Streaming != nullptr && StreamingSystem::IsTextureStreamingEnabled();
+				Texture2* tex = bStream || Tail.FirstMip == 0 ? CreateTextureFromTail(Device, Path, Tail) : LoadTextureAssetForRuntime(Device, Path);
+				return AddTexture(tex, Path, Previous);
 			};
 			Assets.AssetUnloaderFunctions[Reflection::FindStruct<Texture2>()] = [this](void* Asset)
 			{
@@ -122,30 +171,10 @@ namespace Columbus
 
 			Assets.AssetExtensions[Reflection::FindStruct<Texture2>()] = "cas,dds,png,jpg,jpeg,exr,hdr,tiff,tga,bmp";
 
-			Assets.AssetLoaderFunctions[Reflection::FindStruct<Material>()] = [this](const char* Path, void* Previous) -> void*
+			// read as any reflected struct, its textures loaded with it
+			Assets.AssetLoaders[Reflection::FindStruct<Material>()].Finish = [this](const char*, AssetObject Object, void* Previous) -> void*
 			{
-				std::ifstream fs(Path);
-				if (!fs.is_open())
-				{
-					Log::Error("Couldn't load material asset %s", Path);
-					return nullptr;
-				}
-
-				nlohmann::json json;
-				fs >> json;
-				fs.close();
-
-				const Reflection::Struct* MaterialType = Reflection::FindStruct<Material>();
-				std::string Guid = json["0_type_guid"];
-				if (Guid != MaterialType->Guid)
-				{
-					Log::Error("Material asset type mismatch for %s: expected %s, got %s", Path, MaterialType->Guid, Guid.c_str());
-					return nullptr;
-				}
-
-				Material* Mat = new Material();
-				Reflection_DeserialiseStructJson((char*)Mat, MaterialType, json);
-				Assets.ResolveStructAssetReferences(MaterialType, Mat);
+				Material* Mat = static_cast<Material*>(Object.release());
 
 				// a reload keeps the material slot, so meshes drawing it follow
 				if (Material* Old = static_cast<Material*>(Previous))
@@ -176,7 +205,7 @@ namespace Columbus
 			};
 			Assets.AssetLoaderFunctions[Reflection::FindStruct<Mesh2>()] = [this](const char* Path, void*) -> void*
 			{
-				Mesh2* Mesh = LoadMeshAssetFromFile(Path);
+				Mesh2* Mesh = LoadMeshAssetFromFile(Path); // a source file
 				if (Mesh == nullptr)
 					return nullptr;
 
@@ -184,11 +213,43 @@ namespace Columbus
 				BuildMeshRuntimeResources(Mesh, std::filesystem::path(Path).filename().string());
 				return Mesh;
 			};
+			AssetLoader& MeshLoader = Assets.AssetLoaders[Reflection::FindStruct<Mesh2>()];
+			MeshLoader.Extension = ".cas";
+			MeshLoader.Make = [](const char* Path, DataStream& File) -> AssetObject
+			{
+				Mesh2* Mesh = ReadMeshAsset(Path, File);
+				if (Mesh != nullptr)
+					PrepareMeshRuntimeData(*Mesh);
+				return MakeAssetObject(Mesh);
+			};
+			MeshLoader.Finish = [this](const char* Path, AssetObject Object, void*) -> void*
+			{
+				PROFILE_SCOPE("Create mesh resources", Loading);
+				Mesh2* Mesh = static_cast<Mesh2*>(Object.release());
+				UploadMeshRuntimeResources(Mesh, std::filesystem::path(Path).filename().string());
+				return Mesh;
+			};
 			Assets.AssetExtensions[Reflection::FindStruct<Mesh2>()] = "cas,obj";
 
-			Assets.AssetLoaderFunctions[Reflection::FindStruct<HLevel>()] = [this](const char* Path, void*) -> void*
+			// Prefabs, instantiated by ALevelThing. Levels for the world itself load with LoadLevelCLVL
+			// and LoadLevelAsync, in the same steps
+			AssetLoader& LevelLoader = Assets.AssetLoaders[Reflection::FindStruct<HLevel>()];
+			LevelLoader.Make = [this](const char* Path, DataStream& File)
 			{
-				return LoadLevelCLVL(Path);
+				return MakeAssetObject(ReadLevelFile(Assets, Path, File).release());
+			};
+			LevelLoader.References = [](void* Object, const AssetReferenceFn& Fn)
+			{
+				for (HAssetReference& Reference : static_cast<HLevelFile*>(Object)->References)
+					Fn(Reference.Ref, Reference.Type);
+			};
+			LevelLoader.Step = [this](void* Object, AssetTime End)
+			{
+				return CreateLevelThings(this, *static_cast<HLevelFile*>(Object), End);
+			};
+			LevelLoader.Finish = [](const char*, AssetObject Object, void*) -> void*
+			{
+				return static_cast<HLevelFile*>(Object.get())->Level.release();
 			};
 			Assets.AssetUnloaderFunctions[Reflection::FindStruct<HLevel>()] = [this](void* Asset)
 			{
@@ -197,9 +258,9 @@ namespace Columbus
 			};
 			Assets.AssetExtensions[Reflection::FindStruct<HLevel>()] = "clvl";
 
-			Assets.AssetLoaderFunctions[Reflection::FindStruct<HLevelLightingData>()] = [](const char* Path, void*) -> void*
+			Assets.AssetLoaders[Reflection::FindStruct<HLevelLightingData>()].Make = [](const char* Path, DataStream& File)
 			{
-				return LoadLevelLightingDataAssetFromFile(Path);
+				return MakeAssetObject(ReadLevelLightingDataAsset(Path, File));
 			};
 			Assets.AssetUnloaderFunctions[Reflection::FindStruct<HLevelLightingData>()] = [](void* Asset)
 			{
@@ -341,7 +402,8 @@ namespace Columbus
 		return LevelInstance;
 	}
 
-	static ALevelThing* DeserialiseLevelInstanceTemplate(EngineWorld* World, nlohmann::json& Json)
+	// Without its assets, on any thread
+	static ALevelThing* ReadLevelInstanceTemplate(nlohmann::json& Json, HMissingFields* Missing)
 	{
 		if (!Json.contains("InstanceTemplate") || Json["InstanceTemplate"].is_null())
 			return nullptr;
@@ -368,9 +430,7 @@ namespace Columbus
 		}
 
 		ALevelThing* Template = (ALevelThing*)Type->Constructor();
-		Reflection_DeserialiseStructJson((char*)Template, Type, TemplateJson);
-		Template->World = World;
-		World->Assets.ResolveStructAssetReferences(Type, Template);
+		Reflection_DeserialiseStructJson((char*)Template, Type, TemplateJson, Missing);
 		return Template;
 	}
 
@@ -406,16 +466,12 @@ namespace Columbus
 			Json["1_Parent"] = (u64)Thing->Parent->Guid;
 	}
 
-	// Inverse of SerialiseThingJson; prefab instances are rebuilt from their asset's template.
-	static AThing* DeserialiseThingJson(EngineWorld* World, nlohmann::json& Json)
+	// Inverse of SerialiseThingJson in two parts. First the thing with its saved fields, on any thread:
+	// no assets loaded, and no world.
+	static AThing* ReadThingJson(nlohmann::json& Json, HMissingFields* Missing = nullptr)
 	{
-		PROFILE_SCOPE("Create thing", Loading);
-		AThing* NewThing = Reflection_DeserialiseStructJson_NewInstance<AThing>(Json);
-		if (NewThing != nullptr)
-		{
-			PROFILE_TEXT("%s (%s)", NewThing->Name.c_str(), NewThing->GetTypeVirtual()->Name);
-		}
-		else
+		AThing* NewThing = Reflection_DeserialiseStructJson_NewInstance<AThing>(Json, Missing);
+		if (NewThing == nullptr)
 		{
 			const std::string Type = Json.contains("0_type_guid") && Json["0_type_guid"].is_string() ? Json["0_type_guid"].get<std::string>() : "(none)";
 			const std::string Name = Json.contains("Name") && Json["Name"].is_string() ? Json["Name"].get<std::string>() : "";
@@ -423,7 +479,7 @@ namespace Columbus
 			return nullptr;
 		}
 
-		if (Json["1_Guid"].is_number_unsigned())
+		if (Json.contains("1_Guid") && Json["1_Guid"].is_number_unsigned())
 		{
 			NewThing->Guid = (u64)Json["1_Guid"].get<u64>();
 		}
@@ -431,12 +487,26 @@ namespace Columbus
 		{
 			Log::Warning("Thing %s doesn't have a valid Guid, generating new one", NewThing->Name.c_str());
 		}
-
-		NewThing->World = World;
-		NewThing = RecreateLevelInstanceFromTemplate(World, NewThing);
-		NewThing->World = World;
-		NewThing->OnLoad();
 		return NewThing;
+	}
+
+	// Then its assets, on the main thread; prefab instances are rebuilt from their asset's template.
+	static AThing* LoadReadThing(EngineWorld* World, AThing* Thing)
+	{
+		PROFILE_SCOPE("Create thing", Loading);
+		PROFILE_TEXT("%s (%s)", Thing->Name.c_str(), Thing->GetTypeVirtual()->Name);
+
+		Thing->World = World;
+		Thing = RecreateLevelInstanceFromTemplate(World, Thing);
+		Thing->World = World;
+		Thing->OnLoad();
+		return Thing;
+	}
+
+	static AThing* DeserialiseThingJson(EngineWorld* World, nlohmann::json& Json)
+	{
+		AThing* Thing = ReadThingJson(Json);
+		return Thing != nullptr ? LoadReadThing(World, Thing) : nullptr;
 	}
 
 	u64 EngineWorld::GetSerialisedThingParent(const std::string& Text)
@@ -483,38 +553,145 @@ namespace Columbus
 		return DeserialiseThingJson(this, Json);
 	}
 
-	// A level's saved JSON as a level of World: its settings, instance template and things, not yet added.
-	// LevelPath (may be empty) finds the default lighting data and names the level in messages.
-	static HLevel* LoadLevelJson(EngineWorld* World, nlohmann::json& json, const std::filesystem::path& LevelPath)
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Loading levels
+
+	HLevelFile::~HLevelFile()
+	{
+		// only what wasn't handed over: things that were never in the world
+		for (const HSavedThing& Saved : Things)
+			delete Saved.Thing;
+		if (Level != nullptr)
+		{
+			for (AThing* Thing : Level->Things)
+				delete Thing;
+		}
+	}
+
+	// The assets that saved things and settings refer to, each once: strings as Serialisation.h writes
+	// them, "type GUID===path". References to things look the same but for the type.
+	static void CollectLevelReferences(const nlohmann::json& Json, std::vector<HAssetReference>& Out, std::unordered_set<std::string>& Known)
+	{
+		if (Json.is_structured())
+		{
+			for (const nlohmann::json& Child : Json)
+				CollectLevelReferences(Child, Out, Known);
+			return;
+		}
+		if (!Json.is_string())
+			return;
+
+		const std::string& Text = Json.get_ref<const std::string&>();
+		const size_t Separator = Text.find("===");
+		if (Separator == std::string::npos || Separator + 3 == Text.size())
+			return;
+
+		const Reflection::Struct* Type = Reflection::FindStructByGuid(Text.substr(0, Separator).c_str());
+		if (Type == nullptr || Reflection::HasParentType(Type, Reflection::FindStruct<AThing>()) || !Known.insert(Text).second)
+			return;
+		HAssetReference& Reference = Out.emplace_back();
+		Reference.Type     = Type;
+		Reference.Ref.Path = Text.substr(Separator + 3);
+	}
+
+	// All that a level's file has, on any thread. LevelPath (may be empty) finds the default
+	// lighting data and names the level in messages. Null, logged, when it isn't one.
+	static std::unique_ptr<HLevelFile> MakeLevelFile(const AssetSystem& Assets, nlohmann::json&& Json, const std::filesystem::path& LevelPath)
+	{
+		if (!Json.is_object())
+		{
+			Log::Error("Level text is not valid JSON (%s)", LevelPath.empty() ? "no path" : LevelPath.string().c_str());
+			return nullptr;
+		}
+
+		std::unique_ptr<HLevelFile> File = std::make_unique<HLevelFile>();
+		File->Path = LevelPath.string();
+
+		std::unordered_set<std::string> Known;
+		CollectLevelReferences(Json, File->References, Known);
+
+		if (!LevelPath.empty())
+		{
+			const std::string Lighting = MakeDefaultLevelLightingDataPath(Assets, LevelPath);
+			if (std::filesystem::exists(std::filesystem::path(Assets.DataPath) / Lighting))
+				File->DefaultLighting = Lighting;
+		}
+
+		HMissingFields Missing;
+		File->Level = std::make_unique<HLevel>();
+		Reflection_DeserialiseStructJson(*File->Level, Json, &Missing);
+		File->Level->InstanceTemplate = ReadLevelInstanceTemplate(Json, &Missing);
+
+		if (Json.contains("things"))
+		{
+			nlohmann::json& Things = Json["things"];
+			std::mutex MissingMutex;
+			File->Things.resize(Things.size());
+			TaskSystem::Get().ParallelFor("Read things", (u32)Things.size(), 64, [&](u32 Begin, u32 End)
+			{
+				HMissingFields BatchMissing;
+				for (u32 i = Begin; i < End; i++)
+				{
+					nlohmann::json& Saved = Things[i];
+					File->Things[i].Thing = ReadThingJson(Saved, &BatchMissing);
+					if (Saved.contains("1_Parent") && Saved["1_Parent"].is_number_unsigned())
+						File->Things[i].ParentGuid = Saved["1_Parent"].get<u64>();
+				}
+				std::lock_guard Lock(MissingMutex);
+				Missing.Add(BatchMissing);
+			}, EProfileColour::Loading);
+		}
+		Missing.Report(File->Path.empty() ? "Level text" : File->Path);
+
+		// A big level's JSON takes a while to free
+		auto Old = std::make_shared<nlohmann::json>(std::move(Json));
+		TaskSystem::Get().Launch("Free level file", [Old]() mutable { Old.reset(); }, {}, ETaskPriority::Background, EProfileColour::Loading);
+		return File;
+	}
+
+	static std::unique_ptr<HLevelFile> ReadLevelFile(const AssetSystem& Assets, const char* Path, DataStream& Stream)
+	{
+		PROFILE_SCOPE("Parse level", Loading);
+		PROFILE_TEXT("%s", Path);
+		std::vector<u8> Bytes(Stream.GetSize());
+		if (!Bytes.empty() && !Stream.ReadBytes(Bytes.data(), Bytes.size()))
+			Bytes.clear();
+		return MakeLevelFile(Assets, nlohmann::json::parse(Bytes.begin(), Bytes.end(), nullptr, false), Path);
+	}
+
+	// Makes the file's level one of World, but not added to it: gives its settings their assets, then its
+	// things until about End. True once all have them. Assets that aren't loaded yet, are.
+	static bool CreateLevelThings(EngineWorld* World, HLevelFile& File, AssetTime End)
 	{
 		PROFILE_SCOPE("Create level", Loading);
-		AssetSystem& Assets = World->Assets;
+		PROFILE_TEXT("%s", File.Path.c_str());
+		HLevel* Level = File.Level.get();
 
-		HLevel* Level = new HLevel{};
-		Level->World = World;
-		Reflection_DeserialiseStructJson(*Level, json);
-
-		Level->InstanceTemplate = DeserialiseLevelInstanceTemplate(World, json);
-
-		if (Level->LightingData.Path.empty() && !LevelPath.empty())
+		if (!File.bHasSettings)
 		{
-			const std::string DefaultLightingPath = MakeDefaultLevelLightingDataPath(Assets, LevelPath);
-			if (std::filesystem::exists(std::filesystem::path(Assets.DataPath) / DefaultLightingPath))
+			File.bHasSettings = true;
+			Level->World = World;
+			if (Level->InstanceTemplate != nullptr)
 			{
-				Level->LightingData = AssetRef<HLevelLightingData>(DefaultLightingPath);
+				Level->InstanceTemplate->World = World;
+				World->Assets.ResolveStructAssetReferences(Level->InstanceTemplate->GetTypeVirtual(), Level->InstanceTemplate);
 			}
+			if (Level->LightingData.Path.empty())
+				Level->LightingData.Path = File.DefaultLighting;
+			World->Assets.ResolveStructAssetReferences(Reflection::FindStruct<HLevel>(), Level);
 		}
-		Assets.ResolveStructAssetReferences(Reflection::FindStruct<HLevel>(), Level);
 
-		// Actual .clvl load path: deserialize saved things, then rebase level instances from their prefab asset templates.
-		std::vector<u64> ParentGuids;
-		for (auto& thing : json["things"])
+		// The saved things; level instances are rebased from their prefab asset templates
+		while (File.NextThing < File.Things.size())
 		{
-			AThing* Thing = DeserialiseThingJson(World, thing);
-			if (Thing == nullptr)
-				continue; // its children are placed at the top level
-			Level->Things.push_back(Thing);
-			ParentGuids.push_back(thing.contains("1_Parent") && thing["1_Parent"].is_number_unsigned() ? thing["1_Parent"].get<u64>() : 0);
+			HLevelFile::HSavedThing& Saved = File.Things[File.NextThing++];
+			if (AThing* Thing = std::exchange(Saved.Thing, nullptr)) // else its children are placed at the top level
+			{
+				Level->Things.push_back(LoadReadThing(World, Thing));
+				File.ParentGuids.push_back(Saved.ParentGuid);
+			}
+			if (File.NextThing < File.Things.size() && std::chrono::steady_clock::now() >= End)
+				return false;
 		}
 
 		// The hierarchy, from each thing's parent link; children in level order.
@@ -523,61 +700,224 @@ namespace Columbus
 			ThingsByGuid[(u64)Thing->Guid] = Thing;
 		for (size_t i = 0; i < Level->Things.size(); i++)
 		{
-			if (ParentGuids[i] == 0)
+			if (File.ParentGuids[i] == 0)
 				continue;
 
 			AThing* Thing = Level->Things[i];
-			auto ParentIt = ThingsByGuid.find(ParentGuids[i]);
+			auto ParentIt = ThingsByGuid.find(File.ParentGuids[i]);
 			if (ParentIt == ThingsByGuid.end() || ParentIt->second == Thing || ParentIt->second->IsChildOf(Thing))
 			{
-				Log::Warning("Thing %s has a parent that is not in level %s; it is placed at the top level", Thing->Name.c_str(), LevelPath.string().c_str());
+				Log::Warning("Thing %s has a parent that is not in level %s; it is placed at the top level", Thing->Name.c_str(), File.Path.c_str());
 				continue;
 			}
 			Thing->Parent = ParentIt->second;
 			ParentIt->second->Children.push_back(Thing);
 		}
+		return true;
+	}
 
+	struct HLevelLoad::HFile
+	{
+		std::unique_ptr<HLevelFile> Level;
+	};
+
+	HLevelLoad::HLevelLoad(EngineWorld& InWorld, const std::string& InPath, EIOPriority InPriority)
+		: Path(InPath), World(InWorld), Priority(InPriority), File(std::make_shared<HFile>())
+	{
+		std::filesystem::path LevelPath = Path;
+		if (!LevelPath.is_absolute() && !World.Assets.IsPathInBakedFolder(Path))
+			LevelPath = std::filesystem::path(World.Assets.DataPath) / LevelPath; // relative to the project's data
+
+		Request = AsyncIO::Get().Request(LevelPath.string(), Priority);
+		Task = TaskSystem::Get().Launch("Make level file", [File = File, Request = Request, &Assets = std::as_const(World.Assets), LevelPath = LevelPath.string()]() mutable
+		{
+			std::vector<u8> Bytes;
+			if (AsyncIO::Get().TakeBytes(Request, Bytes))
+			{
+				DataStream Stream = DataStream::CreateFromMemory(Bytes.data(), Bytes.size());
+				File->Level = ReadLevelFile(Assets, LevelPath.c_str(), Stream);
+			}
+			File.reset(); // from here on it is the main thread's
+		}, { AsyncIO::Get().GetTask(Request) }, Priority == EIOPriority::Background ? ETaskPriority::Background : ETaskPriority::Load, EProfileColour::Loading);
+	}
+
+	HLevelLoad::~HLevelLoad()
+	{
+		Cancel();
+	}
+
+	void HLevelLoad::Cancel()
+	{
+		AsyncIO::Get().Cancel(Request);
+		if (!TaskSystem::Get().Cancel(Task) && Stage == EStage::Prepare)
+			TaskSystem::Get().Wait(Task); // working on the things
+		File = nullptr;
+		if (Stage != EStage::Applied)
+			Stage = EStage::Failed;
+	}
+
+	float HLevelLoad::GetProgress() const
+	{
+		switch (Stage)
+		{
+		case EStage::Assets:
+			return 0.05f + 0.75f * (float)LoadedAssets / (float)std::max<size_t>(File->Level->References.size(), 1);
+		case EStage::Things:
+			return 0.8f + 0.15f * (float)File->Level->NextThing / (float)std::max<size_t>(File->Level->Things.size(), 1);
+		case EStage::Prepare:
+			return 0.95f;
+		case EStage::Ready:
+		case EStage::Applied:
+			return 1.0f;
+		default:
+			return 0.0f;
+		}
+	}
+
+	void HLevelLoad::Update(AssetTime End)
+	{
+		if (Stage == EStage::File)
+		{
+			if (!TaskSystem::Get().IsDone(Task))
+				return;
+			if (File->Level == nullptr)
+			{
+				Log::Error("Couldn't load level %s: %s", Path.c_str(), AsyncIO::Get().GetError(Request).c_str());
+				Cancel();
+				return;
+			}
+
+			PROFILE_SCOPE("Start references", Loading);
+			for (HAssetReference& Reference : File->Level->References)
+				World.Assets.LoadRefAsync(Reference.Ref, Reference.Type, Priority);
+			Stage = EStage::Assets;
+		}
+
+		if (Stage == EStage::Assets)
+		{
+			std::vector<HAssetReference>& References = File->Level->References;
+			while (LoadedAssets < References.size() && !References[LoadedAssets].Ref.IsLoading())
+				LoadedAssets++;
+			if (LoadedAssets < References.size())
+				return;
+			Stage = EStage::Things;
+		}
+
+		if (Stage == EStage::Things && CreateLevelThings(&World, *File->Level, End))
+		{
+			Task = TaskSystem::Get().Launch("Prepare level", [Level = File->Level->Level.get()] { EngineWorld::PrepareThings(Level->Things); }, {},
+				Priority == EIOPriority::Background ? ETaskPriority::Background : ETaskPriority::Load, EProfileColour::Loading);
+			Stage = EStage::Prepare;
+		}
+
+		if (Stage == EStage::Prepare && TaskSystem::Get().IsDone(Task))
+			Stage = EStage::Ready;
+	}
+
+	HLevel* HLevelLoad::Take()
+	{
+		if (Stage == EStage::File)
+		{
+			AsyncIO::Get().Wait(Request);
+			TaskSystem::Get().Wait(Task);
+			Update(AssetTime::max());
+		}
+		while (Stage == EStage::Assets)
+		{
+			// All that is there, then wait for one that isn't: the workers go on with the others
+			World.Assets.Update(1e9);
+			Update(AssetTime::max());
+			if (Stage == EStage::Assets)
+			{
+				HAssetReference& Next = File->Level->References[LoadedAssets];
+				World.Assets.ResolveRef(Next.Ref, Next.Type);
+			}
+		}
+		while (Stage == EStage::Things)
+			Update(AssetTime::max());
+		if (Stage == EStage::Prepare)
+		{
+			TaskSystem::Get().Wait(Task);
+			Stage = EStage::Ready;
+		}
+		if (Stage != EStage::Ready)
+			return nullptr;
+
+		HLevel* Level = File->Level->Level.release();
+		File  = nullptr;
+		Stage = EStage::Applied;
 		return Level;
+	}
+
+	std::shared_ptr<HLevelLoad> EngineWorld::LoadLevelAsync(const std::string& Path, EIOPriority Priority)
+	{
+		std::shared_ptr<HLevelLoad> Load = std::make_shared<HLevelLoad>(*this, Path, Priority);
+		LevelLoads.push_back(Load);
+		return Load;
+	}
+
+	HLevel* EngineWorld::ApplyLevel(HLevelLoad& Load)
+	{
+		PROFILE_SCOPE("Apply level", Loading);
+		PROFILE_TEXT("%s", Load.Path.c_str());
+		HLevel* Level = Load.Take();
+		if (Level != nullptr)
+			AddLevel(Level);
+		return Level;
+	}
+
+	void EngineWorld::CancelLevelLoads()
+	{
+		for (const std::weak_ptr<HLevelLoad>& Load : LevelLoads)
+		{
+			if (const std::shared_ptr<HLevelLoad> Alive = Load.lock())
+				Alive->Cancel();
+		}
+		LevelLoads.clear();
+	}
+
+	void EngineWorld::UpdateLoading()
+	{
+		// One budget for all: assets first, the levels wait for them
+		std::vector<std::shared_ptr<HLevelLoad>> Active;
+		std::erase_if(LevelLoads, [&](const std::weak_ptr<HLevelLoad>& Weak)
+		{
+			std::shared_ptr<HLevelLoad> Load = Weak.lock();
+			if (Load == nullptr || Load->IsReady() || Load->HasFailed() || Load->Stage == HLevelLoad::EStage::Applied)
+				return true;
+			Active.push_back(std::move(Load));
+			return false;
+		});
+
+		double Budget = AssetSystem::GetMainBudget();
+		for (const auto& Load : Active)
+			Budget = std::max(Budget, Load->MainBudget);
+
+		const AssetTime End = std::chrono::steady_clock::now() + std::chrono::duration_cast<AssetTime::duration>(std::chrono::duration<double, std::milli>(Budget));
+		Assets.Update(Budget);
+		for (const auto& Load : Active)
+			Load->Update(End);
 	}
 
 	HLevel* EngineWorld::LoadLevelCLVL(const char* Path)
 	{
 		PROFILE_SCOPE("Load level", Loading);
 		PROFILE_TEXT("%s", Path);
-		std::filesystem::path LevelPath = Path;
-		if (!LevelPath.is_absolute() && !Assets.IsPathInBakedFolder(Path))
-		{
-			// relative path, prepend project data path
-			LevelPath = GCurrentProject->DataPath / LevelPath;
-		}
-
-		std::ifstream fs(LevelPath);
-		if (!fs.is_open())
-		{
-			Log::Fatal("Couldn't load scene, %s", LevelPath.c_str());
-			return nullptr;
-		}
-
-		nlohmann::json json;
-		{
-			PROFILE_SCOPE("Parse level", Loading);
-			fs >> json;
-			fs.close();
-		}
-
-		return LoadLevelJson(this, json, LevelPath);
+		HLevelLoad Load(*this, Path, EIOPriority::Load);
+		HLevel* Level = Load.Take();
+		if (Level == nullptr)
+			Log::Fatal("Couldn't load scene, %s", Path);
+		return Level;
 	}
 
 	HLevel* EngineWorld::LoadLevelFromString(const std::string& Text, const char* Path)
 	{
-		nlohmann::json json = nlohmann::json::parse(Text, nullptr, false);
-		if (json.is_discarded() || !json.is_object())
-		{
-			Log::Error("Level text is not valid JSON (%s)", Path != nullptr ? Path : "no path");
+		const std::unique_ptr<HLevelFile> File = MakeLevelFile(Assets, nlohmann::json::parse(Text, nullptr, false), Path != nullptr ? Path : "");
+		if (File == nullptr)
 			return nullptr;
-		}
 
-		return LoadLevelJson(this, json, Path != nullptr ? std::filesystem::path(Path) : std::filesystem::path());
+		while (!CreateLevelThings(this, *File, AssetTime::max())) {}
+		return File->Level.release();
 	}
 
 	HLevel* EngineWorld::ReloadLevel(const std::string& LevelText, EWorldType Type, const char* Path)
@@ -698,23 +1038,37 @@ namespace Columbus
 		Log::Message("Saved level to %s", Path);
 	}
 
-	void EngineWorld::AddLevel(HLevel* Level)
+	void EngineWorld::PrepareThings(std::span<AThing* const> Things)
+	{
+		TaskSystem::Get().ParallelFor("Prepare things", (u32)Things.size(), 16, [Things](u32 Begin, u32 End)
+		{
+			for (AThing* Thing : Things.subspan(Begin, End - Begin))
+			{
+				if (!Thing->bPrepared)
+				{
+					Thing->OnPrepareAsync();
+					Thing->bPrepared = true;
+				}
+			}
+		}, EProfileColour::Loading);
+	}
+
+	void EngineWorld::AddLevelThings(HLevel* Level)
 	{
 		PROFILE_SCOPE("Add level", Loading);
 		PROFILE_TEXT("%zu things", (size_t)Level->Things.size());
 
 		for (AThing* Thing : Level->Things)
-		{
 			Thing->World = this;
+		PrepareThings(Level->Things); // what a load in the background hasn't
+
+		for (AThing* Thing : Level->Things)
 			AddThing(Thing, false, false);
-		}
 
 		for (AThing* Thing : Level->Things)
 		{
-			if (!Reflection::HasParentType(Thing->GetTypeVirtual(), Reflection::FindStruct<ALevelThing>()))
-			{
+			if (Thing->GetTypeVirtual()->bHasThingRefs && Reflection::Cast<ALevelThing>(Thing) == nullptr)
 				ResolveThingThingReferences(Thing);
-			}
 		}
 
 		{
@@ -725,13 +1079,21 @@ namespace Columbus
 				TrackVolume(Thing);
 			}
 		}
+	}
+
+	void EngineWorld::AddLevel(HLevel* Level)
+	{
+		AddLevelThings(Level);
 
 		// Once all are created: updating a thing updates the things below it, which may come later in the level.
-		const std::unordered_set<const AThing*> LevelThings(Level->Things.begin(), Level->Things.end());
-		for (AThing* Thing : Level->Things)
 		{
-			if (!LevelThings.contains(Thing->Parent))
-				Thing->OnUpdateRenderState();
+			PROFILE_SCOPE("Update render states", Loading);
+			const std::unordered_set<const AThing*> LevelThings(Level->Things.begin(), Level->Things.end());
+			for (AThing* Thing : Level->Things)
+			{
+				if (!LevelThings.contains(Thing->Parent))
+					Thing->OnUpdateRenderState();
+			}
 		}
 
 		ApplyLevelLightingData(Level->LightingData);
@@ -918,6 +1280,9 @@ namespace Columbus
 
 	void EngineWorld::ResolveThingThingReferences(AThing* Thing)
 	{
+		if (!Thing->GetTypeVirtual()->bHasThingRefs)
+			return;
+
 		for (const Reflection::Field& Field : Thing->GetTypeVirtual()->Fields)
 		{
 			ResolveThingThingReferencesInField(this, Thing, (char*)Thing + Field.Offset, Field, Field.Name);
@@ -1076,6 +1441,9 @@ namespace Columbus
 
 	static void RemapPrefabThingReferences(AThing* Thing, const std::unordered_map<u64, AThing*>& GuidRemap)
 	{
+		if (!Thing->GetTypeVirtual()->bHasThingRefs)
+			return;
+
 		for (const Reflection::Field& Field : Thing->GetTypeVirtual()->Fields)
 		{
 			RemapPrefabThingReferencesInField((char*)Thing + Field.Offset, Field, GuidRemap);
@@ -1144,106 +1512,22 @@ namespace Columbus
 			return;
 
 		DestroyMeshRuntimeResources(MeshAsset);
-		MeshAsset->BoundingBox = Box(Vector3(FLT_MAX), Vector3(-FLT_MAX));
-		bool bHasAnyBounds = false;
+		PrepareMeshRuntimeData(*MeshAsset);
+		UploadMeshRuntimeResources(MeshAsset, AssetDebugName);
+	}
 
+	void EngineWorld::UploadMeshRuntimeResources(Mesh2* MeshAsset, const std::string& AssetDebugName)
+	{
 		for (MeshPrimitive& Primitive : MeshAsset->Primitives)
 		{
-			CPUMeshResource& CPUMesh = Primitive.CPU;
-			GPUMeshResource& GPUMesh = Primitive.GPU;
-
-			if (CPUMesh.Vertices.empty() || CPUMesh.Indices.empty())
-				continue;
-
-			if (CPUMesh.UV1.size() != CPUMesh.Vertices.size())
-				CPUMesh.UV1.assign(CPUMesh.Vertices.size(), Vector2(0.0f, 0.0f));
-
-			if (CPUMesh.Normals.size() != CPUMesh.Vertices.size())
-				CPUMesh.CalculateNormals();
-
-			if (CPUMesh.Tangents.size() != CPUMesh.Vertices.size())
-				CPUMesh.CalculateTangents();
-
-			// loaded assets keep theirs; new or changed geometry gets them here, and keeps them when saved
-			if (!Primitive.Clusters.IsCurrentFor(CPUMesh))
-				BuildMeshClusters(Primitive, MeshAsset->ImportSettings);
-
-			for (const MeshMorphTarget& Target : CPUMesh.MorphTargets)
-			{
-				Box DeltaBounds; // Include zero for conservative inactive-vertex coverage.
-				for (const Vector3& Delta : Target.PositionDeltas)
-				{
-					DeltaBounds.Min = Vector3::Min(DeltaBounds.Min, Delta);
-					DeltaBounds.Max = Vector3::Max(DeltaBounds.Max, Delta);
-				}
-				GPUMesh.MorphPositionBounds.push_back(DeltaBounds);
-			}
-
-			if (CPUMesh.BoneIndices.size() == CPUMesh.Vertices.size() && CPUMesh.BoneWeights.size() == CPUMesh.Vertices.size())
-			{
-				const Box Empty(Vector3(FLT_MAX), Vector3(-FLT_MAX));
-				GPUMesh.BoneBounds.assign(1, Empty);
-				auto Include = [&](size_t Index, const Vector3& Vertex)
-				{
-					if (Index >= GPUMesh.BoneBounds.size())
-						GPUMesh.BoneBounds.resize(Index + 1, Empty);
-					GPUMesh.BoneBounds[Index].Min = Vector3::Min(GPUMesh.BoneBounds[Index].Min, Vertex);
-					GPUMesh.BoneBounds[Index].Max = Vector3::Max(GPUMesh.BoneBounds[Index].Max, Vertex);
-				};
-				for (size_t VertexIndex = 0; VertexIndex < CPUMesh.Vertices.size(); VertexIndex++)
-				{
-					const iVector4& Bones   = CPUMesh.BoneIndices[VertexIndex];
-					const Vector4&  Weights = CPUMesh.BoneWeights[VertexIndex];
-					const Vector3&  Vertex  = CPUMesh.Vertices[VertexIndex];
-					bool bMoved = false;
-					for (const auto& [Bone, Weight] : { std::pair(Bones.X, Weights.X), std::pair(Bones.Y, Weights.Y), std::pair(Bones.Z, Weights.Z), std::pair(Bones.W, Weights.W) })
-					{
-						if (Weight > 0.0f && Bone >= 0)
-						{
-							Include(size_t(Bone) + 1, Vertex);
-							bMoved = true;
-						}
-					}
-					if (!bMoved)
-						Include(0, Vertex);
-				}
-			}
-
-			Vector3 MinVertex(FLT_MAX);
-			Vector3 MaxVertex(-FLT_MAX);
-			for (const Vector3& Vertex : CPUMesh.Vertices)
-			{
-				MinVertex = Vector3::Min(Vertex, MinVertex);
-				MaxVertex = Vector3::Max(Vertex, MaxVertex);
-			}
-
-			GPUMesh.Bounds    = Box(MinVertex, MaxVertex);
-			GPUMesh.HasBounds = true;
-			for (const MeshMorphTarget& Target : CPUMesh.MorphTargets)
-			{
-				assert(Target.PositionDeltas.size() == CPUMesh.Vertices.size());
-
-				for (size_t VertexIndex = 0; VertexIndex < CPUMesh.Vertices.size(); VertexIndex++)
-				{
-					const Vector3 MorphedVertex = CPUMesh.Vertices[VertexIndex] + Target.PositionDeltas[VertexIndex];
-					MinVertex = Vector3::Min(MorphedVertex, MinVertex);
-					MaxVertex = Vector3::Max(MorphedVertex, MaxVertex);
-				}
-			}
-
-			Primitive.BoundingBox = CPUMesh.Vertices.empty() ? Box(Vector3(0.0f), Vector3(0.0f)) : Box(MinVertex, MaxVertex);
-			MeshAsset->BoundingBox.Min = Vector3::Min(MeshAsset->BoundingBox.Min, Primitive.BoundingBox.Min);
-			MeshAsset->BoundingBox.Max = Vector3::Max(MeshAsset->BoundingBox.Max, Primitive.BoundingBox.Max);
-			bHasAnyBounds = true;
+			if (!Primitive.GPU.HasBounds)
+				continue; // empty
 
 			GPUResources& Resources = *Device->Resources;
 			if (!Resources.HasGeometryPool())
 				Resources.CreateGeometryPool(u64(GCurrentProject ? GCurrentProject->Rendering.GeometryPoolMB : EngineProject::HRenderingSettings{}.GeometryPoolMB) << 20);
-			Resources.AddMesh(GPUMesh, Primitive, MeshAsset->ImportSettings, AssetDebugName);
+			Resources.AddMesh(Primitive.GPU, Primitive, MeshAsset->ImportSettings, AssetDebugName);
 		}
-
-		if (!bHasAnyBounds)
-			MeshAsset->BoundingBox = Box(Vector3(0.0f), Vector3(0.0f));
 	}
 
 	void EngineWorld::RefreshMaterial(Material* MaterialAsset)
@@ -1587,8 +1871,7 @@ namespace Columbus
 	void EngineWorld::EndFrame()
 	{
 		PROFILE_SCOPE("World end frame", World);
-		// Assets loading in the background whose files are in (AssetRef::LoadAsync)
-		Assets.Update();
+		UpdateLoading();
 
 		// After the frame's rendering is submitted: uploads land before the next frame's work
 		if (Device && Device->Streaming)
@@ -1747,6 +2030,14 @@ namespace Columbus
 	void AThing::OnLoad()
 	{
 		World->Assets.ResolveStructAssetReferences(GetTypeVirtual(), this);
+	}
+
+	void AThing::OnCreate()
+	{
+		if (!bPrepared)
+			OnPrepareAsync();
+		bPrepared = false;
+		Trans.Update();
 	}
 
 	void AThing::OnUpdateRenderState()
@@ -2148,39 +2439,58 @@ namespace Columbus
 		Body = nullptr;
 	}
 
-	void AMeshInstance::CreatePhysicsState()
+	static void DeleteUnusedBody(Rigidbody* Body)
 	{
-		DestroyMeshBody(World->Physics, PhysicsBody);
-
-		if (Mesh.Get() == nullptr)
+		if (Body == nullptr)
 			return;
 
-		const HCollisionSettings& EffectiveCollisionSettings = Mesh->DefaultCollisionSettings;
+		btCollisionShape* Shape = Body->mRigidbody->getCollisionShape();
+		delete Body;
+		Physics::DestroyPhysicsShape(Shape);
+	}
 
-		btCollisionShape* Shape = Physics::CreatePhysicsShapeFromDesc(EffectiveCollisionSettings.Shape, Mesh.Get());
+	AMeshInstance::HPreparedBodies::~HPreparedBodies()
+	{
+		DeleteUnusedBody(Body);
+		DeleteUnusedBody(EditorBody);
+	}
 
+	// By the mesh's collision settings, not placed nor in the physics world yet; null for no shape. Any thread.
+	Rigidbody* AMeshInstance::MakePhysicsBody()
+	{
+		btCollisionShape* Shape = Physics::CreatePhysicsShapeFromDesc(Mesh->DefaultCollisionSettings.Shape, Mesh.Get());
+		if (Shape == nullptr)
+			return nullptr;
+
+		Rigidbody* Body = new Rigidbody(Shape);
+		Body->mRigidbody->setUserPointer(this); // when collision or trace is performed, we can find this object
+		Body->SetCollisionSettings(Mesh->DefaultCollisionSettings);
+		return Body;
+	}
+
+	void AMeshInstance::AddPhysicsBody(Rigidbody* Body)
+	{
+		DestroyMeshBody(World->Physics, PhysicsBody);
 		bNeedsPostPhysicsTicking = false;
 
-		if (Shape)
+		PhysicsBody = Body;
+		if (PhysicsBody == nullptr)
+			return;
+
+		// placed first: bodies added at the origin would all overlap there
+		PhysicsBody->SetTransform(GetWorldTransform());
+		World->Physics.AddRigidbody(PhysicsBody);
+
+		if (Mesh->DefaultCollisionSettings.MotionType == ECollisionMotionType::Dynamic)
 		{
-			PhysicsBody = new Rigidbody(Shape);
-
-			// when collision or trace is performed, we can find this object
-			PhysicsBody->mRigidbody->setUserPointer(this);
-
-			// apply settings from the desc
-			PhysicsBody->SetCollisionSettings(EffectiveCollisionSettings);
-
-			// placed first: bodies added at the origin would all overlap there
-			PhysicsBody->SetTransform(GetWorldTransform());
-			World->Physics.AddRigidbody(PhysicsBody);
-
-			if (EffectiveCollisionSettings.MotionType == ECollisionMotionType::Dynamic)
-			{
-				bNeedsPostPhysicsTicking = true;
-				PhysicsBody->Activate();
-			}
+			bNeedsPostPhysicsTicking = true;
+			PhysicsBody->Activate();
 		}
+	}
+
+	void AMeshInstance::CreatePhysicsState()
+	{
+		AddPhysicsBody(Mesh.Get() != nullptr ? MakePhysicsBody() : nullptr);
 	}
 
 	void AMeshInstance::SetPose(const SkeletonPose& Pose)
@@ -2224,13 +2534,12 @@ namespace Columbus
 		}
 	}
 
-	void AMeshInstance::OnCreate()
+	void AMeshInstance::OnPrepareAsync()
 	{
-		Super::OnCreate();
+		Super::OnPrepareAsync();
 		assert(World != nullptr);
 		assert(Mesh.IsValid());
 
-		MaterialIds.clear();
 		for (const MeshPrimitive& Primitive : Mesh->Primitives)
 			assert(Primitive.CPU.MorphTargets.size() == Mesh->Morphs.size());
 
@@ -2253,11 +2562,57 @@ namespace Columbus
 				Materials.push_back(Primitive.DefaultMaterial);
 		}
 		assert(Materials.size() == Mesh->Primitives.size());
-		for (AssetRef<Material>& MaterialRef : Materials)
-			assert(MaterialRef.IsValid());
+
+		// collision
+		const bool bGame = World->WorldType == EWorldType::Game;
+		Prepared.Value = std::make_shared<HPreparedBodies>();
+		Prepared.Value->Mesh = Mesh.Get();
+		if (bGame)
+			Prepared.Value->Body = MakePhysicsBody();
+
+		// editor mouse click collision proxy setup
+		// TODO: don't do it if no collision - has to be set up, but now default to having trimesh collisions
+		if (Prepared.Value->Body == nullptr || !bGame)
+		{
+			HCollisionShapeDesc EditorCollisionShape;
+			EditorCollisionShape.Type = ECollisionShape::TriMesh;
+
+			if (btCollisionShape* Shape = Physics::CreatePhysicsShapeFromDesc(EditorCollisionShape, Mesh.Get())) // null without triangles
+			{
+				Rigidbody* Body = new Rigidbody(Shape);
+				Body->SetMotionType(ECollisionMotionType::Static);
+				Body->mRigidbody->setUserPointer(this);
+
+				// In a game world a mesh without a collision shape collides as this trimesh, by its
+				// profile; in the editor it is only for picking
+				HCollisionFilterBits Filter;
+				if (bGame)
+					Filter = ResolveCollisionFilter(Mesh->DefaultCollisionSettings.Collision, ECollisionMotionType::Static);
+				Filter.Layers |= ECollisionLayer::EditorPicking;
+				Body->SetCollisionFilter(Filter);
+				Prepared.Value->EditorBody = Body;
+			}
+		}
+	}
+
+	void AMeshInstance::OnCreate()
+	{
+		Super::OnCreate();
+
+		std::shared_ptr<HPreparedBodies> Bodies = Prepared.Take();
+		if (Bodies == nullptr || Bodies->Mesh != Mesh.Get())
+		{
+			AMeshInstance::OnPrepareAsync(); // the mesh was reloaded or changed since
+			Bodies = Prepared.Take();
+		}
+
+		MaterialIds.clear();
 		MaterialIds.reserve(Materials.size());
 		for (AssetRef<Material>& MaterialRef : Materials)
+		{
+			assert(MaterialRef.IsValid());
 			MaterialIds.push_back(MaterialRef->GPU);
+		}
 
 		// a reloaded mesh has new geometry, so the instance is rebuilt. Materials need nothing:
 		// a reloaded material (or texture) keeps its GPUResources slot.
@@ -2265,10 +2620,11 @@ namespace Columbus
 		{
 			OnDestroy();
 			OnCreate();
+			OnUpdateRenderState();
 		});
 
 		MeshInstance = World->SceneGPU->AddMeshInstance(*Mesh.Get(), GPUSceneMeshInstanceState{
-			.Transform = TransGlobal.GetMatrix(),
+			.Transform = GetWorldTransform().GetMatrix(),
 			.Materials = MaterialIds,
 			.SkinMatrices = SkinMatrices,
 			.MorphWeights = MorphWeights,
@@ -2281,10 +2637,9 @@ namespace Columbus
 			World->SceneGPU->SetMeshInstanceLightmap(MeshInstance, LightmapAtlas, LightmapAtlasSize, LightmapScaleOffset);
 		}
 
-		// collision proxy setup
 		if (World->WorldType == EWorldType::Game)
 		{
-			CreatePhysicsState();
+			AddPhysicsBody(std::exchange(Bodies->Body, nullptr));
 		}
 
 		if (PhysicsBody)
@@ -2293,33 +2648,12 @@ namespace Columbus
 			PhysicsBody->mRigidbody->forceActivationState(0);
 		}
 
-		// editor mouse click collision proxy setup
-		// TODO: don't do it if no collision - has to be set up, but now default to having trimesh collisions
-		if (PhysicsBody == nullptr || World->WorldType == EWorldType::Editor)
+		if (Bodies->EditorBody != nullptr)
 		{
-			HCollisionShapeDesc EditorCollisionShape;
-			EditorCollisionShape.Type = ECollisionShape::TriMesh;
-
-			if (btCollisionShape* Shape = Physics::CreatePhysicsShapeFromDesc(EditorCollisionShape, Mesh.Get())) // null without triangles
-			{
-				EditorRigidbody = new Rigidbody(Shape);
-				EditorRigidbody->SetTransform(GetWorldTransform());
-				EditorRigidbody->SetMotionType(ECollisionMotionType::Static);
-				EditorRigidbody->mRigidbody->setUserPointer(this);
-
-				// In a game world a mesh without a collision shape collides as this trimesh, by its
-				// profile; in the editor it is only for picking
-				HCollisionFilterBits Filter;
-				if (World->WorldType == EWorldType::Game)
-					Filter = ResolveCollisionFilter(Mesh->DefaultCollisionSettings.Collision, ECollisionMotionType::Static);
-				Filter.Layers |= ECollisionLayer::EditorPicking;
-				EditorRigidbody->SetCollisionFilter(Filter);
-
-				World->Physics.AddRigidbody(EditorRigidbody);
-			}
+			EditorRigidbody = std::exchange(Bodies->EditorBody, nullptr);
+			EditorRigidbody->SetTransform(GetWorldTransform());
+			World->Physics.AddRigidbody(EditorRigidbody);
 		}
-
-		OnUpdateRenderState();
 	}
 
 	void AMeshInstance::OnUpdateRenderState()
@@ -2398,6 +2732,89 @@ namespace Columbus
 		return X != 0 ? X : 1;
 	}
 
+	ALevelThing::HPreparedLevel::~HPreparedLevel()
+	{
+		if (Copy == nullptr)
+			return;
+		for (AThing* Thing : Copy->Things)
+			delete Thing;
+		delete Copy;
+	}
+
+	void ALevelThing::OnPrepareAsync()
+	{
+		Super::OnPrepareAsync();
+
+		const HLevel* Source = LevelAsset.Get();
+		if (Source == nullptr)
+			return; // OnCreate tells
+
+		Prepared.Value = std::make_shared<HPreparedLevel>();
+		Prepared.Value->Source = Source;
+		Prepared.Value->Copy   = new HLevel();
+		std::vector<AThing*>& Things = Prepared.Value->Copy->Things;
+
+		// deep copies of the prefab's things
+		Things.resize(Source->Things.size());
+		TaskSystem::Get().ParallelFor("Copy things", (u32)Things.size(), 32, [&](u32 Begin, u32 End)
+		{
+			for (u32 i = Begin; i < End; i++)
+			{
+				AThing* Thing = Source->Things[i];
+				AThing* Copy  = (AThing*)Thing->GetTypeVirtual()->Instantiate(Thing);
+				assert(Copy != nullptr); // things must be able to instantiate
+
+				Copy->World = World;
+				Copy->Guid  = Guid.IsValid() && Thing->Guid.IsValid() ? HGuid(DerivePrefabThingGuid((u64)Guid, (u64)Thing->Guid)) : HGuid();
+				Copy->bTransientThing = true;
+				Things[i] = Copy;
+			}
+		}, EProfileColour::Loading);
+
+		std::unordered_map<AThing*, AThing*> HierarchyRewireMap;
+		std::unordered_map<u64, AThing*> GuidRemap;
+		HierarchyRewireMap.reserve(Things.size());
+		GuidRemap.reserve(Things.size() + 1);
+		if (Source->InstanceTemplate != nullptr && Source->InstanceTemplate->Guid.IsValid())
+		{
+			GuidRemap[(u64)Source->InstanceTemplate->Guid] = this;
+		}
+		for (size_t i = 0; i < Things.size(); i++)
+		{
+			HierarchyRewireMap[Source->Things[i]] = Things[i];
+			if (Source->Things[i]->Guid.IsValid())
+				GuidRemap[(u64)Source->Things[i]->Guid] = Things[i];
+		}
+
+		// parent-child relationship rewire; the prefab's top level goes under this thing
+		for (AThing* Thing : Things)
+		{
+			if (Thing->Parent)
+			{
+				auto ParentIt = HierarchyRewireMap.find(Thing->Parent);
+				Thing->Parent = ParentIt != HierarchyRewireMap.end() ? ParentIt->second : nullptr;
+			}
+			if (Thing->Parent == nullptr)
+				Thing->Parent = this;
+
+			for (AThing*& Child : Thing->Children)
+			{
+				auto ChildIt = HierarchyRewireMap.find(Child);
+				Child = ChildIt != HierarchyRewireMap.end() ? ChildIt->second : nullptr;
+			}
+
+			Thing->Children.erase(std::remove(Thing->Children.begin(), Thing->Children.end(), nullptr), Thing->Children.end());
+		}
+
+		RemapPrefabThingReferences(this, GuidRemap);
+		for (AThing* Thing : Things)
+		{
+			RemapPrefabThingReferences(Thing, GuidRemap);
+		}
+
+		EngineWorld::PrepareThings(Things);
+	}
+
 	void ALevelThing::OnCreate()
 	{
 		Super::OnCreate();
@@ -2412,74 +2829,24 @@ namespace Columbus
 
 		assert(LevelCopy == nullptr);
 
-		// instantiate level stuff
-		LevelCopy = new HLevel();
-
-		std::unordered_map<AThing*, AThing*> HierarchyRewireMap;
-		std::unordered_map<u64, AThing*> GuidRemap;
-
-		if (LevelAsset->InstanceTemplate != nullptr && LevelAsset->InstanceTemplate->Guid.IsValid())
+		std::shared_ptr<HPreparedLevel> Level = Prepared.Take();
+		if (Level == nullptr || Level->Source != LevelAsset.Get())
 		{
-			GuidRemap[(u64)LevelAsset->InstanceTemplate->Guid] = this;
+			ALevelThing::OnPrepareAsync(); // the prefab was reloaded or changed since
+			Level = Prepared.Take();
 		}
+		LevelCopy = std::exchange(Level->Copy, nullptr);
 
-		for (AThing* Thing : LevelAsset->Things)
-		{
-			// deep copy of a thing
-			const Reflection::Struct* Type = Thing->GetTypeVirtual();
-			AThing* NewThing = (AThing*)Type->Instantiate(Thing);
-			assert(NewThing != nullptr); // things must be able to instantiate
-
-			const HGuid SourceGuid = Thing->Guid;
-			LevelCopy->Things.push_back(NewThing);
-			NewThing->Guid = Guid.IsValid() && SourceGuid.IsValid() ? HGuid(DerivePrefabThingGuid((u64)Guid, (u64)SourceGuid)) : HGuid();
-
-			HierarchyRewireMap[Thing] = NewThing;
-			if (SourceGuid.IsValid())
-			{
-				GuidRemap[(u64)SourceGuid] = NewThing;
-			}
-		}
-
-		// parent-child relationship rewire
 		for (AThing* Thing : LevelCopy->Things)
 		{
-			if (Thing->Parent)
-			{
-				auto ParentIt = HierarchyRewireMap.find(Thing->Parent);
-				Thing->Parent = ParentIt != HierarchyRewireMap.end() ? ParentIt->second : nullptr;
-			}
-
-			for (AThing*& Child : Thing->Children)
-			{
-				auto ChildIt = HierarchyRewireMap.find(Child);
-				Child = ChildIt != HierarchyRewireMap.end() ? ChildIt->second : nullptr;
-			}
-
-			Thing->Children.erase(std::remove(Thing->Children.begin(), Thing->Children.end(), nullptr), Thing->Children.end());
-		}
-
-		RemapPrefabThingReferences(this, GuidRemap);
-		for (AThing* Thing : LevelCopy->Things)
-		{
-			RemapPrefabThingReferences(Thing, GuidRemap);
-		}
-
-		// find all root nodes in the level, parent them to the thing
-		for (AThing* Thing : LevelCopy->Things)
-		{
-			Thing->bTransientThing = true;
-
-			if (Thing->Parent == nullptr)
-			{
-				Thing->Parent = this;
+			if (Thing->Parent == this)
 				Children.push_back(Thing);
-			}
 		}
 
-		World->AddLevel(LevelCopy);
+		// Whoever adds this thing updates its render state, and with it those of the things below
+		World->AddLevelThings(LevelCopy);
 
-		// AddLevel registers every copied thing before resolving references, so this
+		// AddLevelThings registers every copied thing before resolving references, so this
 		// second pass settles root refs and any child refs that pointed forward.
 		World->ResolveThingThingReferences(this);
 		for (AThing* Thing : LevelCopy->Things)
@@ -2527,6 +2894,7 @@ namespace Columbus
 		// recreate the instance
 		OnDestroy();
 		OnCreate();
+		OnUpdateRenderState();
 	}
 
 

@@ -327,7 +327,8 @@ namespace Columbus
 		}
 		else
 		{
-			assert(CurrentOffset + Size <= MemorySize);
+			if (CurrentOffset > MemorySize || Size > MemorySize - CurrentOffset)
+				return false; // as reading a file past its end
 			memcpy(Data, Memory + CurrentOffset, Size);
 			CurrentOffset += Size;
 			return true;

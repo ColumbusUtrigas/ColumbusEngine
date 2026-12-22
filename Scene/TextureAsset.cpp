@@ -312,43 +312,43 @@ namespace Columbus
 			return RuntimeTexture;
 		}
 
-		enum class ETextureLoad { Editing, Runtime, RuntimeStreamed };
+		enum class ETextureLoad { Editing, Runtime };
 
-		// Runtime: the cooked pixels from FirstMip on (all of them when 0), read from the file into a
-		// texture; no pixels stay on the CPU.
-		static Texture2* CreateRuntimeTextureFromFile(SPtr<DeviceVulkan> Device, DataStream& Stream, const Texture2& TextureData, u32 FirstMip)
+		// Reads the asset with the cooked pixels from the first mip no larger than its MinResidentSize
+		// on, or all of them. The other pixels stay in the file.
+		static HTextureTail* ReadCookedTexture(const char* Path, DataStream& Stream, bool bTailOnly)
 		{
-			const TextureStoredPixels& Cooked = TextureData.Cooked;
+			PROFILE_SCOPE("Read texture", Loading);
+			PROFILE_TEXT("%s", Path);
+			std::unique_ptr<HTextureTail> Tail = std::make_unique<HTextureTail>();
+			// the GPU needs only the cooked pixels, read below; the source is for re-importing
+			Tail->Source.Pixels.bDeferred = true;
+			Tail->Cooked.Pixels.bDeferred = true;
+			if (!Reflection_DeserialiseStructBinary(Stream, static_cast<Texture2&>(*Tail)))
+			{
+				Log::Error("Couldn't deserialize texture asset %s", Path);
+				return nullptr;
+			}
+
+			const TextureStoredPixels& Cooked = Tail->Cooked;
 			if (!Cooked.Pixels.IsInFile())
 				return nullptr;
 
+			Tail->FirstMip = bTailOnly ? GetTextureTailFirstMip(Cooked, Tail->ImportSettings.MinResidentSize) : 0;
 			Image Full;
 			TextureUtils::SetBorrowedImageViewFromStoredPixels(Full, Cooked);
-			const u64 Offset = FirstMip > 0 ? Full.GetOffset(0, FirstMip) : 0;
+			const u64 Offset = Tail->FirstMip > 0 ? Full.GetOffset(0, Tail->FirstMip) : 0;
 			if (Offset >= Cooked.Pixels.FileSize)
 				return nullptr;
 
-			std::vector<u8> Bytes((size_t)(Cooked.Pixels.FileSize - Offset));
+			Tail->Bytes.resize((size_t)(Cooked.Pixels.FileSize - Offset));
 			Stream.SeekSet(Cooked.Pixels.FileOffset + Offset);
-			if (!Stream.ReadBytes(Bytes.data(), Bytes.size()))
+			if (!Stream.ReadBytes(Tail->Bytes.data(), Tail->Bytes.size()))
+			{
+				Log::Error("Couldn't read the pixels of texture asset %s", Path);
 				return nullptr;
-
-			Image Part;
-			Part.Width   = std::max(1u, Full.Width >> FirstMip);
-			Part.Height  = std::max(1u, Full.Height >> FirstMip);
-			Part.Depth   = std::max(1u, Full.Depth >> FirstMip);
-			Part.MipMaps = Full.MipMaps - FirstMip;
-			Part.Format  = Full.Format;
-			Part.Type    = Full.Type;
-			Part.Exist   = true;
-			Part.Size    = Bytes.size();
-			Part.Data    = Bytes.data();
-
-			Texture2* RuntimeTexture = Device->CreateTexture(Part, TextureDesc2{});
-			Part.Data = nullptr; // borrowed
-			if (RuntimeTexture)
-				RuntimeTexture->CopyAssetFieldsFrom(TextureData); // pixel blobs stay in the file
-			return RuntimeTexture;
+			}
+			return Tail.release();
 		}
 
 		static Texture2* LoadTextureAssetBinaryInternal(SPtr<DeviceVulkan> Device, const char* Path, ETextureLoad Mode)
@@ -360,29 +360,20 @@ namespace Columbus
 				return nullptr;
 			}
 
-			Texture2 TextureData;
-			if (Mode != ETextureLoad::Editing)
+			if (Mode == ETextureLoad::Runtime)
 			{
-				// the GPU needs only the cooked pixels, read below; the source is for re-importing
-				TextureData.Source.Pixels.bDeferred = true;
-				TextureData.Cooked.Pixels.bDeferred = true;
+				const std::unique_ptr<HTextureTail> Whole(ReadCookedTexture(Path, Stream, false));
+				return Whole != nullptr ? CreateTextureFromTail(Device, Path, *Whole) : nullptr;
 			}
+
+			Texture2 TextureData;
 			if (!Reflection_DeserialiseStructBinary(Stream, TextureData))
 			{
 				Log::Error("Couldn't deserialize texture asset %s", Path);
 				return nullptr;
 			}
 
-			Texture2* RuntimeTexture = nullptr;
-			if (Mode == ETextureLoad::Editing)
-			{
-				RuntimeTexture = CreateRuntimeTextureFromCookedData(Device, TextureData);
-			}
-			else
-			{
-				const u32 FirstMip = Mode == ETextureLoad::RuntimeStreamed ? GetTextureTailFirstMip(TextureData.Cooked, TextureData.ImportSettings.MinResidentSize) : 0;
-				RuntimeTexture = CreateRuntimeTextureFromFile(Device, Stream, TextureData, FirstMip);
-			}
+			Texture2* RuntimeTexture = CreateRuntimeTextureFromCookedData(Device, TextureData);
 			if (RuntimeTexture)
 			{
 				Device->SetDebugName(RuntimeTexture, std::filesystem::path(Path).filename().string().c_str());
@@ -416,12 +407,43 @@ namespace Columbus
 		}
 	}
 
-	Texture2* LoadTextureAssetForRuntime(SPtr<DeviceVulkan> Device, const char* Path, bool bStream)
+	HTextureTail* ReadTextureTail(const char* Path, DataStream& File)
+	{
+		return ReadCookedTexture(Path, File, true);
+	}
+
+	Texture2* CreateTextureFromTail(SPtr<DeviceVulkan> Device, const char* Path, const HTextureTail& Tail)
+	{
+		Image Full;
+		TextureUtils::SetBorrowedImageViewFromStoredPixels(Full, Tail.Cooked);
+
+		Image Part;
+		Part.Width   = std::max(1u, Full.Width >> Tail.FirstMip);
+		Part.Height  = std::max(1u, Full.Height >> Tail.FirstMip);
+		Part.Depth   = std::max(1u, Full.Depth >> Tail.FirstMip);
+		Part.MipMaps = Full.MipMaps - Tail.FirstMip;
+		Part.Format  = Full.Format;
+		Part.Type    = Full.Type;
+		Part.Exist   = true;
+		Part.Size    = Tail.Bytes.size();
+		Part.Data    = const_cast<u8*>(Tail.Bytes.data());
+
+		Texture2* RuntimeTexture = Device->CreateTexture(Part, TextureDesc2{});
+		Part.Data = nullptr; // borrowed
+		if (RuntimeTexture)
+		{
+			RuntimeTexture->CopyAssetFieldsFrom(Tail); // pixel blobs stay in the file
+			Device->SetDebugName(RuntimeTexture, std::filesystem::path(Path).filename().string().c_str());
+		}
+		return RuntimeTexture;
+	}
+
+	Texture2* LoadTextureAssetForRuntime(SPtr<DeviceVulkan> Device, const char* Path)
 	{
 		const std::string Extension = ToLowerCopy(std::filesystem::path(Path).extension().string());
 		if (Extension == ".cas")
 		{
-			return LoadTextureAssetBinaryInternal(Device, Path, bStream ? ETextureLoad::RuntimeStreamed : ETextureLoad::Runtime);
+			return LoadTextureAssetBinaryInternal(Device, Path, ETextureLoad::Runtime);
 		}
 
 		return LoadLegacyTextureAssetInternal(Device, Path);

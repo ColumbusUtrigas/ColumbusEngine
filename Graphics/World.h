@@ -23,6 +23,7 @@
 
 #include "Common/Model/Model.h"
 #include <Core/Guid.h>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -63,6 +64,19 @@ namespace Columbus
 	// Whether Path is Folder or inside it (both normalised); everything is inside the root "".
 	bool IsThingPathInFolder(std::string_view Path, std::string_view Folder);
 
+	// Holds what OnPrepareAsync made until OnCreate takes it. A copy of the thing starts without it.
+	template <typename T>
+	struct TPrepared
+	{
+		std::shared_ptr<T> Value;
+
+		TPrepared() = default;
+		TPrepared(const TPrepared&) {}
+		TPrepared& operator=(const TPrepared&) { Value = nullptr; return *this; }
+
+		std::shared_ptr<T> Take() { return std::move(Value); }
+	};
+
 	struct AThing
 	{
 		CREFLECT_BODY_STRUCT_VIRTUAL(AThing);
@@ -89,6 +103,7 @@ namespace Columbus
 
 		bool bNeedsTicking = false;
 		bool bNeedsPostPhysicsTicking = false;
+		bool bPrepared = false; // OnPrepareAsync has run, for the next OnCreate
 		bool bTransientThing = false; // TODO: remove that - it's a hack to not save transient things in the level
 
 	public:
@@ -111,7 +126,21 @@ namespace Columbus
 
 		virtual void OnLoad();
 
-		virtual void OnCreate() { Trans.Update(); }
+		// The part of creating a thing that touches nothing but the thing: what takes long and needs
+		// no one else. It may run on a worker, next to other things', well before OnCreate, and the
+		// thing may be dropped in between. Call Super first.
+		//
+		// Allowed: the thing's own fields, and reading and referring to its loaded assets (copying an
+		// AssetRef). Not: loading assets, other things (its parent and children too, so no world
+		// transform), what the World has, CVars, sounds, the GPU. That goes into OnCreate.
+		//
+		// Keep what it makes in a TPrepared, which OnCreate takes. The constructor and copying (prefab
+		// things are copies) run on workers too, under the same rules.
+		virtual void OnPrepareAsync() {}
+
+		// Main thread: puts the thing into the world. Prepares it first if that hasn't been done, in
+		// AThing's: call Super before using what is prepared.
+		virtual void OnCreate();
 		virtual void OnDestroy() { AssetSystem::Get().UnsubscribeAllOwnedBy(this); }
 
 		virtual void OnTick(float DeltaTime) {}
@@ -392,6 +421,21 @@ namespace Columbus
 
 		Rigidbody* EditorRigidbody = nullptr; // used for picking objects
 
+		struct HPreparedBodies
+		{
+			const Mesh2* Mesh = nullptr; // what they were made for
+			Rigidbody*   Body = nullptr;
+			Rigidbody*   EditorBody = nullptr;
+
+			HPreparedBodies() = default;
+			HPreparedBodies(const HPreparedBodies&) = delete;
+			~HPreparedBodies(); // those nobody took
+		};
+		TPrepared<HPreparedBodies> Prepared;
+
+		Rigidbody* MakePhysicsBody();
+		void       AddPhysicsBody(Rigidbody* Body); // as PhysicsBody; none for null
+
 		// Runtime lightmap placement from a layout or baked data (not serialised); reapplied
 		// whenever the GPU instance is recreated.
 		int     LightmapAtlas = -1;
@@ -440,6 +484,7 @@ namespace Columbus
 
 		virtual void OnPostPhysics() override;
 
+		virtual void OnPrepareAsync() override;
 		virtual void OnCreate() override;
 		virtual void OnDestroy() override;
 		virtual void OnUpdateRenderState() override;
@@ -490,6 +535,57 @@ namespace Columbus
 	// with its parent link. Shared by saving a world and by importing a level.
 	bool SaveLevelFile(const char* Path, const HLevel& Metadata, const std::vector<AThing*>& Things);
 
+	// A level loading in the background:
+	//
+	//   std::shared_ptr<HLevelLoad> Load = World.LoadLevelAsync("Levels/Street.clvl");
+	//   ... every frame: Load->GetProgress() for a loading screen, or nothing while playing on ...
+	//   if (Load->IsReady())
+	//   {
+	//       World.ClearWorld();               // if it replaces what is there
+	//       Level = World.ApplyLevel(*Load);  // its things enter the world, now
+	//   }
+	//
+	// The file is read and parsed off the main thread, then every asset the level needs loads (prefabs
+	// and theirs too), then its things are made, some each frame, and prepared by the workers
+	// (AThing::OnPrepareAsync): EngineWorld::EndFrame takes the main thread's part. Nothing of it is in the world until it is applied. Letting go of it cancels it;
+	// that has to be before the world goes.
+	struct HLevelLoad
+	{
+		enum class EStage { File, Assets, Things, Prepare, Ready, Failed, Applied };
+
+		// Milliseconds a frame the main thread may spend on loading while this loads, if more than the
+		// CVar assets.MainBudget: more behind a loading screen than while playing.
+		double MainBudget = 0.0;
+
+		const std::string Path;
+
+		EStage GetStage() const { return Stage; }
+		bool   IsReady() const { return Stage == EStage::Ready; }
+		bool   HasFailed() const { return Stage == EStage::Failed; } // logged
+		float  GetProgress() const; // 0 to 1 (ready), never going back
+
+		HLevelLoad(EngineWorld& World, const std::string& Path, EIOPriority Priority);
+		~HLevelLoad();
+		HLevelLoad(const HLevelLoad&) = delete;
+		HLevelLoad& operator=(const HLevelLoad&) = delete;
+
+	private:
+		friend struct EngineWorld;
+		struct HFile; // shared with the task that reads it
+
+		void    Update(AssetTime End); // main thread: as far as it goes until about End
+		HLevel* Take();                // waits until it's ready; null if it failed
+		void    Cancel();
+
+		EngineWorld&           World;
+		const EIOPriority      Priority;
+		EStage                 Stage = EStage::File;
+		HIORequest             Request;
+		HTask                  Task;
+		std::shared_ptr<HFile> File;
+		size_t                 LoadedAssets = 0; // of its references, the first ones that are done
+	};
+
 	struct ALevelThing : public AThing
 	{
 		CREFLECT_BODY_STRUCT_VIRTUAL(ALevelThing);
@@ -502,9 +598,23 @@ namespace Columbus
 		// Last level asset path instantiated into LevelCopy; used to detect editor asset-reference changes.
 		std::string PreviousAssetPath;
 
+	protected:
+		// The copy of the prefab's things, prepared as well
+		struct HPreparedLevel
+		{
+			const HLevel* Source = nullptr; // the prefab it is of
+			HLevel*       Copy = nullptr;
+
+			HPreparedLevel() = default;
+			HPreparedLevel(const HPreparedLevel&) = delete;
+			~HPreparedLevel(); // if nobody took it
+		};
+		TPrepared<HPreparedLevel> Prepared;
+
 	public:
 		virtual void OnLoad() override;
 
+		virtual void OnPrepareAsync() override;
 		virtual void OnCreate() override;
 		virtual void OnDestroy() override;
 
@@ -562,7 +672,17 @@ namespace Columbus
 		EngineWorld(SPtr<DeviceVulkan> Device, bool EnableAudioPlayback = true);
 	public:
 		// functions
-		HLevel* LoadLevelCLVL(const char* Path);
+		HLevel* LoadLevelCLVL(const char* Path); // now, not yet added to the world (AddLevel)
+
+		// The same in the background, see HLevelLoad. Paths as for LoadLevelCLVL.
+		std::shared_ptr<HLevelLoad> LoadLevelAsync(const std::string& Path, EIOPriority Priority = EIOPriority::Load);
+		// Adds the loaded level to the world (AddLevel), once. If it isn't ready, waits. Null when it
+		// couldn't be loaded. The caller owns the level, whose things belong to the world.
+		HLevel* ApplyLevel(HLevelLoad& Load);
+		// The main thread's part of the assets and levels loading in the background. EndFrame does it;
+		// for loops that don't run the world.
+		void UpdateLoading();
+
 		// A level from the text SaveWorldLevelToString or a .clvl file holds, not yet added to the
 		// world. Path (optional) finds its default lighting data and names it in messages.
 		HLevel* LoadLevelFromString(const std::string& Text, const char* Path = nullptr);
@@ -573,6 +693,7 @@ namespace Columbus
 
 		// TODO: move into GPUResources once meshes get a shared table (LOD/cluster streaming)
 		void BuildMeshRuntimeResources(Mesh2* MeshAsset, const std::string& AssetDebugName = {});
+		void UploadMeshRuntimeResources(Mesh2* MeshAsset, const std::string& AssetDebugName); // of a new mesh, after PrepareMeshRuntimeData
 		void DestroyMeshRuntimeResources(Mesh2* MeshAsset);
 
 		void ClearWorld();
@@ -597,6 +718,8 @@ namespace Columbus
 		bool SetThingParent(AThing* Thing, AThing* NewParent, bool bKeepWorldTransform = true);
 
 		void AddLevel(HLevel* Level);
+		// AThing::OnPrepareAsync for those that need it, on the workers and here; any thread
+		static void PrepareThings(std::span<AThing* const> Things);
 		void RemoveLevel(HLevel* Level);
 
 		void ResolveThingThingReferences(AThing* Thing);
@@ -682,11 +805,18 @@ namespace Columbus
 
 		~EngineWorld()
 		{
+			CancelLevelLoads();
 			ClearWorld();
 			FreeResources();
 		}
 
 	private:
+		friend struct ALevelThing;
+		void AddLevelThings(HLevel* Level); // without bringing render states up to date
+
+		std::vector<std::weak_ptr<HLevelLoad>> LevelLoads;
+		void CancelLevelLoads();
+
 		float GlobalTime     = 0.0f;
 		float FrameDeltaTime = 0.0f; // the last Update's, for audio
 	};

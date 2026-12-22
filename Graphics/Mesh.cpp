@@ -557,4 +557,104 @@ namespace Columbus
 				Out.SourceVertices.insert(Out.SourceVertices.end(), LOD.Vertices.begin(), LOD.Vertices.end());
 		}
 	}
+
+	void PrepareMeshRuntimeData(Mesh2& MeshAsset)
+	{
+		PROFILE_SCOPE("Prepare mesh", Loading);
+		MeshAsset.BoundingBox = Box(Vector3(FLT_MAX), Vector3(-FLT_MAX));
+		bool bHasAnyBounds = false;
+
+		for (MeshPrimitive& Primitive : MeshAsset.Primitives)
+		{
+			CPUMeshResource& CPUMesh = Primitive.CPU;
+			GPUMeshResource& GPUMesh = Primitive.GPU;
+
+			if (CPUMesh.Vertices.empty() || CPUMesh.Indices.empty())
+				continue;
+
+			if (CPUMesh.UV1.size() != CPUMesh.Vertices.size())
+				CPUMesh.UV1.assign(CPUMesh.Vertices.size(), Vector2(0.0f, 0.0f));
+
+			if (CPUMesh.Normals.size() != CPUMesh.Vertices.size())
+				CPUMesh.CalculateNormals();
+
+			if (CPUMesh.Tangents.size() != CPUMesh.Vertices.size())
+				CPUMesh.CalculateTangents();
+
+			// loaded assets keep theirs; new or changed geometry gets them here, and keeps them when saved
+			if (!Primitive.Clusters.IsCurrentFor(CPUMesh))
+				BuildMeshClusters(Primitive, MeshAsset.ImportSettings);
+
+			for (const MeshMorphTarget& Target : CPUMesh.MorphTargets)
+			{
+				Box DeltaBounds; // Include zero for conservative inactive-vertex coverage.
+				for (const Vector3& Delta : Target.PositionDeltas)
+				{
+					DeltaBounds.Min = Vector3::Min(DeltaBounds.Min, Delta);
+					DeltaBounds.Max = Vector3::Max(DeltaBounds.Max, Delta);
+				}
+				GPUMesh.MorphPositionBounds.push_back(DeltaBounds);
+			}
+
+			if (CPUMesh.BoneIndices.size() == CPUMesh.Vertices.size() && CPUMesh.BoneWeights.size() == CPUMesh.Vertices.size())
+			{
+				const Box Empty(Vector3(FLT_MAX), Vector3(-FLT_MAX));
+				GPUMesh.BoneBounds.assign(1, Empty);
+				auto Include = [&](size_t Index, const Vector3& Vertex)
+				{
+					if (Index >= GPUMesh.BoneBounds.size())
+						GPUMesh.BoneBounds.resize(Index + 1, Empty);
+					GPUMesh.BoneBounds[Index].Min = Vector3::Min(GPUMesh.BoneBounds[Index].Min, Vertex);
+					GPUMesh.BoneBounds[Index].Max = Vector3::Max(GPUMesh.BoneBounds[Index].Max, Vertex);
+				};
+				for (size_t VertexIndex = 0; VertexIndex < CPUMesh.Vertices.size(); VertexIndex++)
+				{
+					const iVector4& Bones   = CPUMesh.BoneIndices[VertexIndex];
+					const Vector4&  Weights = CPUMesh.BoneWeights[VertexIndex];
+					const Vector3&  Vertex  = CPUMesh.Vertices[VertexIndex];
+					bool bMoved = false;
+					for (const auto& [Bone, Weight] : { std::pair(Bones.X, Weights.X), std::pair(Bones.Y, Weights.Y), std::pair(Bones.Z, Weights.Z), std::pair(Bones.W, Weights.W) })
+					{
+						if (Weight > 0.0f && Bone >= 0)
+						{
+							Include(size_t(Bone) + 1, Vertex);
+							bMoved = true;
+						}
+					}
+					if (!bMoved)
+						Include(0, Vertex);
+				}
+			}
+
+			Vector3 MinVertex(FLT_MAX);
+			Vector3 MaxVertex(-FLT_MAX);
+			for (const Vector3& Vertex : CPUMesh.Vertices)
+			{
+				MinVertex = Vector3::Min(Vertex, MinVertex);
+				MaxVertex = Vector3::Max(Vertex, MaxVertex);
+			}
+
+			GPUMesh.Bounds    = Box(MinVertex, MaxVertex);
+			GPUMesh.HasBounds = true;
+			for (const MeshMorphTarget& Target : CPUMesh.MorphTargets)
+			{
+				assert(Target.PositionDeltas.size() == CPUMesh.Vertices.size());
+
+				for (size_t VertexIndex = 0; VertexIndex < CPUMesh.Vertices.size(); VertexIndex++)
+				{
+					const Vector3 MorphedVertex = CPUMesh.Vertices[VertexIndex] + Target.PositionDeltas[VertexIndex];
+					MinVertex = Vector3::Min(MorphedVertex, MinVertex);
+					MaxVertex = Vector3::Max(MorphedVertex, MaxVertex);
+				}
+			}
+
+			Primitive.BoundingBox = CPUMesh.Vertices.empty() ? Box(Vector3(0.0f), Vector3(0.0f)) : Box(MinVertex, MaxVertex);
+			MeshAsset.BoundingBox.Min = Vector3::Min(MeshAsset.BoundingBox.Min, Primitive.BoundingBox.Min);
+			MeshAsset.BoundingBox.Max = Vector3::Max(MeshAsset.BoundingBox.Max, Primitive.BoundingBox.Max);
+			bHasAnyBounds = true;
+		}
+
+		if (!bHasAnyBounds)
+			MeshAsset.BoundingBox = Box(Vector3(0.0f), Vector3(0.0f));
+	}
 }

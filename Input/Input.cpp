@@ -190,7 +190,9 @@ namespace Columbus
 			return false;
 		}
 		Map = HInputMap{};
-		Reflection_DeserialiseStructJson(Map, Json);
+		HMissingFields Missing;
+		Reflection_DeserialiseStructJson(Map, Json, &Missing);
+		Missing.Report(Path);
 		return true;
 	}
 

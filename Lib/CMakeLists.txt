@@ -10,6 +10,7 @@
 # - bullet
 # - sqlite3
 # - vorbis
+# - tracy
 
 ########## SPIRV-REFLECT ############
 file(GLOB SPIRV_REFLECT_SRC
@@ -71,6 +72,29 @@ set_target_properties(xatlas PROPERTIES FOLDER "Lib")
 file(GLOB MESHOPTIMIZER_SRC meshoptimizer/*.h meshoptimizer/*.cpp)
 add_library(meshoptimizer STATIC ${MESHOPTIMIZER_SRC})
 set_target_properties(meshoptimizer PROPERTIES FOLDER "Lib")
+
+########## TRACY ##########
+# The client of the Tracy profiler (Lib/Tracy, a release's public folder). It waits, idle, for the
+# viewer of the same version, tracy-profiler.exe, and only listens on this machine. Markers are in
+# Profiling/Profiling.h. Turn it off for builds that are given to players.
+option(COLUMBUS_TRACY "Build with the Tracy profiler client" ON)
+if(COLUMBUS_TRACY)
+	add_library(tracy STATIC Tracy/public/TracyClient.cpp)
+	target_include_directories(tracy PUBLIC Tracy/public)
+	target_compile_definitions(tracy PUBLIC
+		TRACY_ENABLE
+		TRACY_ON_DEMAND         # nothing is recorded while no viewer is connected
+		TRACY_ONLY_LOCALHOST
+		TRACY_NO_CRASH_HANDLER  # the engine has its own
+		TRACY_NO_CALLSTACK      # its symbols would take DbgHelp from the engine's crash stack traces
+	)
+	set_target_properties(tracy PROPERTIES FOLDER "Lib" CXX_STANDARD 20)
+	if(WIN32)
+		target_link_libraries(tracy PUBLIC ws2_32 advapi32 user32)
+	endif()
+else()
+	add_library(tracy INTERFACE)
+endif()
 
 ########## NFD ##########
 if(LINUX)

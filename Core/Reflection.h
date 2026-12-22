@@ -216,6 +216,7 @@ namespace Reflection
 		bool IsNativeBinary = false;
 		std::vector<Field> Fields;
 		std::vector<Field> LocalFields;
+		bool bHasThingRefs = false; // in its fields, also inside structs and arrays
 
 		std::function<void*()> Constructor;
 		std::function<void(void*)> Destructor; // deletes as well

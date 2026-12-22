@@ -109,4 +109,62 @@ namespace Columbus
 		}
 	}
 
+	int RunCommand(const std::string& Command, const std::function<void(const std::string&)>& OnLine)
+	{
+		SECURITY_ATTRIBUTES Inherited{ sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE };
+		HANDLE Read = nullptr, Write = nullptr;
+		if (!CreatePipe(&Read, &Write, &Inherited, 0))
+			return -1;
+		SetHandleInformation(Read, HANDLE_FLAG_INHERIT, 0);
+
+		// /s: only the outer quotes are taken off
+		std::wstring CommandLine = L"cmd.exe /d /s /c \"" + WidenUTF8(Command) + L"\"";
+		STARTUPINFOW Startup{};
+		Startup.cb         = sizeof(Startup);
+		Startup.dwFlags    = STARTF_USESTDHANDLES;
+		Startup.hStdOutput = Write;
+		Startup.hStdError  = Write;
+		PROCESS_INFORMATION Info{};
+		const BOOL bStarted = CreateProcessW(nullptr, CommandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &Startup, &Info);
+		CloseHandle(Write); // the command has its own: reading ends when it is done
+		if (!bStarted)
+		{
+			CloseHandle(Read);
+			return -1;
+		}
+
+		const auto Print = [&OnLine](std::string& Line)
+		{
+			if (!Line.empty() && Line.back() == '\r')
+				Line.pop_back();
+			if (OnLine)
+				OnLine(Line);
+			Line.clear();
+		};
+
+		std::string Line;
+		char  Buffer[4096];
+		DWORD Size = 0;
+		while (ReadFile(Read, Buffer, sizeof(Buffer), &Size, nullptr) && Size > 0)
+		{
+			for (DWORD i = 0; i < Size; i++)
+			{
+				if (Buffer[i] == '\n')
+					Print(Line);
+				else
+					Line += Buffer[i];
+			}
+		}
+		if (!Line.empty())
+			Print(Line);
+
+		DWORD ExitCode = (DWORD)-1;
+		WaitForSingleObject(Info.hProcess, INFINITE);
+		GetExitCodeProcess(Info.hProcess, &ExitCode);
+		CloseHandle(Info.hThread);
+		CloseHandle(Info.hProcess);
+		CloseHandle(Read);
+		return (int)ExitCode;
+	}
+
 }

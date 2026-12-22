@@ -764,18 +764,15 @@ namespace Columbus
 		const Reflection::Struct* SoundType = Reflection::FindStruct<Sound>();
 		GSoundRetirer = &Audio;
 
-		Assets.AssetLoaderFunctions[SoundType] = [](const char* Path, void*) -> void*
+		AssetLoader& Loader = Assets.AssetLoaders[SoundType];
+		Loader.Make = [](const char* Path, DataStream& File) -> AssetObject
 		{
-			Sound* Asset = LoadSoundAsset(Path);
-			if (Asset != nullptr)
-				AddProfilingMemory(MemoryCounter_Sounds, Asset->GetLoadedSize());
-			return Asset;
+			return MakeAssetObject(File.GetType() == DataStreamType::Memory ? LoadSoundAssetFromMemory(Path, File.Memory, File.MemorySize) : LoadSoundAsset(Path));
 		};
-		Assets.AssetMemoryLoaderFunctions[SoundType] = [](const char* Path, const u8* Data, u64 Size) -> void*
+		Loader.Finish = [](const char*, AssetObject Object, void*) -> void*
 		{
-			Sound* Asset = LoadSoundAssetFromMemory(Path, Data, Size);
-			if (Asset != nullptr)
-				AddProfilingMemory(MemoryCounter_Sounds, Asset->GetLoadedSize());
+			Sound* Asset = static_cast<Sound*>(Object.release());
+			AddProfilingMemory(MemoryCounter_Sounds, Asset->GetLoadedSize());
 			return Asset;
 		};
 		Assets.AssetUnloaderFunctions[SoundType] = [](void* Asset)

@@ -1,3 +1,4 @@
+#include "Core/Platform.h"
 #include "Input/Input.h"
 #include "Editor/EditorPanels.h"
 #include "Editor/LevelEditor.h"
@@ -343,12 +344,12 @@ namespace Columbus
 		if (std::filesystem::is_regular_file(Path))
 		{
 			std::string cmd = std::string("explorer /select,\"") + Path + "\"";
-			system(cmd.c_str());
+			RunCommand(cmd);
 		}
 		else
 		{
 			std::string cmd = std::string("explorer \"") + Path + "\"";
-			system(cmd.c_str());
+			RunCommand(cmd);
 		}
 	}
 

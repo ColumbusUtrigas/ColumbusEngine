@@ -5,6 +5,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -77,6 +78,13 @@ namespace Columbus
 		// past the end get what is left). Requests of a priority are read in the order they came.
 		HIORequest Request(const std::string& Path, EIOPriority Priority, u64 Offset = 0, u64 Size = WholeFile);
 
+		// Reads with a function of the asker's on the IO thread, for what isn't one range: a file's
+		// header and then what that points at. It keeps what it reads itself (there are no bytes to
+		// take: TakeBytes gives none and ends the request) and is quick with the rest: others wait.
+		// False fails the request, with what it put in OutError.
+		using ReadFn = std::function<bool(const std::string& Path, std::string& OutError)>;
+		HIORequest Request(const std::string& Path, EIOPriority Priority, ReadFn Read);
+
 		EIOStatus   GetStatus(HIORequest Request) const;
 		std::string GetError(HIORequest Request) const;
 
@@ -91,7 +99,8 @@ namespace Columbus
 		// Forgets the request: a queued one is never read, a read in progress is discarded.
 		void Cancel(HIORequest Request);
 
-		// Blocks until the request is no longer queued or being read (synchronous fallbacks).
+		// Blocks until the request is no longer queued or being read (synchronous fallbacks). It is
+		// read next.
 		void Wait(HIORequest Request);
 
 		// Holds the queue: nothing new starts reading while paused (tests, measuring).
@@ -107,6 +116,7 @@ namespace Columbus
 			std::string     Path;
 			u64             Offset = 0;
 			u64             Size = WholeFile;
+			ReadFn          Reader; // instead of the range
 			EIOStatus       Status = EIOStatus::Pending;
 			bool            bCancelled = false; // while being read: discarded when the read ends
 			std::vector<u8> Bytes;
@@ -116,6 +126,7 @@ namespace Columbus
 		};
 
 		void Run();
+		HIORequest Add(std::shared_ptr<HRequestState> State, EIOPriority Priority);
 		static bool Read(const std::string& Path, u64 Offset, u64 Size, std::vector<u8>& OutBytes, std::string& OutError);
 
 		mutable std::mutex      Mutex;

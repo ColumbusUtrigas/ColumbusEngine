@@ -624,7 +624,7 @@ namespace
 			{"--dump-buffer", { {"type", "BufferName=path"}, {"repeatable", true} }},
 			{"--size", { {"type", "WIDTHxHEIGHT"}, {"default", "1280x720"} }},
 			{"--position", { {"type", "X,Y,Z"}, {"default", "5,1,0"} }},
-			{"--frame-events", {{"type", "path"}, {"description", "JSON array of frame, camera pose, guid transform, spawn_level/delete, emissive, pose (clip, time, joints), reload_level or cvars events"}}},
+			{"--frame-events", {{"type", "path"}, {"description", "JSON array of frame, camera pose, guid transform, spawn_level/delete, emissive, pose (clip, time, joints), reload_level, load_level_async or cvars events"}}},
 			{"--camera-step", { {"type", "X,Y,Z per measured frame"}, {"default", "0,0,0"} }},
 			{"--rotation", { {"type", "X,Y,Z degrees"}, {"default", "0,0,0"} }},
 			{"--look-at", { {"type", "X,Y,Z"}, {"exclusive_with", "--rotation"} }},
@@ -725,6 +725,7 @@ namespace
 		std::vector<std::string> CVars;
 
 		std::optional<std::string> ReloadLevel;
+		std::optional<std::string> LoadLevelAsync; // replaces the level once it is loaded
 
 		// Thing edits
 		u64  Guid = 0;
@@ -823,8 +824,17 @@ namespace
 				E.ReloadLevel = It->get<std::string>();
 			}
 
+			if (const auto It = Event.find("load_level_async"); It != Event.end())
+			{
+				if (!It->is_string())
+				{
+					return CLI::Invalid("Frame event load_level_async must be a level path.");
+				}
+				E.LoadLevelAsync = It->get<std::string>();
+			}
+
 			// Everything else edits a thing, named by guid.
-			if (!E.bCamera && !E.bCVars && !E.ReloadLevel)
+			if (!E.bCamera && !E.bCVars && !E.ReloadLevel && !E.LoadLevelAsync)
 			{
 				const auto Guid = Event.find("guid");
 				if (Guid == Event.end() || !Guid->is_number_unsigned())
@@ -1054,8 +1064,20 @@ namespace
 		}
 	}
 
-	CLI::Result<> ApplyFrameEvents(EngineWorld& World, const std::vector<HFrameEvent>& Events, int Frame, std::unordered_map<u64, HStableThingId>& Spawned, bool BeforeBeginFrame = false)
+	CLI::Result<> ApplyFrameEvents(EngineWorld& World, const std::vector<HFrameEvent>& Events, int Frame, std::unordered_map<u64, HStableThingId>& Spawned, std::shared_ptr<HLevelLoad>& Loading, bool BeforeBeginFrame = false)
 	{
+		if (Loading != nullptr && BeforeBeginFrame && (Loading->IsReady() || Loading->HasFailed()))
+		{
+			if (Loading->IsReady())
+			{
+				World.ClearWorld();
+				Spawned.clear();
+				std::unique_ptr<HLevel> Level(World.ApplyLevel(*Loading));
+				Log::Message("Level %s applied at frame %i", Loading->Path.c_str(), Frame);
+			}
+			Loading = nullptr;
+		}
+
 		if (Frame < 0)
 		{
 			return {};
@@ -1094,6 +1116,13 @@ namespace
 					Log::Error("Frame event could not load its replacement level");
 				}
 
+				continue;
+			}
+
+			if (Event.LoadLevelAsync)
+			{
+				Log::Message("Level %s asked for at frame %i", Event.LoadLevelAsync->c_str(), Frame);
+				Loading = World.LoadLevelAsync(*Event.LoadLevelAsync);
 				continue;
 			}
 
@@ -1785,6 +1814,7 @@ namespace
 		std::vector<Readback> Readbacks;
 		std::unordered_map<std::string, SPtr<Mesh2>> DebugMeshes;
 		std::unordered_map<u64, HStableThingId> SpawnedThings;
+		std::shared_ptr<HLevelLoad> LoadingLevel;
 		WaitOnExit Drain{Device, World};
 		std::unique_ptr<HLevel> Level(World.LoadLevelCLVL(O.Level.string().c_str()));
 		if (!Level)
@@ -1918,7 +1948,7 @@ namespace
 			const bool Last = Frame == O.Warmup + O.Frames - 1;
 			Timer FrameTimer; FrameTimer.Reset();
 			++GFrameNumber; Device->BeginFrame();
-			CLI_CHECK(ApplyFrameEvents(World, Events, Frame - O.Warmup, SpawnedThings, true));
+			CLI_CHECK(ApplyFrameEvents(World, Events, Frame - O.Warmup, SpawnedThings, LoadingLevel, true));
 			World.BeginFrame();
 			int Final;
 			{
@@ -1937,7 +1967,7 @@ namespace
 				World.MainView.CameraCur = Camera;
 				World.UpdateViewEffects(); CLI_CHECK(ApplySettings(World.MainView, O.Settings)); CLI_CHECK(ValidateSettings(World.MainView));
 				World.MainView.UI = nullptr; World.SceneGPU->Sky = World.MainView.EffectsSettings.Sky; World.SceneGPU->VolumetricFog = World.MainView.EffectsSettings.VolumetricFog;
-				CLI_CHECK(ApplyFrameEvents(World, Events, Frame - O.Warmup, SpawnedThings));
+				CLI_CHECK(ApplyFrameEvents(World, Events, Frame - O.Warmup, SpawnedThings, LoadingLevel));
 
 				// Flush changed render state without invoking gameplay post-physics ticks.
 				for (auto* Thing : World.AllThings) if (Thing->bRenderStateDirty) { Thing->Trans.Update(); Thing->OnUpdateRenderState(); Thing->bRenderStateDirty = false; }

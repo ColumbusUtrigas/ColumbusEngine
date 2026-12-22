@@ -5,7 +5,7 @@
 
 namespace Columbus
 {
-	std::string MakeDefaultLevelLightingDataPath(AssetSystem& Assets, const std::filesystem::path& LevelPath)
+	std::string MakeDefaultLevelLightingDataPath(const AssetSystem& Assets, const std::filesystem::path& LevelPath)
 	{
 		std::filesystem::path AbsoluteLevelPath = LevelPath;
 		if (!AbsoluteLevelPath.is_absolute())
@@ -26,11 +26,16 @@ namespace Columbus
 			Log::Error("Couldn't load level lighting data asset %s", Path);
 			return nullptr;
 		}
+		return ReadLevelLightingDataAsset(Path, Stream);
+	}
 
+	HLevelLightingData* ReadLevelLightingDataAsset(const char* Path, DataStream& Stream)
+	{
 		HLevelLightingData* Data = new HLevelLightingData();
 		if (!Reflection_DeserialiseStructBinary(Stream, *Data))
 		{
 			delete Data;
+			Log::Error("Couldn't deserialize level lighting data asset %s", Path);
 			return nullptr;
 		}
 

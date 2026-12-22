@@ -10,6 +10,7 @@ using namespace Columbus;
 #include <iostream>
 #include <type_traits>
 #include <functional>
+#include <map>
 #include <string_view>
 
 static void Reflection_SerialiseFieldJson(char* Object, const Reflection::Field& Field, nlohmann::json& json)
@@ -113,22 +114,39 @@ static void Reflection_SerialiseFieldJson(char* Object, const Reflection::Field&
 	}
 }
 
-void Reflection_DeserialiseFieldInternalJson(char* FieldData, const Reflection::Field& Field, nlohmann::json& json);
-
-static void Reflection_DeserialiseFieldJson(char* Object, const Reflection::Field& Field, nlohmann::json& json)
+// Fields that a JSON file doesn't have, usually as it was saved before they existed; they keep their
+// defaults. Whoever reads a file hands one to the functions below and reports once, for all of it.
+struct HMissingFields
 {
-	char* FieldData = Object + Field.Offset;
+	std::map<std::pair<std::string_view, std::string_view>, u32> Counts; // of type and field
 
-	if (!json.contains(Field.Name))
+	void Add(const Reflection::Struct& Type, const Reflection::Field& Field) { Counts[{ Type.Name, Field.Name }]++; }
+
+	void Add(const HMissingFields& Other)
 	{
-		Log::Warning("No field %s found", Field.Name);
-		return;
+		for (const auto& [Name, Count] : Other.Counts)
+			Counts[Name] += Count;
 	}
 
-	Reflection_DeserialiseFieldInternalJson(FieldData, Field, json[Field.Name]);
-}
+	void Report(const std::string& File) const
+	{
+		if (Counts.empty())
+			return;
+		std::string Names;
+		for (const auto& [Name, Count] : Counts)
+		{
+			const std::string_view Type = Name.first.substr(Name.first.starts_with("Columbus::") ? 10 : 0);
+			Names += (Names.empty() ? "" : ", ") + std::string(Type) + "." + std::string(Name.second);
+			if (Count > 1)
+				Names += " (" + std::to_string(Count) + ")";
+		}
+		Log::Message("%s was saved without these fields, which keep their defaults (%zu): %s", File.c_str(), Counts.size(), Names.c_str());
+	}
+};
 
-static void Reflection_DeserialiseFieldInternalJson(char* FieldData, const Reflection::Field& Field, nlohmann::json& json)
+static void Reflection_DeserialiseStructJson(char* Object, const Reflection::Struct* Struct, nlohmann::json& json, HMissingFields* Missing = nullptr);
+
+static void Reflection_DeserialiseFieldInternalJson(char* FieldData, const Reflection::Field& Field, nlohmann::json& json, HMissingFields* Missing = nullptr)
 {
 	switch (Field.Type)
 	{
@@ -176,12 +194,7 @@ static void Reflection_DeserialiseFieldInternalJson(char* FieldData, const Refle
 	}
 	case Reflection::FieldType::Struct:
 	{
-		auto& sjson = json;
-
-		for (const auto& SField : Field.Struct->Fields)
-		{
-			Reflection_DeserialiseFieldJson(FieldData, SField, sjson);
-		}
+		Reflection_DeserialiseStructJson(FieldData, Field.Struct, json, Missing);
 		break;
 	}
 
@@ -204,7 +217,7 @@ static void Reflection_DeserialiseFieldInternalJson(char* FieldData, const Refle
 			Field.Array->NewElement(FieldData);
 			std::vector<char>* ArrayData = (std::vector<char>*)FieldData;
 
-			Reflection_DeserialiseFieldInternalJson(ArrayData->data() + Offset, Field.Array->ElementField, elementJson);
+			Reflection_DeserialiseFieldInternalJson(ArrayData->data() + Offset, Field.Array->ElementField, elementJson, Missing);
 
 			Offset += ElementSize;
 		}
@@ -291,11 +304,14 @@ static void Reflection_SerialiseStructJson(char* Object, const Reflection::Struc
 	}
 }
 
-static void Reflection_DeserialiseStructJson(char* Object, const Reflection::Struct* Struct, nlohmann::json& json)
+static void Reflection_DeserialiseStructJson(char* Object, const Reflection::Struct* Struct, nlohmann::json& json, HMissingFields* Missing)
 {
 	for (const auto& Field : Struct->Fields)
 	{
-		Reflection_DeserialiseFieldJson(Object, Field, json);
+		if (json.contains(Field.Name))
+			Reflection_DeserialiseFieldInternalJson(Object + Field.Offset, Field, json[Field.Name], Missing);
+		else if (Missing != nullptr)
+			Missing->Add(*Struct, Field);
 	}
 }
 
@@ -306,13 +322,13 @@ static void Reflection_SerialiseStructJson(T& Object, nlohmann::json& json, bool
 }
 
 template <typename T>
-static void Reflection_DeserialiseStructJson(T& Object, nlohmann::json& json)
+static void Reflection_DeserialiseStructJson(T& Object, nlohmann::json& json, HMissingFields* Missing = nullptr)
 {
-	Reflection_DeserialiseStructJson((char*)&Object, Reflection::FindStructTypeForObject<T>(Object), json);
+	Reflection_DeserialiseStructJson((char*)&Object, Reflection::FindStructTypeForObject<T>(Object), json, Missing);
 }
 
 template <typename T>
-static T* Reflection_DeserialiseStructJson_NewInstance(nlohmann::json& json)
+static T* Reflection_DeserialiseStructJson_NewInstance(nlohmann::json& json, HMissingFields* Missing = nullptr)
 {
 	if (!json.contains("0_type_guid") || !json["0_type_guid"].is_string())
 		return nullptr;
@@ -324,7 +340,7 @@ static T* Reflection_DeserialiseStructJson_NewInstance(nlohmann::json& json)
 
 	T* NewInstance = (T*)Struct->Constructor();
 
-	Reflection_DeserialiseStructJson((char*)NewInstance, Struct, json);
+	Reflection_DeserialiseStructJson((char*)NewInstance, Struct, json, Missing);
 
 	return NewInstance;
 }

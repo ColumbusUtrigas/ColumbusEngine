@@ -3,6 +3,7 @@
 #include <sys/ptrace.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -82,6 +83,31 @@ namespace Columbus
 			waitpid((pid_t)Pid, nullptr, 0);
 			Pid = 0;
 		}
+	}
+
+	int RunCommand(const std::string& Command, const std::function<void(const std::string&)>& OnLine)
+	{
+		FILE* Pipe = popen(("(" + Command + ") 2>&1").c_str(), "r");
+		if (Pipe == nullptr)
+			return -1;
+
+		std::string Line;
+		for (int Char = fgetc(Pipe); Char != EOF; Char = fgetc(Pipe))
+		{
+			if (Char != '\n')
+			{
+				Line += (char)Char;
+				continue;
+			}
+			if (OnLine)
+				OnLine(Line);
+			Line.clear();
+		}
+		if (!Line.empty() && OnLine)
+			OnLine(Line);
+
+		const int Status = pclose(Pipe);
+		return WIFEXITED(Status) ? WEXITSTATUS(Status) : -1;
 	}
 
 }

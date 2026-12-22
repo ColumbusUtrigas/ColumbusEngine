@@ -12,15 +12,8 @@ namespace Columbus
 	namespace
 	{
 		template <typename T>
-		static T* LoadBinaryAsset(const char* Path, const char* Label)
+		static T* ReadBinaryAsset(const char* Path, DataStream& Stream, const char* Label)
 		{
-			DataStream Stream = DataStream::CreateFromFile(Path, "rb");
-			if (!Stream.IsValid())
-			{
-				Log::Error("Couldn't open %s asset %s", Label, Path);
-				return nullptr;
-			}
-
 			T* Asset = new T();
 			if (!Reflection_DeserialiseStructBinary(Stream, *Asset))
 			{
@@ -30,6 +23,18 @@ namespace Columbus
 			}
 
 			return Asset;
+		}
+
+		template <typename T>
+		static T* LoadBinaryAsset(const char* Path, const char* Label)
+		{
+			DataStream Stream = DataStream::CreateFromFile(Path, "rb");
+			if (!Stream.IsValid())
+			{
+				Log::Error("Couldn't open %s asset %s", Label, Path);
+				return nullptr;
+			}
+			return ReadBinaryAsset<T>(Path, Stream, Label);
 		}
 
 		template <typename T>
@@ -76,9 +81,9 @@ namespace Columbus
 		Reflection::EnforceTypeLinkage<AnimKeyFloat>();
 		Reflection::EnforceTypeLinkage<EAnimInterpolation>();
 
-		Assets.AssetLoaderFunctions[Reflection::FindStruct<Skeleton>()] = [](const char* Path, void*) -> void*
+		Assets.AssetLoaders[Reflection::FindStruct<Skeleton>()].Make = [](const char* Path, DataStream& File)
 		{
-			return LoadSkeletonAssetFromFile(Path);
+			return MakeAssetObject(ReadBinaryAsset<Skeleton>(Path, File, "skeleton"));
 		};
 		Assets.AssetUnloaderFunctions[Reflection::FindStruct<Skeleton>()] = [](void* Asset)
 		{
@@ -86,9 +91,9 @@ namespace Columbus
 		};
 		Assets.AssetExtensions[Reflection::FindStruct<Skeleton>()] = "cskel";
 
-		Assets.AssetLoaderFunctions[Reflection::FindStruct<AnimClip>()] = [](const char* Path, void*) -> void*
+		Assets.AssetLoaders[Reflection::FindStruct<AnimClip>()].Make = [](const char* Path, DataStream& File)
 		{
-			return LoadAnimClipAssetFromFile(Path);
+			return MakeAssetObject(ReadBinaryAsset<AnimClip>(Path, File, "animation clip"));
 		};
 		Assets.AssetUnloaderFunctions[Reflection::FindStruct<AnimClip>()] = [](void* Asset)
 		{

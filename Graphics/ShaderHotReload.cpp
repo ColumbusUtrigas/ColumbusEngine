@@ -2,9 +2,9 @@
 #include "Profiling/Profiling.h"
 
 #include <Core/CVar.h>
+#include <Core/Platform.h>
 #include <Graphics/ShaderCache.h>
 
-#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -64,30 +64,10 @@ namespace Columbus
 		{
 			Log::Message("[ShaderHotReload] Running: %s", Command.c_str());
 
-#if defined(_WIN32)
-			const std::string ShellCommand = "\"" + Command + "\" 2>&1";
-			FILE* Pipe = _popen(ShellCommand.c_str(), "r");
-#else
-			FILE* Pipe = popen((Command + " 2>&1").c_str(), "r");
-#endif
-
-			if (Pipe == nullptr)
-			{
+			const int Result = RunCommand(Command, [](const std::string& Line) { Log::Message("[ShaderHotReload] %s", Line.c_str()); });
+			if (Result == -1)
 				Log::Error("[ShaderHotReload] Failed to run shader build command");
-				return -1;
-			}
-
-			std::array<char, 512> Buffer;
-			while (fgets(Buffer.data(), (int)Buffer.size(), Pipe) != nullptr)
-			{
-				Log::Message("[ShaderHotReload] %s", Buffer.data());
-			}
-
-#if defined(_WIN32)
-			return _pclose(Pipe);
-#else
-			return pclose(Pipe);
-#endif
+			return Result;
 		}
 
 		bool ProcessShaderRecompileRequest()

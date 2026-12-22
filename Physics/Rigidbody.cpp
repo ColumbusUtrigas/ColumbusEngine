@@ -7,6 +7,9 @@
 #include <BulletCollision/CollisionShapes/btShapeHull.h>
 #include <BulletCollision/NarrowPhaseCollision/btRaycastCallback.h>
 
+#include <mutex>
+#include <shared_mutex>
+
 namespace Columbus
 {
 	static const char* GetBulletShapeTypeName(int ShapeType)
@@ -738,14 +741,25 @@ namespace Columbus
 
 namespace Columbus::Physics
 {
+	// Meshes' collision data, made when first asked for, by any thread
+	static std::shared_mutex GMeshCollisionMutex;
+
 	static std::shared_ptr<HCollisionTriMesh> GetCollisionTriMesh(Mesh2& Mesh)
 	{
 		if (std::none_of(Mesh.Primitives.begin(), Mesh.Primitives.end(), HasTriangles))
 			return nullptr;
 
 		// a copied or edited mesh has its geometry elsewhere
-		if (Mesh.CollisionTriMesh != nullptr && Mesh.CollisionTriMesh->Source == HCollisionTriMesh::GetSource(Mesh))
-			return Mesh.CollisionTriMesh;
+		const auto IsCurrent = [&] { return Mesh.CollisionTriMesh != nullptr && Mesh.CollisionTriMesh->Source == HCollisionTriMesh::GetSource(Mesh); };
+		{
+			std::shared_lock Lock(GMeshCollisionMutex);
+			if (IsCurrent())
+				return Mesh.CollisionTriMesh;
+		}
+
+		std::unique_lock Lock(GMeshCollisionMutex);
+		if (IsCurrent())
+			return Mesh.CollisionTriMesh; // another thread was first
 
 		ResetStaleCollision(Mesh);
 		auto Result = std::make_shared<HCollisionTriMesh>(Mesh);
@@ -886,6 +900,7 @@ namespace Columbus::Physics
 				break;
 			case ECollisionShape::ConvexHull:
 			{
+				std::unique_lock Lock(GMeshCollisionMutex);
 				ResetStaleCollision(*Mesh);
 				std::vector<Vector3>& Points = Mesh->Collision.HullPoints;
 				if (Points.empty())

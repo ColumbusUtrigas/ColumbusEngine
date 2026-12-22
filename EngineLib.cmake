@@ -31,6 +31,16 @@ target_compile_definitions(${TARGET} PUBLIC
 	COLUMBUS_CMAKE_BUILD_CONFIG="$<CONFIG>"
 )
 
+# Games and editors: Windows opens no console for them. They log to EngineLog.txt and the editor's log
+# panel, and still print when their output is redirected or for --cli (Log::AttachTerminal). They have a
+# plain main(), hence the entry point.
+function(target_no_console TO_TARGET)
+    set_target_properties(${TO_TARGET} PROPERTIES WIN32_EXECUTABLE ON)
+    if(MSVC)
+        target_link_options(${TO_TARGET} PRIVATE /ENTRY:mainCRTStartup)
+    endif()
+endfunction()
+
 function(target_include_engine_directories TO_TARGET)
     target_include_directories(${TO_TARGET} PUBLIC ./)
     target_include_directories(${TO_TARGET} PUBLIC ./Lib/)

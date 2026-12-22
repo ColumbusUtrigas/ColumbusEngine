@@ -1,4 +1,5 @@
 #include "AnimationRuntime.h"
+#include "Profiling/Profiling.h"
 
 #include "Math/MathUtil.h"
 
@@ -202,6 +203,7 @@ namespace Columbus
 
 	void SampleAnimClip(const Skeleton& SkeletonAsset, const AnimClip* Clip, float Time, SkeletonPose& OutPose)
 	{
+		PROFILE_SCOPE("Sample animation", Simulation);
 		BuildRestPose(SkeletonAsset, OutPose);
 
 		for (const AnimJointTrack& Track : Clip->JointTracks)

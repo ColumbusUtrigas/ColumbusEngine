@@ -61,6 +61,33 @@ namespace Columbus
 		#endif
 	}
 
+	// False in a program without a console whose output isn't redirected
+	static bool HasOutput(FILE* Stream)
+	{
+#ifdef PLATFORM_WINDOWS
+		return _fileno(Stream) >= 0;
+#else
+		return true;
+#endif
+	}
+
+	void Log::AttachTerminal()
+	{
+#ifdef PLATFORM_WINDOWS
+		const bool bOutput = HasOutput(stdout);
+		const bool bErrors = HasOutput(stderr);
+		if (bOutput && bErrors)
+			return;
+
+		const char* Target = AttachConsole(ATTACH_PARENT_PROCESS) ? "CONOUT$" : "NUL";
+		FILE* File = nullptr;
+		if (!bOutput)
+			freopen_s(&File, Target, "w", stdout);
+		if (!bErrors)
+			freopen_s(&File, Target, "w", stderr);
+#endif
+	}
+
 	// Any thread may log. Console and file output happen at once, under the lock; the message
 	// buffer is only changed on the main thread, which GetData's callers iterate without a lock,
 	// so messages from other threads wait in g_PendingMessages until the main thread asks for them.
@@ -87,10 +114,13 @@ namespace Columbus
 
 		std::lock_guard<std::recursive_mutex> Lock(g_LogMutex);
 
-		SetConsoleColor(PrefixColor);
-		printf("%s", Prefix);
-		SetConsoleColor(Color_White);
-		printf("%s\n", Text.c_str());
+		if (HasOutput(stdout))
+		{
+			SetConsoleColor(PrefixColor);
+			printf("%s", Prefix);
+			SetConsoleColor(Color_White);
+			printf("%s\n", Text.c_str());
+		}
 
 		if (g_LogFile == nullptr)
 		{

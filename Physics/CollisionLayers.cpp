@@ -3,6 +3,7 @@
 
 #include "System/Log.h"
 
+#include <mutex>
 #include <unordered_set>
 
 namespace Columbus
@@ -35,6 +36,7 @@ namespace Columbus
 			std::vector<std::string>       LayerNames;
 			std::vector<HCollisionProfile> Profiles;
 			std::unordered_set<std::string> Warned; // unknown names, warned about once
+			std::mutex                      WarnedMutex; // bodies are prepared on workers
 
 			HCollisionConfig()
 			{
@@ -63,6 +65,7 @@ namespace Columbus
 
 			void WarnOnce(const std::string& What)
 			{
+				std::lock_guard Lock(WarnedMutex);
 				if (Warned.insert(What).second)
 					Log::Warning("Collision: unknown %s", What.c_str());
 			}

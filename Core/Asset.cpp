@@ -1,8 +1,11 @@
 #include "Asset.h"
+#include "Core/CVar.h"
 #include "Profiling/Profiling.h"
 #include "System/Log.h"
 #include "Serialisation.h"
+#include "System/File.h"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <queue>
@@ -11,6 +14,11 @@
 
 namespace Columbus
 {
+	ConsoleVariable<float> CVar_AssetMainBudget(
+		"assets.MainBudget",
+		"Milliseconds per frame the main thread spends finishing assets that load in the background",
+		2.0f);
+
 	static void LinkDependency(AssetRecord* Owner, AssetRecord* Dependency)
 	{
 		if (Owner == nullptr || Dependency == nullptr || Owner == Dependency)
@@ -90,46 +98,84 @@ namespace Columbus
 		}
 	}
 
-	static void* MakePlainStructAsset(const std::string& RealPath, const Reflection::Struct* Type, nlohmann::json& json)
+	static bool ReadAll(DataStream& File, std::vector<u8>& OutBytes)
 	{
+		OutBytes.resize(File.GetSize() - File.Tell());
+		return OutBytes.empty() || File.ReadBytes(OutBytes.data(), OutBytes.size());
+	}
+
+	// A type without a loader: a reflected struct, saved as JSON
+	static AssetObject MakePlainStructAsset(const char* Path, DataStream& File, const Reflection::Struct* Type)
+	{
+		PROFILE_SCOPE("Parse asset", Loading);
+		PROFILE_TEXT("%s", Path);
+		std::vector<u8> Bytes;
+		ReadAll(File, Bytes);
+		nlohmann::json json = nlohmann::json::parse(Bytes.begin(), Bytes.end(), nullptr, false);
+
 		if (!json.is_object() || !json["0_type_guid"].is_string())
 		{
-			Log::Error("Couldn't load asset, %s of type %s: not a reflected JSON object", RealPath.c_str(), Type->Name);
-			return nullptr;
+			Log::Error("Couldn't load asset, %s of type %s: not a reflected JSON object", Path, Type->Name);
+			return { nullptr, nullptr };
 		}
 
 		std::string Guid = json["0_type_guid"];
 		if (Guid != Type->Guid)
 		{
-			Log::Error("Asset type mismatch for %s: expected %s, got %s", RealPath.c_str(), Type->Guid, Guid.c_str());
-			return nullptr;
+			Log::Error("Asset type mismatch for %s: expected %s, got %s", Path, Type->Guid, Guid.c_str());
+			return { nullptr, nullptr };
 		}
 
 		void* Asset = Type->Constructor();
-		Reflection_DeserialiseStructJson((char*)Asset, Type, json);
-		return Asset;
+		HMissingFields Missing;
+		Reflection_DeserialiseStructJson((char*)Asset, Type, json, &Missing);
+		Missing.Report(Path);
+		return AssetObject(Asset, Type->Destructor);
 	}
 
-	static void* LoadPlainStructAsset(const std::string& RealPath, const Reflection::Struct* Type)
+	// Calls Fn(AssetRef<void>&, const Reflection::Struct* Type) for each reference in the object
+	template <typename TFn>
+	static void ForEachAssetRef(const Reflection::Struct* Struct, void* Object, const TFn& Fn)
 	{
-		std::ifstream fs(RealPath);
-		if (!fs.is_open())
+		if (Struct == nullptr || Object == nullptr)
+			return;
+
+		const auto Visit = [&Fn](const Reflection::Field& Field, char* Data)
 		{
-			Log::Error("Couldn't load asset, %s of type %s", RealPath.c_str(), Type->Name);
-			return nullptr;
-		}
+			if (Field.Type == Reflection::FieldType::AssetRef)
+				Fn(*(AssetRef<void>*)Data, Reflection::FindStructByGuid(Field.Typeguid));
+			else if (Field.Type == Reflection::FieldType::Struct && Field.Struct != nullptr && !Field.Struct->IsNativeBinary)
+				ForEachAssetRef(Field.Struct, Data, Fn);
+		};
 
-		PROFILE_SCOPE("Parse asset", Loading);
-		nlohmann::json json = nlohmann::json::parse(fs, nullptr, false);
-		return MakePlainStructAsset(RealPath, Type, json);
+		for (const auto& Field : Struct->Fields)
+		{
+			char* FieldData = (char*)Object + Field.Offset;
+			if (Field.Type != Reflection::FieldType::Array)
+			{
+				Visit(Field, FieldData);
+				continue;
+			}
+
+			const int ElementSize = Field.Array != nullptr ? Field.Array->ElementField.Size : 0;
+			if (ElementSize <= 0)
+				continue;
+
+			std::vector<char>* ArrayData = (std::vector<char>*)FieldData;
+			const size_t ElementCount = ArrayData->size() / ElementSize;
+			for (size_t ElementIndex = 0; ElementIndex < ElementCount; ElementIndex++)
+				Visit(Field.Array->ElementField, ArrayData->data() + ElementIndex * ElementSize);
+		}
 	}
 
-	static void* LoadPlainStructAssetFromMemory(const std::string& RealPath, const Reflection::Struct* Type, const u8* Data, u64 Size)
+	// Whether a loading record waits for another, also through others
+	static bool WaitsForRecord(const AssetRecord* Record, const AssetRecord* Other)
 	{
-		PROFILE_SCOPE("Parse asset", Loading);
-		PROFILE_TEXT("%s", RealPath.c_str());
-		nlohmann::json json = nlohmann::json::parse(Data, Data + Size, nullptr, false);
-		return MakePlainStructAsset(RealPath, Type, json);
+		if (Record == Other)
+			return true;
+		if (!Record->bLoading || Record->Load == nullptr)
+			return false;
+		return std::any_of(Record->Load->WaitsFor.begin(), Record->Load->WaitsFor.end(), [Other](const AssetRecord* Next) { return WaitsForRecord(Next, Other); });
 	}
 
 	static void DestroyAssetObject(AssetSystem& Assets, AssetRecord* Record, void* Asset)
@@ -161,16 +207,21 @@ namespace Columbus
 		if (Record->RefCount > 0 || !Record->Subscribers.empty())
 			return;
 
-		// Nobody waits for it any more: its read is not needed
+		// Nobody waits for it any more: what hasn't started of its loading is not needed. What a worker
+		// is making is dropped when that is done
 		if (Record->bLoading)
 		{
 			AsyncIO::Get().Cancel(Record->LoadRequest);
+			TaskSystem::Get().Cancel(Record->Load->Task);
+			Record->bLoading = false;
 			Assets.Loading.erase(std::remove(Assets.Loading.begin(), Assets.Loading.end(), Record), Assets.Loading.end());
 		}
 
 		UnlinkDependencies(Record);
 		DestroyAssetObject(Assets, Record, Record->Asset);
+		const std::unique_ptr<AssetRecord> Removed = std::move(Assets.LoadedAssets[Record->Path]);
 		Assets.LoadedAssets.erase(Record->Path);
+		// its load goes last: it may hold the last references to others
 	}
 
 	static bool is_subpath(const std::filesystem::path& path, const std::filesystem::path& base)
@@ -231,7 +282,8 @@ namespace Columbus
 		Ref.Record = LoadedAssets.contains(Ref.Path) ? LoadedAssets[Ref.Path].get() : nullptr;
 		if (RecordToUnload != nullptr)
 		{
-			UnloadAssetRaw(RecordToUnload->Asset);
+			RecordToUnload->RefCount--;
+			TryDestroyRecord(*this, RecordToUnload);
 		}
 	}
 
@@ -295,12 +347,51 @@ namespace Columbus
 	{
 		PROFILE_SCOPE("Load asset", Loading);
 		PROFILE_TEXT("%s", Path.c_str());
+		const std::string RealPath = GetRealPath(Path);
+
+		const AssetLoader* Loader = FindLoader(Path, Type);
+		if (Loader == nullptr && AssetLoaderFunctions.contains(Type))
+			return AssetLoaderFunctions[Type](RealPath.c_str(), Previous); // the type's own loader
+
+		DataStream File = DataStream::CreateFromFile(RealPath.c_str(), "rb");
+		if (!File.IsValid())
+		{
+			Log::Error("Couldn't load asset, %s of type %s", RealPath.c_str(), Type->Name);
+			return nullptr;
+		}
+
+		AssetObject Object = Loader != nullptr && Loader->Make ? Loader->Make(RealPath.c_str(), File) : MakePlainStructAsset(RealPath.c_str(), File, Type);
+		if (Object == nullptr)
+			return nullptr;
+		if (Loader == nullptr || !Loader->Finish)
+			return Object.release(); // the caller resolves what it refers to
+
+		if (Loader->References)
+			Loader->References(Object.get(), [this](AssetRef<void>& Ref, const Reflection::Struct* RefType) { ResolveRef(Ref, RefType); });
+		else
+			ResolveStructAssetReferences(Type, Object.get());
+		while (Loader->Step && !Loader->Step(Object.get(), AssetTime::max())) {}
+		return Loader->Finish(RealPath.c_str(), std::move(Object), Previous);
+	}
+
+	const AssetLoader* AssetSystem::FindLoader(const std::string& Path, const Reflection::Struct* Type) const
+	{
+		const auto It = AssetLoaders.find(Type);
+		if (It == AssetLoaders.end())
+			return nullptr;
+		if (It->second.Extension.empty())
+			return &It->second;
+
+		std::string Extension = std::filesystem::path(Path).extension().string();
+		std::transform(Extension.begin(), Extension.end(), Extension.begin(), [](char C) { return (char)tolower((unsigned char)C); });
+		return Extension == It->second.Extension ? &It->second : nullptr;
+	}
+
+	std::string AssetSystem::GetRealPath(const std::string& Path) const
+	{
 		std::string RealPath = (std::filesystem::path(DataPath) / Path).string();
 		std::replace(RealPath.begin(), RealPath.end(), '\\', '/');
-
-		if (AssetLoaderFunctions.contains(Type))
-			return AssetLoaderFunctions[Type](RealPath.c_str(), Previous); // the type's own loader
-		return LoadPlainStructAsset(RealPath, Type);
+		return RealPath;
 	}
 
 	void AssetSystem::UnloadRef(AssetRef<void>& Ref)
@@ -346,14 +437,45 @@ namespace Columbus
 			NewRecord->RefCount = 1;
 			NewRecord->bLoading = true;
 
-			// From bytes when the type can be made from them; otherwise from its path, in Update
-			const bool bFromBytes = AssetMemoryLoaderFunctions.contains(Type) || !AssetLoaderFunctions.contains(Type);
-			if (bFromBytes)
+			NewRecord->Load     = std::make_shared<AssetLoad>();
+			NewRecord->Load->Priority = Priority;
+
+			AsyncIO&          IO       = AsyncIO::Get();
+			TaskSystem&       Tasks    = TaskSystem::Get();
+			const std::string RealPath = GetRealPath(Ref.Path);
+			std::shared_ptr<AssetLoad> Load = NewRecord->Load;
+
+			const AssetLoader* Loader = FindLoader(Ref.Path, Type);
+			if (Loader != nullptr && Loader->bReadsParts)
 			{
-				std::string RealPath = (std::filesystem::path(DataPath) / Ref.Path).string();
-				std::replace(RealPath.begin(), RealPath.end(), '\\', '/');
-				NewRecord->LoadRequest = AsyncIO::Get().Request(RealPath, Priority);
+				NewRecord->LoadRequest = IO.Request(RealPath, Priority, [Load, Make = Loader->Make](const std::string& Path, std::string& OutError)
+				{
+					DataStream File = DataStream::CreateFromFile(Path.c_str(), "rb");
+					if (File.IsValid())
+						Load->Object = Make(Path.c_str(), File);
+					else
+						OutError = "Couldn't open " + Path;
+					return Load->Object != nullptr;
+				});
+				Load->Task = IO.GetTask(NewRecord->LoadRequest);
 			}
+			else if (Loader != nullptr || !AssetLoaderFunctions.contains(Type))
+			{
+				const HIORequest Request = IO.Request(RealPath, Priority);
+				NewRecord->LoadRequest = Request;
+
+				Load->Task = Tasks.Launch("Make asset", [Load, Request, RealPath, Type, Make = Loader != nullptr ? Loader->Make : nullptr]() mutable
+				{
+					std::vector<u8> Bytes;
+					if (AsyncIO::Get().TakeBytes(Request, Bytes)) // else FinishLoad reports it
+					{
+						DataStream File = DataStream::CreateFromMemory(Bytes.data(), Bytes.size());
+						Load->Object = Make ? Make(RealPath.c_str(), File) : MakePlainStructAsset(RealPath.c_str(), File, Type);
+					}
+					Load.reset(); // from here on it is the main thread's
+				}, { IO.GetTask(Request) }, Priority == EIOPriority::Background ? ETaskPriority::Background : ETaskPriority::Load, EProfileColour::Loading);
+			}
+			// otherwise from its path, in Update
 
 			Ref.Record = NewRecord.get();
 			Loading.push_back(NewRecord.get());
@@ -367,48 +489,101 @@ namespace Columbus
 		}
 	}
 
-	bool AssetSystem::FinishLoad(AssetRecord* Record, bool bWait)
+	bool AssetSystem::FinishLoad(AssetRecord* Record, bool bWait, AssetTime End)
 	{
 		if (Record == nullptr || !Record->bLoading)
 			return true;
 
-		std::string RealPath = (std::filesystem::path(DataPath) / Record->Path).string();
-		std::replace(RealPath.begin(), RealPath.end(), '\\', '/');
+		// ---- read and made
 
-		void* Asset = nullptr;
-		if (Record->LoadRequest.IsValid())
+		const std::shared_ptr<AssetLoad> Load = Record->Load;
+		if (Load->bFinishing)
+			return true; // asked for by what it refers to itself: nothing to wait for
+		const AssetLoader* Loader = FindLoader(Record->Path, Record->Type);
+		AsyncIO& IO = AsyncIO::Get();
+		if (!TaskSystem::Get().IsDone(Load->Task))
 		{
-			AsyncIO& IO = AsyncIO::Get();
-			if (bWait)
-				IO.Wait(Record->LoadRequest);
-
-			const EIOStatus Status = IO.GetStatus(Record->LoadRequest);
-			if (Status == EIOStatus::Pending || Status == EIOStatus::Reading)
+			if (!bWait)
 				return false;
+			PROFILE_SCOPE("Wait for asset", Stall);
+			PROFILE_TEXT("%s", Record->Path.c_str());
+			IO.Wait(Record->LoadRequest); // moves it to the front
+			TaskSystem::Get().Wait(Load->Task);
+		}
 
-			std::vector<u8> Bytes;
-			if (IO.TakeBytes(Record->LoadRequest, Bytes))
+		// ---- what it refers to
+
+		if (Load->Object != nullptr && !Load->bReferencesStarted)
+		{
+			PROFILE_SCOPE("Start references", Loading);
+			Load->bReferencesStarted = true;
+			const auto Start = [&](AssetRef<void>& Ref, const Reflection::Struct* Type)
 			{
-				PROFILE_SCOPE("Make asset", Loading);
-				PROFILE_TEXT("%s", RealPath.c_str());
-				if (AssetMemoryLoaderFunctions.contains(Record->Type))
-					Asset = AssetMemoryLoaderFunctions[Record->Type](RealPath.c_str(), Bytes.data(), Bytes.size());
-				else
-					Asset = LoadPlainStructAssetFromMemory(RealPath, Record->Type, Bytes.data(), Bytes.size());
+				LoadRefAsync(Ref, Type, Load->Priority);
+
+				// not for one that waits for this: assets may refer to each other
+				if (Ref.Record != nullptr && Ref.Record->bLoading && !WaitsForRecord(Ref.Record, Record))
+					Load->WaitsFor.push_back(Ref.Record);
+			};
+			if (Loader != nullptr && Loader->References)
+			{
+				Loader->References(Load->Object.get(), Start); // the asset's own ones are linked when it is made
 			}
 			else
 			{
-				Log::Error("Couldn't load asset %s: %s", Record->Path.c_str(), IO.GetError(Record->LoadRequest).c_str());
-				IO.Cancel(Record->LoadRequest);
+				ForEachAssetRef(Record->Type, Load->Object.get(), [&](AssetRef<void>& Ref, const Reflection::Struct* Type)
+				{
+					Start(Ref, Type);
+					LinkDependency(Record, Ref.Record);
+				});
 			}
 		}
-		else
+
+		for (AssetRecord* Other : Load->WaitsFor)
+		{
+			if (!FinishLoad(Other, bWait, End))
+				return false;
+		}
+		Load->WaitsFor.clear();
+
+		// ---- the asset
+
+		Load->bFinishing = true;
+		if (Load->Object != nullptr && Loader != nullptr && Loader->Step)
+		{
+			bool bDone = false;
+			do
+				bDone = Loader->Step(Load->Object.get(), End);
+			while (!bDone && bWait);
+			if (!bDone)
+			{
+				Load->bFinishing = false;
+				return false;
+			}
+		}
+		PROFILE_SCOPE("Finish asset", Loading);
+		PROFILE_TEXT("%s", Record->Path.c_str());
+		const std::string RealPath = GetRealPath(Record->Path);
+		const bool        bLinked  = Load->Object != nullptr && !(Loader != nullptr && Loader->References);
+		void*             Asset    = nullptr;
+
+		if (Load->Object != nullptr)
+		{
+			Asset = Loader != nullptr && Loader->Finish ? Loader->Finish(RealPath.c_str(), std::move(Load->Object), nullptr) : Load->Object.release();
+		}
+		else if (!Record->LoadRequest.IsValid())
 		{
 			Asset = LoadAssetObject(Record->Path, Record->Type, nullptr);
 		}
+		else if (const std::string Error = IO.GetError(Record->LoadRequest); !Error.empty())
+		{
+			Log::Error("Couldn't load asset %s: %s", Record->Path.c_str(), Error.c_str());
+		}
+		IO.Cancel(Record->LoadRequest); // forgets it, if it is still there
 
 		Record->bLoading    = false;
 		Record->LoadRequest = {};
+		Record->Load        = nullptr;
 		Loading.erase(std::remove(Loading.begin(), Loading.end(), Record), Loading.end());
 
 		// A failed load leaves the record empty; resolving it again tries once more
@@ -417,32 +592,56 @@ namespace Columbus
 
 		Record->Asset = Asset;
 		RecordByAsset[Asset] = Record;
-		ResolveStructAssetReferences(Record->Type, Asset, Record);
+		if (!bLinked)
+			ResolveStructAssetReferences(Record->Type, Asset, Record);
 		NotifySubscribers(Record);
 		return true;
 	}
 
 	void AssetSystem::Update()
 	{
-		PROFILE_SCOPE("Finish background loads", Loading);
+		Update(GetMainBudget());
+	}
+
+	double AssetSystem::GetMainBudget()
+	{
+		return CVar_AssetMainBudget.GetValue();
+	}
+
+	void AssetSystem::Update(double BudgetMilliseconds)
+	{
 		if (Loading.empty())
 			return;
 
-		// What has been read, by path: making an asset may load or unload others (its references,
-		// subscribers), which changes Loading
-		std::vector<std::string> Ready;
-		for (AssetRecord* Record : Loading)
-		{
-			const EIOStatus Status = Record->LoadRequest.IsValid() ? AsyncIO::Get().GetStatus(Record->LoadRequest) : EIOStatus::Done;
-			if (Status != EIOStatus::Pending && Status != EIOStatus::Reading)
-				Ready.push_back(Record->Path);
-		}
+		PROFILE_SCOPE("Finish background loads", Loading);
+		PROFILE_TEXT("%zu loading", Loading.size());
+		const AssetTime End = std::chrono::steady_clock::now() + std::chrono::duration_cast<AssetTime::duration>(std::chrono::duration<double, std::milli>(BudgetMilliseconds));
 
-		for (const std::string& Path : Ready)
+		// By path: finishing an asset may load or unload others (what it refers to, its subscribers),
+		// which changes Loading. Again while something got done: others waited for it
+		bool bAgain = true;
+		while (bAgain)
 		{
-			auto It = LoadedAssets.find(Path);
-			if (It != LoadedAssets.end() && It->second->bLoading)
-				FinishLoad(It->second.get(), false);
+			bAgain = false;
+			std::vector<std::string> Ready;
+			for (AssetRecord* Record : Loading)
+			{
+				const AssetLoad& Load = *Record->Load;
+				const bool bWaits = std::any_of(Load.WaitsFor.begin(), Load.WaitsFor.end(), [](const AssetRecord* Other) { return Other->bLoading; });
+				if (!bWaits && TaskSystem::Get().IsDone(Load.Task))
+					Ready.push_back(Record->Path);
+			}
+
+			for (const std::string& Path : Ready)
+			{
+				auto It = LoadedAssets.find(Path);
+				if (It == LoadedAssets.end() || !It->second->bLoading)
+					continue;
+
+				bAgain |= FinishLoad(It->second.get(), false, End);
+				if (std::chrono::steady_clock::now() >= End)
+					return;
+			}
 		}
 	}
 
@@ -568,55 +767,11 @@ namespace Columbus
 
 	void AssetSystem::ResolveStructAssetReferences(const Reflection::Struct* Struct, void* Object, AssetRecord* OwnerRecord)
 	{
-		if (Struct == nullptr || Object == nullptr)
-			return;
-
-		for (const auto& Field : Struct->Fields)
+		ForEachAssetRef(Struct, Object, [&](AssetRef<void>& Ref, const Reflection::Struct* Type)
 		{
-			char* FieldData = (char*)Object + Field.Offset;
-
-			if (Field.Type == Reflection::FieldType::AssetRef)
-			{
-				AssetRef<void>* Ref = (AssetRef<void>*)FieldData;
-				ResolveRef(*Ref, Reflection::FindStructByGuid(Field.Typeguid));
-				if (OwnerRecord != nullptr && Ref->Record != nullptr)
-				{
-					LinkDependency(OwnerRecord, Ref->Record);
-				}
-			}
-			else if (Field.Type == Reflection::FieldType::Struct && Field.Struct != nullptr && !Field.Struct->IsNativeBinary)
-			{
-				ResolveStructAssetReferences(Field.Struct, FieldData, OwnerRecord);
-			}
-			else if (Field.Type == Reflection::FieldType::Array && Field.Array != nullptr)
-			{
-				std::vector<char>* ArrayData = (std::vector<char>*)FieldData;
-				const int ElementSize = Field.Array->ElementField.Size;
-				if (ElementSize <= 0)
-					continue;
-
-				const size_t ElementCount = ArrayData->size() / ElementSize;
-				for (size_t ElementIndex = 0; ElementIndex < ElementCount; ElementIndex++)
-				{
-					char* ElementData = ArrayData->data() + ElementIndex * ElementSize;
-					const Reflection::Field& ElementField = Field.Array->ElementField;
-
-					if (ElementField.Type == Reflection::FieldType::AssetRef)
-					{
-						AssetRef<void>* Ref = (AssetRef<void>*)ElementData;
-						ResolveRef(*Ref, Reflection::FindStructByGuid(ElementField.Typeguid));
-						if (OwnerRecord != nullptr && Ref->Record != nullptr)
-						{
-							LinkDependency(OwnerRecord, Ref->Record);
-						}
-					}
-					else if (ElementField.Type == Reflection::FieldType::Struct && ElementField.Struct != nullptr && !ElementField.Struct->IsNativeBinary)
-					{
-						ResolveStructAssetReferences(ElementField.Struct, ElementData, OwnerRecord);
-					}
-				}
-			}
-		}
+			ResolveRef(Ref, Type);
+			LinkDependency(OwnerRecord, Ref.Record);
+		});
 	}
 
 }
