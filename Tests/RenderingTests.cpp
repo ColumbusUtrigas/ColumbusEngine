@@ -890,3 +890,127 @@ TEST_CASE(Rendering, MeshPositionGridKeepsRoundCoordinates)
 		}
 	}
 }
+
+// Uploading only the ranges GPUScene hands out must leave the buffer as uploading everything would,
+// whatever is added, moved, stopped, relit or removed in between, drawn or not
+TEST_CASE(Rendering, ChangedMeshRecordsMatchUploadingAll)
+{
+	struct HRecord
+	{
+		Matrix  Transform, PrevTransform;
+		Vector4 Lightmap;
+		u32     Material, Flags;
+	};
+	const auto MakeRecord = [](const GPUSceneMesh& Mesh)
+	{
+		HRecord Record;
+		memset(&Record, 0, sizeof(Record));
+		Record.Transform     = Mesh.Transform;
+		Record.PrevTransform = Mesh.PrevTransform;
+		Record.Lightmap      = Mesh.LightmapScaleOffset;
+		Record.Material      = Mesh.MaterialId.index;
+		Record.Flags         = (Mesh.MotionHistoryValid ? 1 : 0) | (Mesh.CastShadows ? 2 : 0) | (Mesh.VisibleInMainView ? 4 : 0) | (Mesh.DecalLayers << 8);
+		return Record;
+	};
+
+	Mesh2 Asset;
+	Asset.Primitives.resize(2);
+	struct HThing
+	{
+		HStableMeshInstanceId Id;
+		Matrix Transform = Matrix(1);
+		HGPUMaterial Materials[2]{};
+		bool Shadows = true, Visible = true;
+		u32  Layers  = 1;
+		Matrix Drawn = Matrix(1); // where it was in the last frame drawn
+		bool bDrawn  = false;
+	};
+	const auto State = [](const HThing& Thing)
+	{
+		return GPUSceneMeshInstanceState{ .Transform = Thing.Transform, .Materials = Thing.Materials,
+			.CastShadows = Thing.Shadows, .VisibleInMainView = Thing.Visible, .DecalLayers = Thing.Layers };
+	};
+
+	GPUScene Scene;
+	std::vector<HThing>  Things;
+	std::vector<HRecord> Buffer;
+	std::mt19937 Random(7);
+	const auto Chance = [&](u32 Percent) { return Random() % 100 < Percent; };
+	const auto Add = [&]
+	{
+		HThing Thing;
+		Thing.Transform.SetColumn(3, Vector4((float)(Random() % 100), 0, 0, 1));
+		Thing.Id = Scene.AddMeshInstance(Asset, State(Thing));
+		Things.push_back(Thing);
+	};
+	for (u32 i = 0; i < 300; i++)
+		Add();
+
+	u32 Uploaded = 0;
+	for (u32 Frame = 0; Frame < 600; Frame++)
+	{
+		const bool bQuiet = Frame % 50 >= 40; // nothing happens for a while
+		Scene.SavePreviousMeshTransforms();
+
+		for (u32 Change = bQuiet ? 0 : Random() % 6; Change > 0; Change--)
+		{
+			HThing& Thing = Things[Random() % Things.size()];
+			switch (Random() % 6)
+			{
+			case 0: Thing.Transform.SetColumn(3, Vector4((float)(Random() % 100), 1, 0, 1)); break;
+			case 1: Thing.Materials[Random() % 2].index = Random() % 8; break;
+			case 2: Thing.Shadows = !Thing.Shadows; break;
+			case 3: Thing.Visible = !Thing.Visible; break;
+			case 4: Thing.Layers = Random() % 4; break;
+			case 5: Scene.SetMeshInstanceLightmap(Thing.Id, 0, 64, Vector4((float)(Random() % 9))); break;
+			}
+			Scene.UpdateMeshInstance(Thing.Id, State(Thing));
+		}
+		if (!bQuiet && Chance(20))
+			Add();
+		if (!bQuiet && Chance(20))
+		{
+			const size_t Index = Random() % Things.size();
+			Scene.RemoveMeshInstance(Things[Index].Id);
+			Things.erase(Things.begin() + Index);
+		}
+
+		// not drawn, once or by several views
+		const u32 Views = !bQuiet && Chance(5) ? 0 : 1 + Random() % 2;
+		for (u32 View = 0; View < Views; View++)
+		{
+			Buffer.resize(Scene.Meshes.Size());
+			u32 Count = 0;
+			for (const GPUScene::HMeshRange& Range : Scene.TakeChangedMeshes())
+			{
+				REQUIRE(Range.Count > 0 && Range.First + Range.Count <= Scene.Meshes.Size());
+				for (u32 i = Range.First; i < Range.First + Range.Count; i++)
+					Buffer[i] = MakeRecord(Scene.Meshes[i]);
+				Count += Range.Count;
+			}
+			Uploaded += Count;
+			if (Frame % 50 >= 42)
+				CHECK(Count == 0); // settled
+			for (u32 i = 0; i < Scene.Meshes.Size(); i++)
+			{
+				const HRecord Expected = MakeRecord(Scene.Meshes[i]);
+				REQUIRE(memcmp(&Buffer[i], &Expected, sizeof(HRecord)) == 0);
+			}
+		}
+
+		// and the motion is right: from where it was drawn last frame, or none
+		for (HThing& Thing : Things)
+		{
+			for (HStableMeshId Id : Scene.MeshInstances.Get(Thing.Id)->Primitives)
+			{
+				const GPUSceneMesh& Mesh = *Scene.Meshes.Get(Id);
+				CHECK(Mesh.MotionHistoryValid == Thing.bDrawn);
+				if (Thing.bDrawn)
+					CHECK(memcmp(&Mesh.PrevTransform, &Thing.Drawn, sizeof(Matrix)) == 0);
+			}
+			Thing.Drawn  = Thing.Transform;
+			Thing.bDrawn = Views > 0;
+		}
+	}
+	CHECK(Uploaded < 600 * 600 / 4);
+}

@@ -85,7 +85,11 @@ namespace Columbus
 		bool VisibleInMainView  = true; // off: only its shadow is seen, see AMeshInstance::VisibleInMainView
 		u32  DecalLayers        = 1;    // HDecalLayers it receives
 		bool MotionHistoryValid = false;
-		bool UploadedThisFrame  = false;
+
+		// Its record in MeshesBuffer, see GPUScene::MarkMeshChanged
+		bool Uploaded  = false; // there is one, and it was there last frame: PrevTransform was drawn
+		bool Current   = false; // it is what the fields above say
+		bool InChanged = false; // listed in GPUScene::ChangedMeshes
 	};
 
 	// Spans passed from game/editor code when creating or updating a mesh instance.
@@ -636,7 +640,27 @@ namespace Columbus
 		// Grows the mesh records and the TLAS to hold every mesh; waits for the GPU when it does
 		void EnsureMeshCapacity();
 		u32 MeshCapacity = 0;
-		void SavePreviousMeshTransforms();
+		void SavePreviousMeshTransforms(); // once a frame, before the frame's changes
+
+		// Mesh records are uploaded when they change: whatever changes a field of a GPUSceneMesh
+		// that goes into its record marks it. A changed mesh stays listed until its record has
+		// settled, a frame after it stops: PrevTransform follows a frame later.
+		// r.Mesh.CheckRecords finds what was missed.
+		struct HMeshRange
+		{
+			u32 First = 0; // in Meshes
+			u32 Count = 0;
+		};
+		void MarkMeshChanged(HStableMeshId Id);
+		std::vector<HMeshRange> TakeChangedMeshes(); // the records to write now, in order; they count as written
+		std::vector<HStableMeshId> ChangedMeshes;    // and removed ones, which are skipped
+		bool bMeshRecordsLost     = false;           // a new, empty MeshesBuffer: all are written
+		bool bMeshRecordsUploaded = false;           // this frame
+		std::vector<GPUSceneMeshCompact> CheckedMeshRecords; // what MeshesBuffer holds, only with r.Mesh.CheckRecords
+
+		// Skinned or morphed ones: the only ones the frame's bones, weights and deforms go through
+		std::vector<HStableMeshInstanceId> DeformingInstances;
+
 		Box GetMeshBounds(const GPUSceneMesh& Mesh);      // world space, of the current pose
 		Box GetLocalMeshBounds(const GPUSceneMesh& Mesh); // mesh space
 		// Shading mode of the mesh's material in GPUResources; Opaque when it has none.

@@ -21,6 +21,7 @@ namespace Columbus
 	DECLARE_COUNTING_PROFILING_COUNTER(CountingCounter_GPUScene_Morphs);
 	DECLARE_COUNTING_PROFILING_COUNTER(CountingCounter_GPUScene_MorphVertices);
 	DECLARE_COUNTING_PROFILING_COUNTER(CountingCounter_GPUScene_Bones);
+	DECLARE_COUNTING_PROFILING_COUNTER(CountingCounter_GPUScene_MeshRecords);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Build TLAS", "RenderGraphGPU", GpuCounterBuildTLAS);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Deform Meshes", "RenderGraphGPU", GpuCounterDeformMeshes);
 	IMPLEMENT_COUNTING_PROFILING_COUNTER("Deformable Meshes", "GPUSceneRG", CountingCounter_GPUScene_DeformableMeshes, true);
@@ -28,6 +29,7 @@ namespace Columbus
 	IMPLEMENT_COUNTING_PROFILING_COUNTER("Morphs", "GPUSceneRG", CountingCounter_GPUScene_Morphs, true);
 	IMPLEMENT_COUNTING_PROFILING_COUNTER("Morph Vertices", "GPUSceneRG", CountingCounter_GPUScene_MorphVertices, true);
 	IMPLEMENT_COUNTING_PROFILING_COUNTER("Bones", "GPUSceneRG", CountingCounter_GPUScene_Bones, true);
+	IMPLEMENT_COUNTING_PROFILING_COUNTER("Mesh Records Uploaded", "GPUSceneRG", CountingCounter_GPUScene_MeshRecords, true);
 
 	ConsoleVariable<int> CVar_DeformBLASFullBuildInterval(
 		"r.Animation.DeformBLASFullBuildInterval",
@@ -37,6 +39,11 @@ namespace Columbus
 		"r.Animation.DeformBLASFullBuildBudget",
 		"Maximum animated BLAS full builds to schedule in one frame.",
 		1);
+
+	ConsoleVariable<bool> CVar_CheckMeshRecords(
+		"r.Mesh.CheckRecords",
+		"Debug: every frame, build every mesh record and report those that changed without being uploaded (GPUScene::MarkMeshChanged is missing)",
+		false);
 
 	struct DeformMeshParams
 	{
@@ -131,22 +138,23 @@ namespace Columbus
 	static void DeformMeshesRG(RenderGraph& Graph)
 	{
 		PROFILE_SCOPE("Deform meshes", Geometry);
-		bool bNeedsPass = false;
-		for (u32 i = 0; i < Graph.Scene->Meshes.Size(); i++)
+		std::vector<u32> Deforming; // in Meshes
+		for (HStableMeshInstanceId Id : Graph.Scene->DeformingInstances)
 		{
-			if (MeshNeedsDeform(*Graph.Scene, Graph.Scene->Meshes[i]))
+			for (HStableMeshId Primitive : Graph.Scene->MeshInstances.Get(Id)->Primitives)
 			{
-				bNeedsPass = true;
-				break;
+				if (MeshNeedsDeform(*Graph.Scene, *Graph.Scene->Meshes.Get(Primitive)))
+					Deforming.push_back((u32)Graph.Scene->Meshes.GetDenseIndex(Primitive));
 			}
 		}
 
-		if (!bNeedsPass)
+		if (Deforming.empty())
 			return;
+		std::sort(Deforming.begin(), Deforming.end());
 
 		RenderPassParameters Parameters;
 		RenderPassDependencies Dependencies(Graph.Allocator);
-		Graph.AddPass("Deform Meshes", RenderGraphPassType::Compute, Parameters, Dependencies, [](RenderGraphContext& Context)
+		Graph.AddPass("Deform Meshes", RenderGraphPassType::Compute, Parameters, Dependencies, [Deforming = std::move(Deforming)](RenderGraphContext& Context)
 		{
 			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterDeformMeshes, Context);
 
@@ -159,12 +167,9 @@ namespace Columbus
 			std::vector<DeformMeshParams> Deformed;
 			u32 FullBuildCount = 0;
 
-			for (u32 i = 0; i < Context.Scene->Meshes.Size(); i++)
+			for (u32 i : Deforming)
 			{
 				GPUSceneMesh& Mesh = Context.Scene->Meshes[i];
-				if (!MeshNeedsDeform(*Context.Scene, Mesh))
-					continue;
-
 				GPUSceneMeshInstance* Instance = Context.Scene->MeshInstances.Get(Mesh.Instance);
 				assert(Instance != nullptr);
 
@@ -247,11 +252,11 @@ namespace Columbus
 			const int FullBuildBudget = Math::Max(CVar_DeformBLASFullBuildBudget.GetValue(), 0);
 			int FullBuildsRemaining = FullBuildInterval > 0 ? FullBuildBudget : 0;
 
-			for (u32 i = 0; bSupportsRayTracing && i < Context.Scene->Meshes.Size(); i++)
+			for (u32 i : Deforming)
 			{
+				if (!bSupportsRayTracing)
+					break;
 				GPUSceneMesh& Mesh = Context.Scene->Meshes[i];
-				if (!MeshNeedsDeform(*Context.Scene, Mesh))
-					continue;
 				AccelerationStructure* BLAS = Context.Device->BLASes->Get(Mesh.Deform->BLAS);
 				if (BLAS == nullptr)
 					continue;
@@ -346,6 +351,120 @@ namespace Columbus
 		}
 	}
 
+	static bool HasUploadedSkinning(const GPUSceneMesh& Mesh, const GPUSceneMeshInstance& Instance)
+	{
+		return
+			Mesh.MeshResource->BoneIndices != 0 &&
+			Mesh.MeshResource->BoneWeights != 0 &&
+			Instance.SkinMatricesAddress != 0 &&
+			Instance.SkinMatrixCount > 0;
+	}
+
+	static bool HasUploadedMorphing(const GPUSceneMesh& Mesh, const GPUSceneMeshInstance& Instance)
+	{
+		return
+			Mesh.MeshResource->MorphDeltas != 0 &&
+			Mesh.MeshResource->MorphTargetCount > 0 &&
+			Instance.MorphWeightsAddress != 0 &&
+			Instance.MorphWeightCount > 0;
+	}
+
+	// Drawn from its own deformed geometry
+	static bool UsesDeform(const GPUScene& Scene, const GPUSceneMesh& Mesh)
+	{
+		const GPUSceneMeshInstance* Instance = Scene.MeshInstances.Get(Mesh.Instance);
+		assert(Instance != nullptr);
+		const bool bMorphing = HasUploadedMorphing(Mesh, *Instance);
+		if (bMorphing)
+			assert(Instance->MorphWeightCount == Mesh.MeshResource->MorphTargetCount);
+		return (HasUploadedSkinning(Mesh, *Instance) || bMorphing) && Mesh.Deform != nullptr && Mesh.Deform->Header != 0;
+	}
+
+	// What goes in here and can change is marked with GPUScene::MarkMeshChanged where it does
+	static GPUSceneMeshCompact MakeMeshRecord(const GPUScene& Scene, const GPUSceneMesh& Mesh)
+	{
+		const bool bUseDeform = UsesDeform(Scene, Mesh);
+		return GPUSceneMeshCompact{
+			.Transform = Mesh.Transform,
+			.PrevTransform = Mesh.PrevTransform,
+			.NormalMatrix = Mesh.Transform.GetInverted().GetTransposed(),
+			.GeometryAddress = bUseDeform ? Mesh.Deform->Header : Mesh.MeshResource->Geometry, // a deformed instance: its own header
+			.MaterialId = Scene.Device->Resources->Slot(Mesh.MaterialId),
+			.LightmapId = Scene.GetLightmapTextureIndex(Mesh.LightmapId), // bindless atlas texture
+			.Flags = (Mesh.MotionHistoryValid ? 1u : 0u) | (bUseDeform ? 2u : 0u) | (Mesh.CastShadows ? 4u : 0u) | (Mesh.VisibleInMainView ? 0u : 8u) | ((Mesh.DecalLayers & 0xFFu) << 8),
+			.LightmapAtlasSize = (u32)Mesh.LightmapAtlasSize,
+			.LightmapScaleOffset = Mesh.LightmapScaleOffset,
+		};
+	}
+
+	// r.Mesh.CheckRecords: Written has just gone to MeshesBuffer, everything else must still be right
+	static void CheckMeshRecords(GPUScene& Scene, std::span<const GPUScene::HMeshRange> Written)
+	{
+		PROFILE_SCOPE("Check mesh records", Geometry);
+		std::vector<GPUSceneMeshCompact>& Held = Scene.CheckedMeshRecords;
+		Held.resize(Scene.Meshes.Size());
+		for (const GPUScene::HMeshRange& Range : Written)
+		{
+			for (u32 i = Range.First; i < Range.First + Range.Count; i++)
+				Held[i] = MakeMeshRecord(Scene, Scene.Meshes[i]);
+		}
+
+		u32 Wrong = 0;
+		for (u32 i = 0; i < (u32)Held.size(); i++)
+		{
+			const GPUSceneMeshCompact Now = MakeMeshRecord(Scene, Scene.Meshes[i]);
+			const GPUSceneMeshCompact Old = Held[i];
+			if (memcmp(&Now, &Old, sizeof(Now)) == 0)
+				continue;
+
+			if (Wrong++ < 8)
+			{
+				const char* Field =
+					memcmp(&Now.Transform, &Old.Transform, sizeof(Matrix)) != 0         ? "transform" :
+					memcmp(&Now.PrevTransform, &Old.PrevTransform, sizeof(Matrix)) != 0 ? "previous transform" :
+					Now.GeometryAddress != Old.GeometryAddress ? "geometry" :
+					Now.MaterialId != Old.MaterialId           ? "material" :
+					Now.Flags != Old.Flags                     ? "flags" : "lightmap";
+				const Vector4 Position = Now.Transform.GetColumn(3);
+				Log::Error("Mesh record %u at (%.2f, %.2f, %.2f) wasn't uploaded after its %s changed", i, Position.X, Position.Y, Position.Z, Field);
+			}
+			Held[i] = Now; // reported once
+		}
+		if (Wrong > 8)
+			Log::Error("... and %u more mesh records", Wrong - 8);
+	}
+
+	// Those that changed. The rest of MeshesBuffer keeps what earlier frames wrote.
+	static void UploadMeshRecords(RenderGraph& Graph)
+	{
+		PROFILE_SCOPE("Write changed records", Geometry);
+		GPUScene& Scene = *Graph.Scene;
+		const bool bCheck = CVar_CheckMeshRecords.GetValue();
+		if (!bCheck)
+			Scene.CheckedMeshRecords = {};
+		else if (Scene.CheckedMeshRecords.empty())
+			Scene.bMeshRecordsLost = true; // from here on it is known what the buffer holds
+
+		const std::vector<GPUScene::HMeshRange> Ranges = Scene.TakeChangedMeshes();
+		u32 Count = 0;
+		for (const GPUScene::HMeshRange& Range : Ranges)
+		{
+			// The place in the uploads is taken here; the workers fill it, each its own records
+			GPUSceneMeshCompact* Records = (GPUSceneMeshCompact*)Graph.Device->Uploads.MapBuffer(Scene.MeshesBuffer, u64(Range.First) * sizeof(GPUSceneMeshCompact), u64(Range.Count) * sizeof(GPUSceneMeshCompact));
+			TaskSystem::Get().ParallelFor("Write mesh records", Range.Count, 512, [&](u32 Begin, u32 End)
+			{
+				for (u32 i = Begin; i < End; i++)
+					Records[i] = MakeMeshRecord(Scene, Scene.Meshes[Range.First + i]); // whole and in order: this memory is slow to read back
+			}, EProfileColour::Geometry);
+			Count += Range.Count;
+		}
+		AddProfilingCount(CountingCounter_GPUScene_MeshRecords, Count);
+		PROFILE_TEXT("%u of %u meshes, %u ranges", Count, (u32)Scene.Meshes.Size(), (u32)Ranges.size());
+
+		if (bCheck)
+			CheckMeshRecords(Scene, Ranges);
+	}
+
 	void UploadGPUSceneRG(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext)
 	{
 		PROFILE_SCOPE("Upload scene", Geometry);
@@ -401,9 +520,8 @@ namespace Columbus
 		if (Graph.Scene->Meshes.Size() > 0)
 		{
 			PROFILE_SCOPE("Upload mesh records", Geometry);
-			PROFILE_TEXT("%u meshes", (u32)Graph.Scene->Meshes.Size());
-			const u32 NumMeshes = (u32)Graph.Scene->Meshes.Size();
-			const u32 NumMeshInstances = (u32)Graph.Scene->MeshInstances.Size();
+			const std::vector<HStableMeshInstanceId>& Deforming = Graph.Scene->DeformingInstances;
+			const u32 NumMeshInstances = (u32)Deforming.size();
 			std::vector<u32> SkinMatrixOffsets(NumMeshInstances, (u32)-1);
 			u32 SkinMatrixTotal = 0;
 			std::vector<u32> MorphWeightOffsets(NumMeshInstances, (u32)-1);
@@ -411,7 +529,7 @@ namespace Columbus
 
 			for (u32 i = 0; i < NumMeshInstances; i++)
 			{
-				GPUSceneMeshInstance& Instance = Graph.Scene->MeshInstances[i];
+				GPUSceneMeshInstance& Instance = *Graph.Scene->MeshInstances.Get(Deforming[i]);
 				Instance.SkinMatricesAddress = 0;
 				Instance.SkinMatrixCount = 0;
 				Instance.MorphWeightsAddress = 0;
@@ -444,7 +562,7 @@ namespace Columbus
 					if (SkinMatrixOffsets[i] == (u32)-1)
 						continue;
 
-					GPUSceneMeshInstance& Instance = Graph.Scene->MeshInstances[i];
+					GPUSceneMeshInstance& Instance = *Graph.Scene->MeshInstances.Get(Deforming[i]);
 					Instance.SkinMatricesAddress = Graph.Scene->SkinMatricesBuffer->GetDeviceAddress() + (u64)SkinMatrixOffsets[i] * sizeof(Matrix);
 					Instance.SkinMatrixCount = (u32)Instance.SkinMatrices.size();
 
@@ -462,7 +580,7 @@ namespace Columbus
 					if (MorphWeightOffsets[i] == (u32)-1)
 						continue;
 
-					GPUSceneMeshInstance& Instance = Graph.Scene->MeshInstances[i];
+					GPUSceneMeshInstance& Instance = *Graph.Scene->MeshInstances.Get(Deforming[i]);
 					Instance.MorphWeightsAddress = Graph.Scene->MorphWeightsBuffer->GetDeviceAddress() + (u64)MorphWeightOffsets[i] * sizeof(float);
 					Instance.MorphWeightCount = (u32)Instance.MorphWeights.size();
 
@@ -472,57 +590,21 @@ namespace Columbus
 				}
 			}
 
-			// The place in the uploads is taken here; the workers fill it, each its own records
-			GPUSceneMeshCompact* Records = (GPUSceneMeshCompact*)Graph.Device->Uploads.MapBuffer(Graph.Scene->MeshesBuffer, 0, NumMeshes * sizeof(GPUSceneMeshCompact));
-
-			TaskSystem::Get().ParallelFor("Write mesh records", NumMeshes, 512, [&](u32 Begin, u32 End)
+			for (HStableMeshInstanceId Id : Deforming)
 			{
-				for (u32 i = Begin; i < End; i++)
+				const GPUSceneMeshInstance& Instance = *Graph.Scene->MeshInstances.Get(Id);
+				for (HStableMeshId Primitive : Instance.Primitives)
 				{
-					GPUSceneMesh& Mesh = Graph.Scene->Meshes[i];
-					GPUSceneMeshInstance* Instance = Graph.Scene->MeshInstances.Get(Mesh.Instance);
-					assert(Instance != nullptr);
-
-					Matrix NormalMatrix = Mesh.Transform.GetInverted().GetTransposed();
-					const bool bHasUploadedSkinning =
-						Mesh.MeshResource->BoneIndices != 0 &&
-						Mesh.MeshResource->BoneWeights != 0 &&
-						Instance->SkinMatricesAddress != 0 &&
-						Instance->SkinMatrixCount > 0;
-					const bool bHasUploadedMorphing =
-						Mesh.MeshResource->MorphDeltas != 0 &&
-						Mesh.MeshResource->MorphTargetCount > 0 &&
-						Instance->MorphWeightsAddress != 0 &&
-						Instance->MorphWeightCount > 0;
-					if (bHasUploadedMorphing)
-						assert(Instance->MorphWeightCount == Mesh.MeshResource->MorphTargetCount);
-
-					const GPUMeshDeform* Deform = Mesh.Deform;
-					const bool bUseDeform =
-						(bHasUploadedSkinning || bHasUploadedMorphing) &&
-						Deform != nullptr &&
-						Deform->Header != 0;
-					if (bUseDeform)
-						AddProfilingCount(CountingCounter_GPUScene_DeformableMeshes, 1);
-					if (bUseDeform && bHasUploadedMorphing)
-						AddProfilingCount(CountingCounter_GPUScene_MorphVertices, (u64)Deform->VertexCount * Instance->MorphWeightCount);
-
-					GPUSceneMeshCompact Compact{
-						.Transform = Mesh.Transform,
-						.PrevTransform = Mesh.PrevTransform,
-						.NormalMatrix = NormalMatrix,
-						.GeometryAddress = bUseDeform ? Deform->Header : Mesh.MeshResource->Geometry, // a deformed instance: its own header
-						.MaterialId = Resources.Slot(Mesh.MaterialId),
-						.LightmapId = Graph.Scene->GetLightmapTextureIndex(Mesh.LightmapId), // bindless atlas texture
-						.Flags = (Mesh.MotionHistoryValid ? 1u : 0u) | (bUseDeform ? 2u : 0u) | (Mesh.CastShadows ? 4u : 0u) | (Mesh.VisibleInMainView ? 0u : 8u) | ((Mesh.DecalLayers & 0xFFu) << 8),
-						.LightmapAtlasSize = (u32)Mesh.LightmapAtlasSize,
-						.LightmapScaleOffset = Mesh.LightmapScaleOffset,
-					};
-
-					Records[i] = Compact; // whole and in order: this memory is slow to read back
-					Mesh.UploadedThisFrame = true;
+					const GPUSceneMesh& Mesh = *Graph.Scene->Meshes.Get(Primitive);
+					if (!UsesDeform(*Graph.Scene, Mesh))
+						continue;
+					AddProfilingCount(CountingCounter_GPUScene_DeformableMeshes, 1);
+					if (HasUploadedMorphing(Mesh, Instance))
+						AddProfilingCount(CountingCounter_GPUScene_MorphVertices, (u64)Mesh.Deform->VertexCount * Instance.MorphWeightCount);
 				}
-			}, EProfileColour::Geometry);
+			}
+
+			UploadMeshRecords(Graph);
 		}
 
 		// Decals: the visible ones, read by the tile prepare pass and every pass that applies them

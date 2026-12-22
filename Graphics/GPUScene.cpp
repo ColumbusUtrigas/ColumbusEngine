@@ -185,6 +185,7 @@ namespace Columbus
 		DestroyGPUSceneBuffers(Device, MeshesBuffer);
 		CreateGPUSceneBuffers(Device, u64(Capacity) * sizeof(GPUSceneMeshCompact), "GPUScene.Meshes", MeshesBuffer);
 		Device->UpdateDescriptorSet(SceneSet, 2, 0, MeshesBuffer);
+		bMeshRecordsLost = true;
 
 		Device->DestroyAccelerationStructure(TLAS);
 		TLAS = CreateSceneTLAS(Device, Capacity);
@@ -673,7 +674,11 @@ namespace Columbus
 
 			Mesh.Deform = CreateSceneMeshDeform(Device, &MeshAsset, Primitive, DebugName);
 			StoredInstance->Primitives.push_back(Meshes.Add(Mesh));
+			MarkMeshChanged(StoredInstance->Primitives.back());
 		}
+
+		if (!StoredInstance->SkinMatrices.empty() || !StoredInstance->MorphWeights.empty())
+			DeformingInstances.push_back(InstanceId);
 
 		for (HStableMeshId Id : StoredInstance->Primitives)
 		{
@@ -696,9 +701,16 @@ namespace Columbus
 			delete Mesh->Deform;
 			Mesh->Deform = nullptr;
 			UpdateShadowCaster(PrimitiveId, true);
+
+			// the last mesh takes its place
+			const u32 Index = (u32)Meshes.GetDenseIndex(PrimitiveId);
 			Meshes.Remove(PrimitiveId);
+			if (Index < Meshes.Size())
+				MarkMeshChanged(Meshes.GetHandleAtDenseIndex(Index));
 		}
 
+		if (!Instance->SkinMatrices.empty() || !Instance->MorphWeights.empty())
+			std::erase_if(DeformingInstances, [Id](HStableMeshInstanceId Other) { return Other.index == Id.index; });
 		MeshInstances.Remove(Id);
 	}
 
@@ -714,6 +726,7 @@ namespace Columbus
 			Mesh->LightmapId		  = Atlas;
 			Mesh->LightmapAtlasSize   = Atlas >= 0 ? AtlasSize : 0;
 			Mesh->LightmapScaleOffset = Atlas >= 0 ? ScaleOffset : Vector4(0.0f);
+			MarkMeshChanged(PrimitiveId);
 		}
 	}
 
@@ -724,6 +737,7 @@ namespace Columbus
 			LightmapAtlases.resize(Index + 1);
 
 		GPULightmapAtlas& Atlas = LightmapAtlases[Index];
+		const int OldTextureIndex = GetLightmapTextureIndex(Index);
 		if (Atlas.Texture != nullptr && Atlas.Texture != Texture)
 		{
 			Device->Resources->RemoveTexture(Atlas.TextureId);
@@ -742,6 +756,15 @@ namespace Columbus
 			Atlas.TextureId = {};
 		Atlas.Texture   = Texture;
 		Atlas.AtlasSize = Texture != nullptr ? AtlasSize : 0;
+
+		if (GetLightmapTextureIndex(Index) != OldTextureIndex)
+		{
+			for (u32 i = 0; i < (u32)Meshes.Size(); i++)
+			{
+				if (Meshes[i].LightmapId == Index)
+					MarkMeshChanged(Meshes.GetHandleAtDenseIndex(i));
+			}
+		}
 	}
 
 	void GPUScene::ClearLightmapAtlases()
@@ -767,6 +790,7 @@ namespace Columbus
 			Mesh.LightmapId		  = -1;
 			Mesh.LightmapAtlasSize   = 0;
 			Mesh.LightmapScaleOffset = Vector4(0.0f);
+			MarkMeshChanged(Meshes.GetHandleAtDenseIndex(Index));
 		}
 	}
 
@@ -792,12 +816,19 @@ namespace Columbus
 			const bool TransformChanged = memcmp(&Mesh->Transform, &State.Transform, sizeof(Matrix)) != 0;
 			const bool MaterialChanged  = Mesh->MaterialId.index != MaterialId.index || Mesh->MaterialId.generation != MaterialId.generation;
 			const bool ShadowsChanged   = Mesh->CastShadows != State.CastShadows;
+			const bool FlagsChanged     = Mesh->VisibleInMainView != State.VisibleInMainView || Mesh->DecalLayers != State.DecalLayers;
 
 			Mesh->Transform   = State.Transform;
 			Mesh->MaterialId  = MaterialId;
 			Mesh->CastShadows = State.CastShadows;
 			Mesh->VisibleInMainView = State.VisibleInMainView;
 			Mesh->DecalLayers = State.DecalLayers;
+
+			// not the pose: that isn't in the record
+			if (TransformChanged || MaterialChanged || ShadowsChanged || FlagsChanged)
+			{
+				MarkMeshChanged(Instance->Primitives[PrimitiveIndex]);
+			}
 
 			if (TransformChanged || MaterialChanged || ShadowsChanged || SkinChanged || MorphChanged)
 			{
@@ -806,15 +837,89 @@ namespace Columbus
 		}
 	}
 
+	void GPUScene::MarkMeshChanged(HStableMeshId Id)
+	{
+		GPUSceneMesh* Mesh = Meshes.Get(Id);
+		assert(Mesh != nullptr);
+
+		Mesh->Current = false;
+		if (!Mesh->InChanged)
+		{
+			Mesh->InChanged = true;
+			ChangedMeshes.push_back(Id);
+		}
+	}
+
+	std::vector<GPUScene::HMeshRange> GPUScene::TakeChangedMeshes()
+	{
+		std::vector<u32> Indices;
+		Indices.reserve(ChangedMeshes.size());
+		for (HStableMeshId Id : ChangedMeshes)
+		{
+			if (GPUSceneMesh* Mesh = Meshes.Get(Id))
+			{
+				Mesh->Uploaded = true;
+				Mesh->Current  = true;
+				Indices.push_back((u32)Meshes.GetDenseIndex(Id));
+			}
+		}
+		bMeshRecordsUploaded = true;
+
+		// With many, all: the workers write one range together
+		const u32 Count = (u32)Meshes.Size();
+		if (bMeshRecordsLost || Indices.size() > Count / 8)
+		{
+			bMeshRecordsLost = false;
+			return { { 0, Count } };
+		}
+
+		// Near ones share a copy: a few records that didn't change cost less than another
+		constexpr u32 MaxGap = 8;
+		std::sort(Indices.begin(), Indices.end());
+		std::vector<HMeshRange> Ranges;
+		for (u32 Index : Indices)
+		{
+			if (Ranges.empty() || Index > Ranges.back().First + Ranges.back().Count + MaxGap)
+				Ranges.push_back({ Index, 1 });
+			else
+				Ranges.back().Count = Index - Ranges.back().First + 1;
+		}
+		return Ranges;
+	}
+
 	void GPUScene::SavePreviousMeshTransforms()
 	{
 		PROFILE_SCOPE("Save previous transforms", Geometry);
-		for (u32 i = 0; i < (u32)Meshes.Size(); i++)
+
+		// The scene wasn't drawn last frame: nobody has motion history
+		if (!bMeshRecordsUploaded)
 		{
-			Meshes[i].PrevTransform      = Meshes[i].Transform;
-			Meshes[i].MotionHistoryValid = Meshes[i].UploadedThisFrame;
-			Meshes[i].UploadedThisFrame  = false;
+			for (u32 i = 0; i < (u32)Meshes.Size(); i++)
+			{
+				GPUSceneMesh& Mesh = Meshes[i];
+				Mesh.PrevTransform      = Mesh.Transform;
+				Mesh.MotionHistoryValid = false;
+				Mesh.Uploaded           = false;
+				MarkMeshChanged(Meshes.GetHandleAtDenseIndex(i));
+			}
+			return;
 		}
+		bMeshRecordsUploaded = false;
+
+		// Those not listed have settled: they stand still and were drawn
+		std::erase_if(ChangedMeshes, [this](HStableMeshId Id)
+		{
+			GPUSceneMesh* Mesh = Meshes.Get(Id);
+			if (Mesh == nullptr)
+				return true;
+
+			const bool Settled = Mesh->Current && Mesh->MotionHistoryValid && memcmp(&Mesh->PrevTransform, &Mesh->Transform, sizeof(Matrix)) == 0;
+			Mesh->PrevTransform      = Mesh->Transform;
+			Mesh->MotionHistoryValid = Mesh->Uploaded;
+			Mesh->Current            = Settled;
+			Mesh->InChanged          = !Settled;
+			return Settled;
+		});
 	}
 
 	HStableLightId GPUScene::AddLight(const GPULight& Light)
