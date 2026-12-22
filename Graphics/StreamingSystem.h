@@ -14,9 +14,7 @@ namespace Columbus
 {
 
 	class Buffer;
-	class CommandBufferVulkan;
 	class DeviceVulkan;
-	struct FenceVulkan;
 
 	// A pin: someone requires a texture at some detail (see StreamingSystem::PinTexture). Without a
 	// texture it pins every streamed texture (PinAllTextures).
@@ -149,17 +147,6 @@ namespace Columbus
 			u64       Bytes   = 0;
 		};
 
-		struct HUploadSlot
-		{
-			CommandBufferVulkan* CommandBuffer = nullptr;
-			SPtr<FenceVulkan>    Fence;
-			Buffer*              Staging = nullptr;
-			u8*                  StagingMapped = nullptr;
-			u64                  StagingSize = 0;
-			u64                  StagingUsed = 0;
-			bool                 bRecording = false;
-		};
-
 		u64  ChainBytes(const HStreamedTextureState& State, u32 FirstMip) const;
 		u64  RequiredBytes() const;
 		void UpdateTargets();
@@ -171,8 +158,6 @@ namespace Columbus
 		void DropMips(u64 DropBudget, u64 Budget, bool bHardCap);
 		void RequestReads(u64 Budget, bool bHardCap, u64 FillLimit);
 		bool ReplaceImage(HStreamedTextureState& State, u32 NewFirstMip, const std::vector<u8>* NewMipBytes);
-		HUploadSlot& BeginUploads(u64 StagingBytes);
-		void SubmitUploads();
 		void RetireImage(Texture2* Texture, u64 Bytes);
 		void RunRetired(bool bAll);
 		void UpdateStats(u64 Budget);
@@ -182,15 +167,14 @@ namespace Columbus
 		TStableSparseArray<HStreamedTextureState*> Textures;
 		TStableSparseArray<HTexturePinState>       Pins;
 
-		HUploadSlot Slots[3];
-		int         CurrentSlot = 0;
-		u64         UpdateCount = 0;
-		u64         LastUpdateFrame = ~0ull;
+		u64 UpdateCount = 0;
+		u64 LastUpdateFrame = ~0ull;
 
 		Buffer*    FeedbackBuffer = nullptr;
 		Buffer*    FeedbackReadback[3]{};
 		const u32* FeedbackMapped[3]{};
-		bool       FeedbackPending[3]{};
+		u64        FeedbackBatch[3]{}; // the upload batch that copies to it, 0: none
+		int        CurrentFeedback = 0;
 		std::vector<u8> MaterialTextures; // per bindless slot: sampled by some material
 
 		std::vector<HRetiredImage> Retired;

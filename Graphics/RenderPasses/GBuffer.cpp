@@ -26,8 +26,6 @@ namespace Columbus
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterGBufferOverdrawStats);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingClassify);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterTextureFeedback);
-	DECLARE_GPU_PROFILING_COUNTER(GpuCounterVBufferMeshes);
-	DECLARE_GPU_PROFILING_COUNTER(GpuCounterVBufferFoliage);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0Decals);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterShadingT0Heavy);
@@ -47,8 +45,6 @@ namespace Columbus
 	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer Overdraw Stats", "RenderGraphGPU", GpuCounterGBufferOverdrawStats);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading Classify", "RenderGraphGPU", GpuCounterShadingClassify);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Texture Feedback", "RenderGraphGPU", GpuCounterTextureFeedback);
-	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer Meshes", "RenderGraphGPU", GpuCounterVBufferMeshes);   // within VBuffer
-	IMPLEMENT_GPU_PROFILING_COUNTER("VBuffer Foliage", "RenderGraphGPU", GpuCounterVBufferFoliage); // within VBuffer
 	// the tier dispatches may overlap on the GPU, so their times can add up to more than the pass
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T0", "Shading Tiers", GpuCounterShadingT0);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T0 Decals", "Shading Tiers", GpuCounterShadingT0Decals);
@@ -63,9 +59,6 @@ namespace Columbus
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T2 Heavy", "Shading Tiers", GpuCounterShadingT2Heavy);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Shading T2 Heavy Decals", "Shading Tiers", GpuCounterShadingT2HeavyDecals);
 
-	IMPLEMENT_COUNTING_PROFILING_COUNTER("VBuffer Draws", "VBuffer", CounterGBufferDraws, true);
-	IMPLEMENT_COUNTING_PROFILING_COUNTER("VBuffer Triangles", "VBuffer", CounterGBufferTriangles, true);
-
 	extern ConsoleVariable<bool> CVar_RayTracingIrradianceVolumes;
 
 	ConsoleVariable<bool> CVar_GBufferOverdrawStats("r.GBuffer.OverdrawStats",
@@ -75,26 +68,7 @@ namespace Columbus
 		"Sort 8x8 tiles by material tier and heavy lights (area, contact shadowed) and shade each with its own version of the shading pass "
 		"(ShadingClassify.hlsl). Off shades the whole screen with the full version", true);
 
-	struct PerObjectParameters
-	{
-		u32 ObjectId;
-	};
-
-	struct FoliageDrawParameters // FOLIAGE in VisibilityBufferPass.hlsl
-	{
-		u32 Prototype;
-		u32 InstanceBase;
-	};
-
-	IMPLEMENT_COUNTING_PROFILING_COUNTER("VBuffer Foliage Draws", "VBuffer", CounterGBufferFoliageDraws, true);
-
-	static bool IsTransparentMesh(const SPtr<GPUScene>& Scene, const GPUSceneMesh& Mesh)
-	{
-		const MaterialShadingMode Mode = Scene->GetShadingMode(Mesh);
-		return Mode == MaterialShadingMode::Transparent || Mode == MaterialShadingMode::Refractive;
-	}
-
-	// Geometry pass: depth and (instance, triangle) ids, see VisibilityBufferPass.hlsl
+	// Geometry pass: depth and (visible cluster, triangle) ids, see VisibilityBufferPass.hlsl
 	struct VisibilityBufferPassShader
 	{
 		static constexpr const char* Path = "./PrecompiledShaders/VisibilityBufferPass.csd";
@@ -103,14 +77,12 @@ namespace Columbus
 		{
 			int AlphaMasked   = 0;
 			int OverdrawStats = 0;
-			int Foliage       = 0;
 		};
 
 		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
 		{
 			Builder.Axis("ALPHA_MASKED", &Permutation::AlphaMasked);
 			Builder.Axis("OVERDRAW_STATS", &Permutation::OverdrawStats);
-			Builder.Axis("FOLIAGE", &Permutation::Foliage);
 		}
 
 		struct PipelinePermutation
@@ -220,6 +192,8 @@ namespace Columbus
 		LightmapDiffuse = 4,
 		MaterialAO      = 5,
 		ShadingTiles    = 6,
+		MeshLODs        = 7,
+		MeshClusters    = 8,
 	};
 
 	static EShadingPassDebug GetShadingPassDebug(EDeferredRenderVisualisationMode Mode)
@@ -233,6 +207,8 @@ namespace Columbus
 		case EDeferredRenderVisualisationMode::LightmapDiffuse: return EShadingPassDebug::LightmapDiffuse;
 		case EDeferredRenderVisualisationMode::MaterialAO:      return EShadingPassDebug::MaterialAO;
 		case EDeferredRenderVisualisationMode::ShadingTiles:    return EShadingPassDebug::ShadingTiles;
+		case EDeferredRenderVisualisationMode::MeshLODs:        return EShadingPassDebug::MeshLODs;
+		case EDeferredRenderVisualisationMode::MeshClusters:    return EShadingPassDebug::MeshClusters;
 		default:                                                return EShadingPassDebug::None;
 		}
 	}
@@ -411,7 +387,7 @@ namespace Columbus
 		TextureDesc2 VelocityDesc  = CommonDesc;
 
 		VisBufferDesc.Usage   = TextureUsage::RenderTargetColor;
-		VisBufferDesc.Format  = TextureFormat::RG32UInt;
+		VisBufferDesc.Format  = TextureFormat::R32UInt;
 		DSDesc.Usage          = TextureUsage::RenderTargetDepth;
 		DSDesc.Format         = TextureFormat::Depth32F;
 		NormalDesc.Format     = TextureFormat::RG16F;
@@ -456,6 +432,15 @@ namespace Columbus
 
 	void HistorySceneTextures::Destroy(SPtr<DeviceVulkan> Device)
 	{
+		for (Buffer*& Buf : HZB)
+		{
+			if (Buf)
+				Device->DestroyBufferDeferred(Buf);
+			Buf = nullptr;
+		}
+		HZBValid = false;
+		HZBRenderSize = iVector2(0, 0);
+
 		Device->DestroyTexture(Depth);
 		Device->DestroyTexture(Roughness);
 		Device->DestroyTexture(Normals);
@@ -477,113 +462,36 @@ namespace Columbus
 		RTReflectionsSampleCount = nullptr;
 	}
 
-	// Draws the opaque and masked meshes in scene order, indexed, switching pipeline only when coverage changes.
+	// Draws a view's visible clusters (CullClusters): the main view (0) or its phase two view, a pipeline per bin
 	template <typename GetPipelineFn, typename BindPipelineFn>
-	static void DrawGBufferMeshes(RenderGraphContext& Context, GetPipelineFn&& GetPipeline, BindPipelineFn&& BindPipeline)
+	static void DrawGBufferClusters(RenderGraphContext& Context, const ClusterCullingRG& Culling, u32 CullView, GetPipelineFn&& GetPipeline, BindPipelineFn&& BindPipeline)
 	{
-		GraphicsPipeline* Pipelines[2][2] = {}; // [alpha masked][two-sided]
-		GraphicsPipeline* BoundPipeline = nullptr;
-
-		u64 Draws     = 0;
-		u64 Triangles = 0;
-
-		for (int i = 0; i < Context.Scene->Meshes.Size(); i++)
+		DrawClusterBins(Context, Culling, CullView, [&](EClusterBin Bin)
 		{
-			const GPUSceneMesh& Mesh = Context.Scene->Meshes.Data()[i];
-
-			if (IsTransparentMesh(Context.Scene, Mesh))
-			{
-				continue;
-			}
-
-			const GPUMaterialCompact* Material = Context.Device->Resources->GetMaterial(Mesh.MaterialId);
-			const int          AlphaMasked = Context.Scene->GetShadingMode(Mesh) == MaterialShadingMode::Masked ? 1 : 0;
-			const int          TwoSided    = Material != nullptr && (Material->Flags & GPUMATERIAL_FLAG_TWO_SIDED) != 0 ? 1 : 0;
-			GraphicsPipeline*& Pipeline    = Pipelines[AlphaMasked][TwoSided];
-			if (!Pipeline)
-			{
-				Pipeline = GetPipeline(AlphaMasked, TwoSided);
-			}
-			if (Pipeline != BoundPipeline)
-			{
-				BindPipeline(Pipeline);
-				BoundPipeline = Pipeline;
-			}
-
-			PerObjectParameters Parameters;
-			Parameters.ObjectId = (u32)i;
-			Context.CommandBuffer->PushConstantsGraphics(Pipeline, ShaderType::Vertex, 0, sizeof(Parameters), &Parameters);
-
-			Context.CommandBuffer->BindIndexBuffer(Mesh.MeshResource->Indices, 0);
-			Context.CommandBuffer->DrawIndexed(Mesh.MeshResource->IndicesCount, 1, 0, 0, 0);
-
-			Draws++;
-			Triangles += Mesh.MeshResource->IndicesCount / 3;
-		}
-
-		SetProfilingCount(CounterGBufferDraws, Draws);
-		SetProfilingCount(CounterGBufferTriangles, Triangles);
+			BindPipeline(GetPipeline((Bin & ClusterBinMasked) != 0 ? 1 : 0, (Bin & ClusterBinTwoSided) != 0 ? 1 : 0));
+		});
 	}
 
-	// Procedural foliage, after the meshes: one indexed indirect instanced draw per prototype, see RenderFoliage
-	template <typename GetPipelineFn, typename BindPipelineFn>
-	static void DrawFoliage(RenderGraphContext& Context, const FoliageFrameRG& Foliage, GetPipelineFn&& GetPipeline, BindPipelineFn&& BindPipeline)
+	// Phase 1 (clears): what last frame's depth didn't hide. Phase 2: what this
+	// frame's phase 1 depth doesn't hide of the rest, see ClusterCulling.hlsl.
+	static void RenderVisibilityBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, const ClusterCullingRG& Culling, bool bPhaseTwo)
 	{
-		if (Foliage.Args == -1)
-		{
-			SetProfilingCount(CounterGBufferFoliageDraws, 0);
+		const u32 PhaseTwoView = Graph.Scene->ClusterFrame.PhaseTwoView;
+		if (bPhaseTwo && PhaseTwoView == ~0u)
 			return;
-		}
 
-		const GPUFoliageFrame& Frame = Context.Scene->FoliageFrame;
-		const Buffer* Args = Context.GetRenderGraphBuffer(Foliage.Args).get();
-		GraphicsPipeline* Pipelines[2][2] = {};
-		GraphicsPipeline* BoundPipeline = nullptr;
-
-		for (size_t i = 0; i < Frame.Draws.size(); i++)
-		{
-			const GPUFoliageDraw& Draw = Frame.Draws[i];
-			GraphicsPipeline*& Pipeline = Pipelines[Draw.AlphaMasked][Draw.TwoSided];
-			if (!Pipeline)
-				Pipeline = GetPipeline(Draw.AlphaMasked, Draw.TwoSided);
-			if (Pipeline != BoundPipeline)
-			{
-				BindPipeline(Pipeline);
-				BoundPipeline = Pipeline;
-			}
-
-			const FoliageDrawParameters Parameters{ Draw.Prototype, Draw.InstanceBase };
-			Context.CommandBuffer->PushConstantsGraphics(Pipeline, ShaderType::Vertex, 0, sizeof(Parameters), &Parameters);
-			Context.CommandBuffer->BindIndexBuffer(Draw.Resource->Indices, 0);
-			Context.CommandBuffer->DrawIndexedIndirect(Args, i * 20, 1, 20);
-		}
-
-		SetProfilingCount(CounterGBufferFoliageDraws, Frame.Draws.size());
-	}
-
-	// What reads the foliage instances (vertex here, surface rebuilds in later compute passes) waits
-	// for the generate pass at this pass's barrier
-	static void AddFoliageDependencies(RenderPassDependencies& Dependencies, const FoliageFrameRG& Foliage)
-	{
-		if (Foliage.Args == -1)
-			return;
-		Dependencies.ReadBuffer(Foliage.Args, VK_ACCESS_INDIRECT_COMMAND_READ_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
-		Dependencies.ReadBuffer(Foliage.Instances, VK_ACCESS_SHADER_READ_BIT,
-			VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-	}
-
-	static void RenderVisibilityBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, const FoliageFrameRG& Foliage)
-	{
+		const AttachmentLoadOp LoadOp = bPhaseTwo ? AttachmentLoadOp::Load : AttachmentLoadOp::Clear;
 		RenderPassParameters Parameters;
-		Parameters.ColorAttachments[0]    = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.VisBuffer };
-		Parameters.DepthStencilAttachment = RenderPassAttachment{ AttachmentLoadOp::Clear, Textures.GBufferDS, AttachmentClearValue{ {}, 0.0f, 0 } };
+		Parameters.ColorAttachments[0]    = RenderPassAttachment{ LoadOp, Textures.VisBuffer };
+		Parameters.DepthStencilAttachment = RenderPassAttachment{ LoadOp, Textures.GBufferDS, AttachmentClearValue{ {}, 0.0f, 0 } };
 		Parameters.ViewportSize           = View.RenderSize;
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
 
-		AddFoliageDependencies(Dependencies, Foliage);
+		AddClusterDrawDependencies(Dependencies, Culling);
 
-		Graph.AddPass("VisibilityBufferPass", RenderGraphPassType::Raster, Parameters, Dependencies, [Foliage](RenderGraphContext& Context)
+		const u32 CullView = bPhaseTwo ? PhaseTwoView : 0;
+		Graph.AddPass(bPhaseTwo ? "VisibilityBufferPassPhaseTwo" : "VisibilityBufferPass", RenderGraphPassType::Raster, Parameters, Dependencies, [Culling, CullView](RenderGraphContext& Context)
 		{
 			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterGBufferPass, Context);
 
@@ -594,28 +502,11 @@ namespace Columbus
 				Context.BindGraphicsParameters<VisibilityBufferPassShader>(Pipeline, PassParams);
 			};
 
-			{
-				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterVBufferMeshes, Context);
-				DrawGBufferMeshes(Context,
-					[&](int AlphaMasked, int TwoSided)
-					{
-						return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 0, 0 }, { 0, TwoSided });
-					}, Bind);
-			}
-
-			if (Foliage.Args != -1)
-			{
-				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterVBufferFoliage, Context);
-				DrawFoliage(Context, Foliage,
-					[&](int AlphaMasked, int TwoSided)
-					{
-						return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 0, 1 }, { 0, TwoSided });
-					}, Bind);
-			}
-			else
-			{
-				SetProfilingCount(CounterGBufferFoliageDraws, 0);
-			}
+			DrawGBufferClusters(Context, Culling, CullView,
+				[&](int AlphaMasked, int TwoSided)
+				{
+					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 0 }, { 0, TwoSided });
+				}, Bind);
 		});
 	}
 
@@ -653,7 +544,7 @@ namespace Columbus
 	}
 
 	// Debug replay of the GBuffer draws, see OVERDRAW_STATS in VisibilityBufferPass.hlsl
-	static void RenderGBufferOverdrawStats(RenderGraph& Graph, const RenderView& View, const FoliageFrameRG& Foliage)
+	static void RenderGBufferOverdrawStats(RenderGraph& Graph, const RenderView& View, const ClusterCullingRG& Culling)
 	{
 		TextureDesc2 StatsDesc {
 			.Usage  = TextureUsage::StorageSampled,
@@ -686,9 +577,9 @@ namespace Columbus
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
 		Dependencies.Bind<VisibilityBufferPassShader>(PassParams);
-		AddFoliageDependencies(Dependencies, Foliage);
+		AddClusterDrawDependencies(Dependencies, Culling);
 
-		Graph.AddPass("GBufferOverdrawStats", RenderGraphPassType::Raster, Parameters, Dependencies, [PassParams, Foliage](RenderGraphContext& Context)
+		Graph.AddPass("GBufferOverdrawStats", RenderGraphPassType::Raster, Parameters, Dependencies, [PassParams, Culling](RenderGraphContext& Context)
 		{
 			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterGBufferOverdrawStats, Context);
 
@@ -712,29 +603,27 @@ namespace Columbus
 				Context.BindGraphicsParameters<VisibilityBufferPassShader>(Pipeline, PassParams);
 			};
 
-			DrawGBufferMeshes(Context,
-				[&](int AlphaMasked, int TwoSided)
-				{
-					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 1, 0 }, { 1, TwoSided });
-				}, Bind);
-
-			DrawFoliage(Context, Foliage,
-				[&](int AlphaMasked, int TwoSided)
-				{
-					return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 1, 1 }, { 1, TwoSided });
-				}, Bind);
+			for (u32 CullView : { 0u, Context.Scene->ClusterFrame.PhaseTwoView })
+			{
+				DrawGBufferClusters(Context, Culling, CullView,
+					[&](int AlphaMasked, int TwoSided)
+					{
+						return GetGraphicsPipeline<VisibilityBufferPassShader>(Context, { AlphaMasked, 1 }, { 1, TwoSided });
+					}, Bind);
+			}
 		});
 	}
 
-	void RenderGBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures)
+	void RenderGBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, const ClusterCullingRG& Culling)
 	{
-		const FoliageFrameRG Foliage = RenderFoliage(Graph, View);
-
-		RenderVisibilityBufferPass(Graph, View, Textures, Foliage);
+		RenderVisibilityBufferPass(Graph, View, Textures, Culling, false);
+		CullClustersPhaseTwo(Graph, Culling, Textures.GBufferDS);
+		RenderVisibilityBufferPass(Graph, View, Textures, Culling, true);
+		ReadbackClusterCounters(Graph, Culling);
 
 		if (CVar_GBufferOverdrawStats.GetValue())
 		{
-			RenderGBufferOverdrawStats(Graph, View, Foliage);
+			RenderGBufferOverdrawStats(Graph, View, Culling);
 		}
 	}
 
@@ -1088,8 +977,9 @@ namespace Columbus
 		DeferredContext.LightRenderInfos.clear();
 
 		RenderPrepareSkyLut(Graph, View, Textures, DeferredContext);
-		RenderShadowMaps(Graph, DeferredContext.Shadows.Frame);
-		RenderGBufferPass(Graph, View, Textures);
+		const ClusterCullingRG Culling = CullClusters(Graph);
+		RenderShadowMaps(Graph, DeferredContext.Shadows.Frame, Culling);
+		RenderGBufferPass(Graph, View, Textures, Culling);
 		PrepareTiledLights(Graph, View, Textures, DeferredContext);
 		RenderThinGBuffer(Graph, View, Textures, DeferredContext);
 		Textures.ContactShadowsSun = RenderContactShadowsSun(Graph, View, Textures, DeferredContext);

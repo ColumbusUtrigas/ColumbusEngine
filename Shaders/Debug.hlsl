@@ -1,5 +1,7 @@
 ﻿#pragma pack_matrix(row_major)
 
+#include "MeshClusters.hlsli"
+
 struct VS_TO_PS
 {
 	float4 Pos : SV_POSITION;
@@ -15,10 +17,11 @@ struct _Params {
 	// Vertices[0].x is also radius, // Vertices[0].y is also height
 	float4 Vertices[3];
 	
-    uint64_t VertexBuffer;
-    uint64_t IndexBuffer;
+    uint64_t Geometry;     // TYPE_MESH: MeshGeometry, and the pool it is in
+    uint64_t GeometryPool;
 
 	uint Type;
+	uint LOD; // TYPE_MESH
 } Params;
 
 #define TYPE_BOX 0
@@ -487,8 +490,8 @@ VS_TO_PS Vertex(uint VertexID : SV_VertexID)
 	}
     else if (Params.Type == TYPE_MESH)
     {
-        uint index = vk::RawBufferLoad(Params.IndexBuffer + VertexID * 4);
-        vertex = float4(vk::RawBufferLoad<float3>(Params.VertexBuffer + index * 12), 1);
+        const MeshTriangle Triangle = LoadMeshTriangle(Params.GeometryPool, Params.Geometry, Params.LOD, VertexID / 3);
+        vertex = float4(LoadMeshPosition(Params.GeometryPool, Triangle.Geometry, Triangle.LOD, Triangle.Vertices[VertexID % 3]), 1);
     }
 	else
 	{

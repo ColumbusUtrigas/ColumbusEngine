@@ -151,6 +151,12 @@ namespace Columbus
 				Project->AudioOcclusion.MaxSoundsPerFrame = Occlusion.value("MaxSoundsPerFrame", Project->AudioOcclusion.MaxSoundsPerFrame);
 			}
 
+			if (json.contains("Rendering") && json["Rendering"].is_object())
+			{
+				const auto& Rendering = json["Rendering"];
+				Project->Rendering.GeometryPoolMB = Rendering.value("GeometryPoolMB", Project->Rendering.GeometryPoolMB);
+			}
+
 			for (auto& Element : json["Levels"].array())
 			{
 				EngineProjectLevelEntry Level;
@@ -185,6 +191,9 @@ namespace Columbus
 		json["AudioOcclusion"] = {
 			{ "UpdateInterval",    Project->AudioOcclusion.UpdateInterval },
 			{ "MaxSoundsPerFrame", Project->AudioOcclusion.MaxSoundsPerFrame },
+		};
+		json["Rendering"] = {
+			{ "GeometryPoolMB", Project->Rendering.GeometryPoolMB },
 		};
 		for (const HCollisionProfile& Profile : Project->CollisionProfiles)
 		{

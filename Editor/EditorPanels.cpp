@@ -5,6 +5,7 @@
 #include "Core/Util.h"
 #include "Editor/CommonUI.h"
 #include "Graphics/DebugUI.h"
+#include "Graphics/GPUResources.h"
 #include "Scene/Project.h"
 #include "Scene/AssetImport.h"
 #include "Scene/TextureAsset.h"
@@ -2006,5 +2007,43 @@ namespace Columbus
 		}
 	}
 
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Project settings
+
+	void DrawProjectSettingsWindow(EngineWorld& World, bool* bOpen)
+	{
+		ImGui::SetNextWindowSize(ImVec2(440.0f, 0.0f), ImGuiCond_FirstUseEver);
+		if (ImGui::Begin("Project Settings", bOpen) && GCurrentProject != nullptr)
+		{
+			ImGui::PushID("Rendering");
+			Editor::SectionTitle("Rendering");
+
+			const GPUResources& Resources = *World.Device->Resources;
+			const u64 Capacity = Resources.GetGeometryCapacity();
+			if (Capacity > 0)
+			{
+				const double Used = Resources.GetGeometryUsed() / (1024.0 * 1024.0), Total = Capacity / (1024.0 * 1024.0);
+				Editor::PropertyText("Geometry Used", "%.1f of %.0f MB (%.0f%%)", Used, Total, 100.0 * Used / Total);
+			}
+
+			static int EditedMB = -1; // while the field is edited
+			int PoolMB = EditedMB >= 0 ? EditedMB : (int)GCurrentProject->Rendering.GeometryPoolMB;
+			Editor::PropertyLabel("Geometry Pool", "GPU memory reserved for the meshes loaded at a time, in MB. A mesh that doesn't fit isn't drawn");
+			if (ImGui::InputInt("##GeometryPoolMB", &PoolMB, 0))
+				EditedMB = std::clamp(PoolMB, 64, 4095); // offsets are 32-bit
+			if (ImGui::IsItemDeactivatedAfterEdit() && EditedMB >= 0)
+			{
+				GCurrentProject->Rendering.GeometryPoolMB = (u32)EditedMB;
+				EngineProject::SaveProject(GCurrentProject);
+			}
+			if (!ImGui::IsItemActive())
+				EditedMB = -1;
+
+			if (Capacity > 0 && (Capacity >> 20) != GCurrentProject->Rendering.GeometryPoolMB)
+				Editor::TextFaint("The new pool size applies after a restart.");
+			ImGui::PopID();
+		}
+		ImGui::End();
+	}
 
 }

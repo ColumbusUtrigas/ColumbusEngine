@@ -149,7 +149,7 @@ namespace Columbus
 
 			for (MeshPrimitive& Primitive : LayerMesh->Primitives)
 			{
-				if (Primitive.GPU.IndicesCount == 0 || Primitive.GPU.Indices == nullptr)
+				if (Primitive.GPU.Draws.empty())
 					continue;
 				Material* PrimitiveMaterial = Primitive.DefaultMaterial.Get();
 				GPU.Primitives.push_back({ &Primitive.GPU, PrimitiveMaterial ? PrimitiveMaterial->GPU : HGPUMaterial{} });
@@ -182,11 +182,13 @@ namespace Columbus
 		struct Permutation
 		{
 			int AlphaMasked = 0;
+			int Clusters    = 0; // the capture draws meshes one by one
 		};
 
 		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
 		{
 			Builder.Axis("ALPHA_MASKED", &Permutation::AlphaMasked);
+			Builder.Axis("CLUSTERS", &Permutation::Clusters);
 		}
 
 		struct PipelinePermutation
@@ -356,8 +358,7 @@ namespace Columbus
 
 					FoliageGroundDrawConstants Constants{ WorldToClip, ObjectId };
 					Context.CommandBuffer->PushConstantsGraphics(Pipeline, ShaderType::Vertex, 0, sizeof(Constants), &Constants);
-					Context.CommandBuffer->BindIndexBuffer(Mesh.MeshResource->Indices, 0);
-					Context.CommandBuffer->DrawIndexed(Mesh.MeshResource->IndicesCount, 1, 0, 0, 0);
+					Context.Device->Resources->DrawMesh(Context.CommandBuffer, *Mesh.MeshResource);
 				}
 			});
 
@@ -490,15 +491,17 @@ namespace Columbus
 	}
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
-	// Runtime placement and drawing
+	// Runtime placement: the GPU places clumps around the camera every frame, as instances the
+	// cluster culling (GeometryRG.cpp) then picks LODs for, culls and draws like meshes
 
 	ConsoleVariable<bool>  CVar_Foliage("r.Foliage", "Procedural foliage of foliage volumes", true);
 	ConsoleVariable<float> CVar_FoliageDensity("r.Foliage.Density", "Fraction of each layer's clumps kept, 0..1 (scalability)", 1.0f);
-	ConsoleVariable<int>   CVar_FoliageMaxInstances("r.Foliage.MaxInstances", "Instance slots reserved for foliage, 32 bytes each; layers past it are skipped", 2 * 1024 * 1024);
+	ConsoleVariable<int>   CVar_FoliageMaxInstances("r.Foliage.MaxInstances", "Instance slots reserved for foliage (a clump takes one per primitive of its mesh), 32 bytes each; layers past it are skipped", 2 * 1024 * 1024);
+	ConsoleVariable<int>   CVar_FoliageMaxClusters("r.Foliage.MaxClusters", "Cluster slots reserved for foliage (instances x clusters of all LODs of their mesh), 8 bytes each; layers past it are skipped", 8 * 1024 * 1024);
 
 	IMPLEMENT_COUNTING_PROFILING_COUNTER("Foliage Layers", "Foliage", CounterFoliageLayers, true);
-	IMPLEMENT_COUNTING_PROFILING_COUNTER("Foliage Draws", "Foliage", CounterFoliageDraws, true);
 	IMPLEMENT_COUNTING_PROFILING_COUNTER("Foliage Candidates", "Foliage", CounterFoliageCandidates, true);
+	IMPLEMENT_COUNTING_PROFILING_COUNTER("Foliage Instance Capacity", "Foliage", CounterFoliageCapacity, true);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterFoliageGenerate);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Foliage Generate", "RenderGraphGPU", GpuCounterFoliageGenerate);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterFoliageFinalize);
@@ -519,11 +522,13 @@ namespace Columbus
 
 		GPUResources& Resources = *Graph.Device->Resources;
 		const Vector3 Camera = View.CameraCur.Pos;
-		const u64 Budget = (u64)std::max(CVar_FoliageMaxInstances.GetValue(), 0);
+		const u64 Budget = std::min<u64>((u64)std::max(CVar_FoliageMaxInstances.GetValue(), 0), 65535ull * 64); // a culling dispatch's reach
 
 		std::vector<GPUFoliageVolumeCompact>    Volumes;
-		std::vector<GPUFoliagePrototypeCompact> Prototypes;
+		std::vector<GPUFoliagePrototypeCompact>& Prototypes = Frame.Prototypes;
 		u64 Candidates = 0;
+		u64 SlotCount  = 0;
+		const u64 SlotBudget = (u64)std::clamp(CVar_FoliageMaxClusters.GetValue(), 0, 1 << 24); // slot ids have 25 bits
 		bool bOverBudget = false;
 
 		for (u32 VolumeIndex = 0; VolumeIndex < (u32)Scene.FoliageVolumes.Size(); VolumeIndex++)
@@ -537,8 +542,14 @@ namespace Columbus
 
 			for (const GPUFoliageLayer& Layer : Volume.Layers)
 			{
-				if (Frame.LayerCount >= GPUScene::MaxFoliageLayers || Prototypes.size() + Layer.Primitives.size() > GPUScene::MaxFoliagePrototypes)
+				if (Prototypes.size() + Layer.Primitives.size() > GPUScene::MaxFoliagePrototypes)
+				{
+					static bool bWarned = false;
+					if (!bWarned)
+						Log::Warning("Foliage: too many layers in view (at most %d mesh primitives), the rest isn't drawn", GPUScene::MaxFoliagePrototypes);
+					bWarned = true;
 					break;
+				}
 
 				// Candidate cells: the world grid around the camera, within the layer's fade distance and the volume
 				const float  Cell = 1.0f / sqrtf(Layer.Density);
@@ -565,13 +576,19 @@ namespace Columbus
 				const double Expected = (double)Count * Keep;
 				const u64 Capacity = Keep >= 1.0f ? Count
 					: std::min<u64>((u64)std::ceil(Expected + 6.0 * std::sqrt(Expected * (1.0 - Keep)) + 64.0), Count);
-				if (Frame.InstanceCount + Capacity > Budget)
+				const u64 InstanceCapacity = Capacity * Layer.Primitives.size();
+				u64 Slots = 0; // each instance may draw any cluster of any LOD
+				for (const GPUFoliageLayer::Primitive& Primitive : Layer.Primitives)
+				{
+					for (const GPUMeshLOD& LOD : Primitive.Resource->Header.LODs)
+						Slots += LOD.ClusterCount * Capacity;
+				}
+				if (Frame.InstanceCapacity + InstanceCapacity > Budget || SlotCount + Slots > SlotBudget)
 				{
 					bOverBudget = true;
 					continue;
 				}
 
-				const u32 LayerIndex = Frame.LayerCount++;
 				const Vector3 BoundsCentre = Layer.Bounds.CalcCenter();
 				const float   BoundsRadius = (Layer.Bounds.Max - Layer.Bounds.Min).Length() * 0.5f;
 				const u32     Groups = (u32)((Count + 63) / 64);
@@ -584,7 +601,6 @@ namespace Columbus
 				Constants.CellSize         = Cell;
 				Constants.Seed             = Layer.Seed;
 				Constants.Volume           = VolumeSlot;
-				Constants.Layer            = LayerIndex;
 				Constants.ScaleMin         = Layer.ScaleMin;
 				Constants.ScaleMax         = Layer.ScaleMax;
 				Constants.CosMaxSlope      = cosf(Math::Radians(Layer.MaxSlope));
@@ -594,40 +610,25 @@ namespace Columbus
 				Constants.ShrinkDistance   = std::max(0.5f, 0.15f * (Layer.FadeEnd - Layer.FadeStart));
 				Constants.Keep             = Keep;
 				Constants.Bounds           = Vector4(BoundsCentre, BoundsRadius);
-				Constants.InstanceBase     = Frame.InstanceCount;
-				Constants.InstanceCapacity = (u32)Capacity;
+				Constants.FirstPrototype   = (u32)Prototypes.size();
+				Constants.PrototypeCount   = (u32)Layer.Primitives.size();
 				Constants.GroupsX          = std::min<u32>(Groups, 65535u);
 				Frame.Dispatches.push_back(Constants);
 
 				for (const GPUFoliageLayer::Primitive& Primitive : Layer.Primitives)
 				{
-					const GPUMeshResource& Mesh = *Primitive.Resource;
-					const GPUMaterialCompact* Material = Resources.GetMaterial(Primitive.Material);
 					const int Slot = Resources.Slot(Primitive.Material);
+					Prototypes.push_back({ Primitive.Resource->Geometry, Slot == GPUResources::InvalidSlot ? -1 : Slot, (u32)Capacity });
+					Frame.Materials.push_back(Primitive.Material);
 
-					GPUFoliagePrototypeCompact Prototype{};
-					Prototype.VertexBuffer     = Mesh.Vertices->GetDeviceAddress();
-					Prototype.IndexBuffer      = Mesh.Indices->GetDeviceAddress();
-					Prototype.Uv1Buffer        = Mesh.UV1->GetDeviceAddress();
-					Prototype.NormalsBuffer    = Mesh.Normals->GetDeviceAddress();
-					Prototype.TangentsBuffer   = Mesh.Tangents->GetDeviceAddress();
-					Prototype.MaterialId       = Slot == GPUResources::InvalidSlot ? -1 : Slot;
-					Prototype.IndexCount       = Mesh.IndicesCount;
-					Prototype.Layer            = LayerIndex;
-					Prototype.InstanceCapacity = (u32)Capacity;
-					Prototype.InstanceBase     = Frame.InstanceCount;
-
-					GPUFoliageDraw Draw;
-					Draw.Resource     = Primitive.Resource;
-					Draw.Prototype    = (u32)Prototypes.size();
-					Draw.InstanceBase = Frame.InstanceCount;
-					Draw.AlphaMasked  = Material != nullptr && (MaterialShadingMode)Material->ShadingMode == MaterialShadingMode::Masked ? 1 : 0;
-					Draw.TwoSided     = Material != nullptr && (Material->Flags & GPUMATERIAL_FLAG_TWO_SIDED) != 0 ? 1 : 0;
-					Frame.Draws.push_back(Draw);
-					Prototypes.push_back(Prototype);
+					u32 DrawCount = 0;
+					for (const GPUMeshLOD& LOD : Primitive.Resource->Header.LODs)
+						DrawCount += LOD.ClusterCount;
+					Frame.DrawCounts.push_back(DrawCount);
 				}
 
-				Frame.InstanceCount += (u32)Capacity;
+				Frame.InstanceCapacity += (u32)InstanceCapacity;
+				SlotCount += Slots;
 				Candidates += Count;
 				bVolumeUsed = true;
 			}
@@ -650,22 +651,20 @@ namespace Columbus
 		static bool bWarnedBudget = false;
 		if (bOverBudget && !bWarnedBudget)
 		{
-			Log::Warning("Foliage: layers skipped, over r.Foliage.MaxInstances (%d); raise it or lower density / fade distances", CVar_FoliageMaxInstances.GetValue());
+			Log::Warning("Foliage: layers skipped, over r.Foliage.MaxInstances (%d) or r.Foliage.MaxClusters (%d); raise them or lower density / fade distances",
+				CVar_FoliageMaxInstances.GetValue(), CVar_FoliageMaxClusters.GetValue());
 			bWarnedBudget = true;
 		}
 
-		SetProfilingCount(CounterFoliageLayers, Frame.LayerCount);
-		SetProfilingCount(CounterFoliageDraws, Frame.Draws.size());
+		SetProfilingCount(CounterFoliageLayers, Frame.Dispatches.size());
+		SetProfilingCount(CounterFoliageCapacity, Frame.InstanceCapacity);
 		SetProfilingCount(CounterFoliageCandidates, Candidates);
 
-		if (Frame.Draws.empty())
-		{
-			Frame = GPUFoliageFrame{};
+		if (Frame.Dispatches.empty())
 			return;
-		}
 
 		// Instance slots: grown to fit, never shrunk
-		const u64 InstanceBytes = (u64)Frame.InstanceCount * sizeof(GPUFoliageInstanceCompact);
+		const u64 InstanceBytes = (u64)Frame.InstanceCapacity * sizeof(GPUFoliageInstanceCompact);
 		if (Scene.FoliageInstancesBuffer == nullptr || Scene.FoliageInstancesBuffer->GetSize() < InstanceBytes)
 		{
 			if (Scene.FoliageInstancesBuffer)
@@ -679,12 +678,12 @@ namespace Columbus
 
 		for (GPUFoliageGenerateConstants& Constants : Frame.Dispatches)
 		{
-			Constants.Instances = Scene.FoliageInstancesBuffer->GetDeviceAddress();
-			Constants.Volumes   = Scene.FoliageVolumesBuffer->GetDeviceAddress();
+			Constants.InstanceCapacity = Frame.InstanceCapacity;
+			Constants.Instances        = Scene.FoliageInstancesBuffer->GetDeviceAddress();
+			Constants.Volumes          = Scene.FoliageVolumesBuffer->GetDeviceAddress();
 		}
 
-		Graph.Device->UploadRing.UploadBuffer(Volumes.data(), (u32)(Volumes.size() * sizeof(GPUFoliageVolumeCompact)), 0, Scene.FoliageVolumesBuffer);
-		Graph.Device->UploadRing.UploadBuffer(Prototypes.data(), (u32)(Prototypes.size() * sizeof(GPUFoliagePrototypeCompact)), 0, Scene.FoliagePrototypesBuffer);
+		Graph.Device->Uploads.UploadBuffer(Scene.FoliageVolumesBuffer, 0, Volumes.data(), Volumes.size() * sizeof(GPUFoliageVolumeCompact));
 	}
 
 	struct FoliageGenerateShader
@@ -717,32 +716,26 @@ namespace Columbus
 		}
 	};
 
-	struct FoliageFinalizeConstants
-	{
-		u32 DrawCount;
-		u32 _Pad;
-		u64 Prototypes;
-	};
-
-	FoliageFrameRG RenderFoliage(RenderGraph& Graph, const RenderView& View)
+	FoliageFrameRG PlaceFoliage(RenderGraph& Graph)
 	{
 		const GPUFoliageFrame& Frame = Graph.Scene->FoliageFrame;
 		FoliageFrameRG Result;
-		if (Frame.Draws.empty())
+		if (Frame.Dispatches.empty())
 			return Result;
 
 		RENDER_GRAPH_SCOPED_MARKER(Graph, "Foliage");
 
-		const RenderGraphBufferRef Counters = Graph.CreateBuffer(BufferDesc(GPUScene::MaxFoliageLayers * sizeof(u32), BufferType::UAV), "FoliageCounters");
-		Result.Args      = Graph.CreateBuffer(BufferDesc(Frame.Draws.size() * 20, BufferType::IndirectArgs), "FoliageArgs");
+		const RenderGraphBufferRef Counters = Graph.CreateBuffer(BufferDesc(16, BufferType::UAV), "FoliageCount");
+		Result.Count     = Counters;
+		Result.Args      = Graph.CreateBuffer(BufferDesc(16, BufferType::IndirectArgs), "FoliageArgs");
 		Result.Instances = Graph.RegisterExternalBuffer(Graph.Scene->FoliageInstancesBuffer, "FoliageInstances");
 
 		{
 			RenderPassDependencies Dependencies(Graph.Allocator);
 			Dependencies.WriteBuffer(Counters, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-			Graph.AddPass("FoliageClearCounters", RenderGraphPassType::Compute, {}, Dependencies, [Counters](RenderGraphContext& Context)
+			Graph.AddPass("FoliageClearCount", RenderGraphPassType::Compute, {}, Dependencies, [Counters](RenderGraphContext& Context)
 			{
-				Context.CommandBuffer->MemsetBuffer(Context.GetRenderGraphBuffer(Counters).get(), 0, GPUScene::MaxFoliageLayers * sizeof(u32), 0);
+				Context.CommandBuffer->MemsetBuffer(Context.GetRenderGraphBuffer(Counters).get(), 0, 16, 0);
 			});
 		}
 
@@ -762,7 +755,7 @@ namespace Columbus
 				Context.CommandBuffer->BindComputePipeline(Pipeline);
 				Context.BindComputeParameters<FoliageGenerateShader>(Pipeline, Params);
 
-				// the layers write their own slices and counters
+				// all layers append to the one instance list
 				for (const GPUFoliageGenerateConstants& Constants : Dispatches)
 				{
 					const u64 Groups = ((u64)Constants.CellCount[0] * Constants.CellCount[1] + 63) / 64;
@@ -780,15 +773,14 @@ namespace Columbus
 			RenderPassDependencies Dependencies(Graph.Allocator);
 			Dependencies.Bind<FoliageGenerateShader>(Params);
 
-			const FoliageFinalizeConstants Constants{ (u32)Frame.Draws.size(), 0, Graph.Scene->FoliagePrototypesBuffer->GetDeviceAddress() };
-			Graph.AddPass("FoliageFinalize", RenderGraphPassType::Compute, {}, Dependencies, [Params, Constants](RenderGraphContext& Context)
+			Graph.AddPass("FoliageFinalize", RenderGraphPassType::Compute, {}, Dependencies, [Params, InstanceCapacity = Frame.InstanceCapacity](RenderGraphContext& Context)
 			{
 				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterFoliageFinalize, Context);
 				ComputePipeline* Pipeline = GetComputePipeline<FoliageGenerateShader>(Context, { 1 });
 				Context.CommandBuffer->BindComputePipeline(Pipeline);
 				Context.BindComputeParameters<FoliageGenerateShader>(Pipeline, Params);
-				Context.CommandBuffer->PushConstantsCompute(Pipeline, ShaderType::Compute, 0, sizeof(Constants), &Constants);
-				Context.CommandBuffer->Dispatch((Constants.DrawCount + 63) / 64, 1, 1);
+				Context.CommandBuffer->PushConstantsCompute(Pipeline, ShaderType::Compute, 0, sizeof(InstanceCapacity), &InstanceCapacity);
+				Context.CommandBuffer->Dispatch(1, 1, 1);
 			});
 		}
 

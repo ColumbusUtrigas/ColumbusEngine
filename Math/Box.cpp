@@ -26,7 +26,7 @@ namespace Columbus
 		return Box(Center - TransformedExtent, Center + TransformedExtent);
 	}
 
-	Box Box::CalcDeformedBox(std::span<const Box> MorphBounds, std::span<const float> MorphWeights, std::span<const Matrix> SkinMatrices) const
+	Box Box::CalcDeformedBox(std::span<const Box> MorphBounds, std::span<const float> MorphWeights, std::span<const Matrix> SkinMatrices, std::span<const Box> BoneBounds) const
 	{
 		if (!IsValid())
 		{
@@ -58,6 +58,28 @@ namespace Columbus
 			const Vector3 MaxDelta = MorphBounds[i].Max * Weight;
 			Bounds.Min += Vector3::Min(MinDelta, MaxDelta);
 			Bounds.Max += Vector3::Max(MinDelta, MaxDelta);
+		}
+
+		if (!SkinMatrices.empty() && !BoneBounds.empty())
+		{
+			// A vertex is a normalized positive blend of its bones' transforms, which each keep it
+			// inside the transformed bounds of what that bone moves.
+			const Vector3 MorphMin = Bounds.Min - Min;
+			const Vector3 MorphMax = Bounds.Max - Max;
+			Box Result(Vector3(FLT_MAX), Vector3(-FLT_MAX));
+			for (size_t i = 0; i < BoneBounds.size(); i++)
+			{
+				if (!BoneBounds[i].IsValid())
+					continue;
+				Box Part(BoneBounds[i].Min + MorphMin, BoneBounds[i].Max + MorphMax);
+				if (i > 0 && i - 1 < SkinMatrices.size())
+					Part = Part.CalcTransformedBox(SkinMatrices[i - 1]);
+				if (!Part.IsValid())
+					return Part;
+				Result.Min = Vector3::Min(Result.Min, Part.Min);
+				Result.Max = Vector3::Max(Result.Max, Part.Max);
+			}
+			return Result;
 		}
 
 		// Every normalized positive blend lies inside the union of the transformed

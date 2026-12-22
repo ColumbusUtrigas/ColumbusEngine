@@ -13,7 +13,7 @@
 
 #define VISBUFFER_EMPTY 0u // as in VisibilityBuffer.hlsli
 
-[[vk::binding(0, 2)]] Texture2D<uint2> VisBuffer;
+[[vk::binding(0, 2)]] Texture2D<uint> VisBuffer;
 #if USE_TILED_LIGHTS
 [[vk::binding(1, 2)]] StructuredBuffer<uint> LightTiles;
 #endif
@@ -37,14 +37,14 @@ uint PixelFeatures(uint2 Pixel, uint2 RenderSize)
 		return 0;
 	}
 
-	const uint2 Ids = VisBuffer[Pixel];
-	if (Ids.x == VISBUFFER_EMPTY)
+	const uint Id = VisBuffer[Pixel];
+	if (Id == VISBUFFER_EMPTY)
 	{
 		return 0;
 	}
 
 	uint Features = TILE_GEOMETRY;
-	const int MaterialId = GPUScene::LoadVisBufferMaterialId(Ids);
+	const int MaterialId = GPUScene::LoadVisBufferMaterialId(Id);
 	if (MaterialId >= 0)
 	{
 		const int Flags = GPUScene::GPUSceneMaterials[MaterialId].Flags;

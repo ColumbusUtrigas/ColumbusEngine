@@ -28,7 +28,9 @@ namespace Columbus
 		Box CalcTransformedBox(const Matrix& Transformation) const;
 
 		// Signed morph deltas followed by normalized skinning influences; retains the unweighted fallback.
-		Box CalcDeformedBox(std::span<const Box> MorphBounds, std::span<const float> MorphWeights, std::span<const Matrix> SkinMatrices) const;
+		// Bounds of a mesh with these rest bounds once morphed and skinned. BoneBounds tightens it:
+		// [0] the rest bounds of vertices no bone moves, [1 + b] of those bone b moves (invalid: none).
+		Box CalcDeformedBox(std::span<const Box> MorphBounds, std::span<const float> MorphWeights, std::span<const Matrix> SkinMatrices, std::span<const Box> BoneBounds = {}) const;
 
 		Box operator+(const Vector3& Other) const
 		{

@@ -85,6 +85,12 @@ namespace Columbus
 
 	bool GenerateLightmapUVs(Mesh2& Mesh, std::string* OutError)
 	{
+		// built from the UVs too: rebuilt with the runtime resources
+		for (MeshPrimitive& Primitive : Mesh.Primitives)
+			Primitive.Clusters = {};
+		Mesh.Collision = {};
+		Mesh.CollisionTriMesh.reset();
+
 		const auto Fail = [OutError](const std::string& Message)
 		{
 			if (OutError != nullptr)

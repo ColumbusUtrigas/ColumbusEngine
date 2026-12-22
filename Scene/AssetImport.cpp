@@ -1607,6 +1607,7 @@ namespace Columbus::Assets
 				".cas",
 				UsedOutputPaths);
 
+			CookMeshAsset(*MeshAsset);
 			if (!SaveImportedBinaryAsset(*MeshAsset, MeshPath))
 			{
 				Log::Error("[ImportLevel] Failed to save mesh asset %s", MeshPath.string().c_str());

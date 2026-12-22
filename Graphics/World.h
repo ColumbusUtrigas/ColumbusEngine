@@ -390,7 +390,7 @@ namespace Columbus
 		std::vector<Matrix> SkinMatrices;
 		std::vector<float> MorphWeights;
 
-		Rigidbody* EditorRigidbody; // used for picking objects
+		Rigidbody* EditorRigidbody = nullptr; // used for picking objects
 
 		// Runtime lightmap placement from a layout or baked data (not serialised); reapplied
 		// whenever the GPU instance is recreated.
@@ -413,6 +413,10 @@ namespace Columbus
 		// Overrides the mesh's CastShadows: into raster shadow maps and onto ray traced shadow rays.
 		// Screen space contact shadows and lightmap bakes ignore it; the mesh stays visible to other rays.
 		EShadowCastingOverride ShadowCasting = EShadowCastingOverride::UseMesh;
+
+		// Off: only the shadow it casts is seen, raster and ray traced; the camera, reflections and
+		// bounced light don't see the mesh. For shadow proxies.
+		bool VisibleInMainView = true;
 
 		// The decal layers it receives, none for no decals (characters, vehicles: their own layer)
 		HDecalLayers ReceiveDecals;

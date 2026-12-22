@@ -29,4 +29,9 @@ namespace Columbus
 
 	void DrawTypesWorkspace();
 
+	///////////////////////////////////////////////////////////////////////////////////////////////////
+	// Project settings (Tools menu). Edits are saved to the project file right away
+
+	void DrawProjectSettingsWindow(EngineWorld& World, bool* bOpen);
+
 }

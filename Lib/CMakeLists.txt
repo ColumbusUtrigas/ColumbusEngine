@@ -5,6 +5,7 @@
 # - imgui
 # - implot
 # - xatlas
+# - meshoptimizer
 # - nfd
 # - bullet
 # - sqlite3
@@ -65,6 +66,11 @@ set_target_properties(implot PROPERTIES FOLDER "Lib")
 file(GLOB XATLAS_SRC xatlas/xatlas.h xatlas/xatlas.cpp)
 add_library(xatlas STATIC ${XATLAS_SRC})
 set_target_properties(xatlas PROPERTIES FOLDER "Lib")
+
+########## MESHOPTIMIZER ##########
+file(GLOB MESHOPTIMIZER_SRC meshoptimizer/*.h meshoptimizer/*.cpp)
+add_library(meshoptimizer STATIC ${MESHOPTIMIZER_SRC})
+set_target_properties(meshoptimizer PROPERTIES FOLDER "Lib")
 
 ########## NFD ##########
 if(LINUX)

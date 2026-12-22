@@ -24,7 +24,9 @@
 
 #include <vulkan/vulkan.h>
 #include <vector>
+#include <deque>
 #include <unordered_map>
+#include <unordered_set>
 #include <atomic>
 #include <cassert>
 #include <memory>
@@ -41,6 +43,7 @@ namespace Columbus
 
 	class DeviceVulkan;
 	class GPUResources;
+	class BLASSystem;
 	class StreamingSystem;
 	class ShaderCache;
 	struct ShaderHotReload;
@@ -135,49 +138,136 @@ namespace Columbus
 		void BeginFrame();
 	};
 
-	// a general system to upload data from Host to Device
-	struct HUploadBufferRing
+	// design idea:
+	// Everything that goes from the CPU to the GPU's own memory goes through here, and BLAS builds
+	// with it: DeviceVulkan::Uploads. Frame data, loaded meshes and textures, streamed mips.
+	//
+	// Data is copied to staging memory at once, so the caller's can go, and the GPU's part is
+	// recorded into the open batch. The batch is submitted when it has a chunk's worth of data or
+	// when something else is submitted, whichever is first; nothing waits for it.
+	//
+	// The rules:
+	// - Whatever is submitted after an upload sees it: DeviceVulkan::Submit submits the open batch
+	//   first. Frames submitted before it are done reading before it writes.
+	// - Uploads to one buffer happen in order. BLASes are built at the end of their batch, after
+	//   its copies, many at a time from shared scratch memory.
+	// - Destroying a resource a batch still works on waits for that batch (WaitFor, called by the
+	//   device's Destroy functions), so a caller may destroy what it has just uploaded.
+	//
+	// Staging memory comes in chunks, used again once the batches that read them are done. Two are
+	// kept, enough for frame data; loading adds more, up to a limit, and they go when idle.
+	//
+	// Users decide what to upload and how much per frame: StreamingSystem and BLASSystem have budgets.
+	// Main thread only.
+	class HUploadQueue
 	{
-		struct UploadEntry
+	public:
+		struct HStaging
 		{
-			Buffer* Dst;
-
-			u32 HostOffset;
-			u32 DstOffset;
-			u32 Size;
+			Buffer* Memory  = nullptr;
+			u64     Offset  = 0;
+			u64     Address = 0; // device address, readable by BLAS builds
+			u8*     Mapped  = nullptr;
 		};
 
-		static constexpr u32 DefaultUploadSize = 16 * 1024 * 1024; // 16MB
-		static constexpr u32 DefaultGrowthFactor = 2;
+		void  UploadBuffer(Buffer* Dst, u64 DstOffset, const void* Data, u64 Size);
+		void* MapBuffer(Buffer* Dst, u64 DstOffset, u64 Size); // the same, to be written before any other call that uploads or submits
 
-	public:
+		// For other uploads: staging memory for the open batch (any alignment, not just powers of
+		// two), then record what reads it into GetCommandBuffer. In this order: Stage can submit.
+		HStaging             Stage(u64 Size, u64 Alignment);
+		CommandBufferVulkan* GetCommandBuffer();
+		// A Vulkan object the open batch works on: see WaitFor
+		template <typename Handle> void Use(Handle Object) { Open().Objects.insert((u64)Object); }
 
-		// schedule upload of the data into device-local Buf
-		void UploadBuffer(const void* Data, u32 Size, u32 DstOffset, Buffer* Buf);
+		// Builds it at the end of the open batch, where its inputs must be uploaded or staged by then.
+		// The info's geometry pointer and scratch memory are filled in by the queue. Built with
+		// ALLOW_COMPACTION, the structure's _CompactedSize is set once the GPU has built it.
+		void BuildBLAS(AccelerationStructureVulkan* Structure, const VkAccelerationStructureBuildGeometryInfoKHR& Info, const VkAccelerationStructureGeometryKHR& Geometry, u32 Primitives, u64 ScratchSize);
 
-		// schedule upload but fill the data manually
-		void* UploadBufferMap(u32 Size, u32 DstOffset, Buffer* Buf);
-
-		void FlushUploads();
+		void Flush();    // submits the open batch
+		void WaitIdle(); // and waits for all of them
+		u64  GetOpenBatch() { return Open().Id; }
+		void Wait(u64 Batch);
+		// Until no batch works on the object
+		template <typename Handle> void WaitFor(Handle Object) { WaitForObject((u64)Object); }
 
 	private:
 		friend class DeviceVulkan;
-		void BeginFrame();
 
-		void Init();
-		void Realloc(int BufNum, u32 NewSize);
-		void Shutdown();
+		static constexpr u64 ChunkSize  = 16ull << 20; // a larger upload gets a chunk of its size
+		static constexpr u64 MaxStaging = 64ull << 20; // then loading waits for the GPU
+		static constexpr u64 MinScratch = 16ull << 20;
+		static constexpr int KeptChunks = 2;
+		static constexpr u64 IdleFrames = 120; // until memory a burst needed is freed
 
-	private:
-		int CurrentFrame = 0;
-		DeviceVulkan* Device;
+		struct HChunk
+		{
+			Buffer* Staging   = nullptr;
+			u8*     Mapped    = nullptr;
+			u64     Address   = 0;
+			u64     Size      = 0;
+			u64     Used      = 0;
+			u64     LastBatch = 0; // that reads it
+			u64     LastFrame = 0;
+		};
 
-		u32                      UploadOffsets   [MaxFramesInFlight]{ 0 };
-		CommandBufferVulkan*     CommandBufs     [MaxFramesInFlight]{ nullptr };
-		Buffer*                  UploadBuffers   [MaxFramesInFlight]{ nullptr };
-		u8*                      MappedBuffers   [MaxFramesInFlight]{ nullptr };
-		std::vector<UploadEntry> ScheduledUploads[MaxFramesInFlight];
-		SPtr<FenceVulkan>        UploadFences    [MaxFramesInFlight];
+		struct HBuild
+		{
+			AccelerationStructureVulkan* Structure;
+			VkAccelerationStructureBuildGeometryInfoKHR Info;
+			VkAccelerationStructureGeometryKHR          Geometry;
+			u32 Primitives;
+			u64 ScratchSize;
+		};
+
+		struct HBatch
+		{
+			u64                     Id = 0;
+			CommandBufferVulkan*    CommandBuffer = nullptr;
+			SPtr<FenceVulkan>       Fence;
+			u64                     Staged = 0;
+			std::unordered_set<u64> Objects;
+			std::unordered_map<VkBuffer, std::pair<u64, u64>> Written; // from first to last byte
+			std::vector<HBuild>     Builds;
+			std::vector<AccelerationStructureVulkan*> Compactable; // a query each
+			VkQueryPool             Queries       = VK_NULL_HANDLE;
+			u32                     QueryCapacity = 0;
+		};
+
+		static u64 AlignUp(u64 Value, u64 Alignment) { return (Value + Alignment - 1) / Alignment * Alignment; }
+
+		void    Init(DeviceVulkan* InDevice);
+		void    Shutdown();
+		void    BeginFrame();
+		HBatch& Open();
+		void    Poll();
+		void    Reclaim();
+		void    WaitForObject(u64 Object);
+		HChunk& CreateChunk(u64 Size);
+		void    DestroyChunk(size_t Index);
+		HChunk& FindChunk(u64 Size, u64 Alignment);
+		void    Barrier(VkPipelineStageFlags SrcStages, VkAccessFlags SrcAccess, VkPipelineStageFlags DstStages, VkAccessFlags DstAccess);
+		void    RecordBuilds(HBatch& Batch);
+
+		DeviceVulkan* Device = nullptr;
+
+		// batches are numbered from 1 in the order they are submitted
+		std::unique_ptr<HBatch>              Current; // the open one
+		std::deque<std::unique_ptr<HBatch>>  InFlight;
+		std::vector<std::unique_ptr<HBatch>> FreeBatches;
+		u64 Submitted = 0;
+		u64 Completed = 0;
+
+		std::vector<std::unique_ptr<HChunk>> Chunks;
+		u64 StagingSize = 0;
+
+		Buffer* Scratch      = nullptr;
+		u64     ScratchBatch = 0;
+		u64     ScratchFrame = 0;
+
+		u64 Frame = 0;
+		u64 FrameBatches[MaxFramesInFlight]{}; // the last one submitted at each frame's start
 	};
 
 	struct DeviceDefaultTextures
@@ -197,6 +287,7 @@ namespace Columbus
 
 		VkPhysicalDeviceVulkan12Properties _Vulkan12Properties;
 		VkPhysicalDeviceVulkan12Features _Vulkan12Features;
+		VkPhysicalDeviceIndexTypeUint8FeaturesKHR _IndexTypeUint8Features;
 		VkPhysicalDeviceVulkan11Features _Vulkan11Features{};
 
 		VkPhysicalDeviceAccelerationStructurePropertiesKHR _AccelerationStructureProperties;
@@ -204,6 +295,8 @@ namespace Columbus
 		// Textures and materials shared by every scene and renderer on this device, see
 		// Graphics/GPUResources.h. Created with the device by InstanceVulkan::CreateDevice.
 		GPUResources* Resources = nullptr;
+		// Builds and owns the bottom level acceleration structures, see Graphics/BLASSystem.h.
+		BLASSystem* BLASes = nullptr;
 		// Streams resources (texture mips) in and out within budgets; see StreamingSystem.
 		StreamingSystem* Streaming = nullptr;
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR _AccelerationStructureFeatures;
@@ -227,7 +320,7 @@ namespace Columbus
 		VulkanFunctions VkFunctions;
 
 		DeviceDefaultTextures DefaultTextures;
-		HUploadBufferRing UploadRing;
+		HUploadQueue Uploads;
 
 		GPUProfilerVulkan _Profiler;
 		CBufferPoolVulkan _CBufPool;
@@ -340,7 +433,10 @@ namespace Columbus
 		void                   DestroyAccelerationStructure(AccelerationStructure* AS);
 		// Destroys AS once no frame in flight can still use it: for scene geometry removed at runtime
 		void                   DestroyAccelerationStructureDeferred(AccelerationStructure* AS);
-		void                   UpdateAccelerationStructureBuffer(AccelerationStructure* AS, CommandBufferVulkan* CmdBuf, u32 NumPrimitives);
+		void                   UpdateAccelerationStructureBuffer(AccelerationStructure* AS, u32 NumPrimitives); // uploads the instances
+		// A copy of a built BLAS in the memory it needs, or nullptr while that isn't known (or saves nothing).
+		// Takes its place in what is submitted next; the caller destroys the old one, deferred.
+		AccelerationStructure* CompactAccelerationStructure(AccelerationStructure* AS);
 
 		void SetDebugName(const CommandBufferVulkan* CmdBuf, const char* Name);
 		void SetDebugName(const ComputePipeline* Pipeline, const char* Name);

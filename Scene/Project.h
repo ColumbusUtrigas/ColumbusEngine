@@ -54,6 +54,13 @@ namespace Columbus
 			u32   MaxSoundsPerFrame = 32;
 		} AudioOcclusion;
 
+		// Rendering: GeometryPoolMB is the fixed size of the mesh geometry pool (GPUResources),
+		// made when the first mesh loads; a change applies after a restart
+		struct HRenderingSettings
+		{
+			u32 GeometryPoolMB = 1024;
+		} Rendering;
+
 	public:
 		EngineWorld* World = nullptr;
 

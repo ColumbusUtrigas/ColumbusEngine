@@ -352,8 +352,27 @@ namespace Columbus
 		return Mesh;
 	}
 
+	bool CookMeshAsset(Mesh2& Mesh)
+	{
+		PostProcessMeshAsset(Mesh);
+
+		bool bCooked = false;
+		for (MeshPrimitive& Primitive : Mesh.Primitives)
+		{
+			if (!Primitive.CPU.Vertices.empty() && !Primitive.CPU.Indices.empty() && !Primitive.Clusters.IsCurrentFor(Primitive.CPU))
+			{
+				BuildMeshClusters(Primitive, Mesh.ImportSettings);
+				bCooked = true;
+			}
+		}
+
+		return Physics::CookMeshCollision(Mesh) || bCooked;
+	}
+
 	bool SaveMeshAssetToFile(const Mesh2& Mesh, const char* Path)
 	{
+		CookMeshAsset(const_cast<Mesh2&>(Mesh));
+
 		DataStream Stream = DataStream::CreateFromFile(Path, "wb");
 		if (!Stream.IsValid())
 			return false;

@@ -800,6 +800,9 @@ namespace Columbus
 						Editor.bShowStats = !Editor.bShowStats;
 					if (Editor::MenuItem(nullptr, "Render Graph", nullptr, Editor.bShowRenderGraphViz))
 						Editor.bShowRenderGraphViz = !Editor.bShowRenderGraphViz;
+					ImGui::Separator();
+					if (Editor::MenuItem(nullptr, "Project Settings", nullptr, Editor.bShowProjectSettings))
+						Editor.bShowProjectSettings = !Editor.bShowProjectSettings;
 					ImGui::EndMenu();
 				}
 				if (ImGui::BeginMenu("Help"))
@@ -1472,6 +1475,10 @@ namespace Columbus
 					GetInput().DrawDebugWindow();
 					if (Editor.bShowRenderGraphViz)
 						ShowRenderGraphVisualiser(renderGraph, &Editor.bShowRenderGraphViz);
+
+					if (Editor.bShowProjectSettings)
+						DrawProjectSettingsWindow(World, &Editor.bShowProjectSettings);
+
 					EditorUI::DrawKeyboardShortcutsWindow(Editor);
 					DrawUnsavedChangesPrompt(Editor, World);
 					Editor::TickAllModalWindows();

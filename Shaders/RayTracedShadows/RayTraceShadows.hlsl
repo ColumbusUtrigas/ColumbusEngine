@@ -34,10 +34,10 @@ struct Payload
 #if FUSED
 // Capacity matches RTShadowMaskDescriptorCount and deferred lighting.
 [[vk::binding(3, SET)]] StructuredBuffer<uint> LightTiles;
-[[vk::binding(4, SET)]] Texture2D<uint2> VisBuffer; // for the material: transmissive pixels see lights behind them
+[[vk::binding(4, SET)]] Texture2D<uint> VisBuffer; // for the material: transmissive pixels see lights behind them
 [[vk::binding(5, SET)]] [[vk::image_format("r8")]] RWTexture2D<float> OutputShadows[1000];
 #else
-[[vk::binding(3, SET)]] Texture2D<uint2> VisBuffer;
+[[vk::binding(3, SET)]] Texture2D<uint> VisBuffer;
 [[vk::binding(4, SET)]] [[vk::image_format("r8")]] RWTexture2D<float> OutputShadows[1];
 #endif
 
@@ -178,13 +178,13 @@ struct ShadowPixel
 
 bool IsTransmissivePixel(uint2 Pixel)
 {
-	const uint2 Ids = VisBuffer[Pixel];
-	if (Ids.x == 0) // VISBUFFER_EMPTY
+	const uint Id = VisBuffer[Pixel];
+	if (Id == 0) // VISBUFFER_EMPTY
 	{
 		return false;
 	}
 
-	const int MaterialId = GPUScene::LoadVisBufferMaterialId(Ids);
+	const int MaterialId = GPUScene::LoadVisBufferMaterialId(Id);
 	return MaterialId >= 0 && (GPUScene::GPUSceneMaterials[MaterialId].Flags & GPUMATERIAL_FLAG_TRANSMISSION) != 0;
 }
 

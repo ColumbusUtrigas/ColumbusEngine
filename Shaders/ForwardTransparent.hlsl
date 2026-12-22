@@ -29,12 +29,13 @@ struct VS_TO_PS
     nointerpolation uint MaterialId : COLOR0;
 };
 
-VS_TO_PS VSMain(uint VertexId : SV_VertexID)
+// Drawn by GPUResources::DrawMesh: the instance is the cluster id
+VS_TO_PS VSMain(uint VertexId : SV_VertexID, uint ClusterId : SV_InstanceID)
 {
     VS_TO_PS Out;
 
     GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[Parameters.ObjectId];
-    GPUScene::Vertex Vertex = GPUScene::FetchVertexByIndex(Parameters.ObjectId, VertexId); // indexed draw
+    GPUScene::Vertex Vertex = GPUScene::FetchClusterVertex(GPUScene::LoadClusterVertexSource(Mesh, ClusterId), VertexId);
 
     float3x3 NormalMatrix = (float3x3) 0;
     NormalMatrix[0] = Mesh.NormalMatrix[0].xyz;

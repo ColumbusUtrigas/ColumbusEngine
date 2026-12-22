@@ -172,9 +172,9 @@ namespace Columbus
 		vkCmdBindVertexBuffers(_CmdBuf, first, count, bufs, offsets);
 	}
 
-	void CommandBufferVulkan::BindIndexBuffer(const Buffer* buffer, const VkDeviceSize offset)
+	void CommandBufferVulkan::BindIndexBuffer(const Buffer* buffer, const VkDeviceSize offset, VkIndexType Type)
 	{
-		vkCmdBindIndexBuffer(_CmdBuf, static_cast<const BufferVulkan*>(buffer)->_Buffer, offset, VK_INDEX_TYPE_UINT32);
+		vkCmdBindIndexBuffer(_CmdBuf, static_cast<const BufferVulkan*>(buffer)->_Buffer, offset, Type);
 	}
 
 	void CommandBufferVulkan::SetViewport(float X, float Y, float Width, float Height, float MinDepth, float MaxDepth)
@@ -220,6 +220,14 @@ namespace Columbus
 	{
 		COLUMBUS_ASSERT(Args != nullptr && Args->GetDesc().BindFlags == BufferType::IndirectArgs && Offset % 4 == 0);
 		vkCmdDrawIndexedIndirect(_CmdBuf, static_cast<const BufferVulkan*>(Args)->_Buffer, Offset, DrawCount, Stride);
+	}
+
+	void CommandBufferVulkan::DrawIndexedIndirectCount(const Buffer* Args, u64 Offset, const Buffer* Count, u64 CountOffset, u32 MaxDrawCount, u32 Stride)
+	{
+		COLUMBUS_ASSERT(Args != nullptr && Args->GetDesc().BindFlags == BufferType::IndirectArgs && Offset % 4 == 0);
+		COLUMBUS_ASSERT(Count != nullptr && Count->GetDesc().BindFlags == BufferType::IndirectArgs && CountOffset % 4 == 0);
+		vkCmdDrawIndexedIndirectCount(_CmdBuf, static_cast<const BufferVulkan*>(Args)->_Buffer, Offset,
+			static_cast<const BufferVulkan*>(Count)->_Buffer, CountOffset, MaxDrawCount, Stride);
 	}
 
 	void CommandBufferVulkan::TraceRays(const RayTracingPipeline* pipeline, uint32_t x, uint32_t y, uint32_t depth)

@@ -1,7 +1,8 @@
 #pragma once
 
-// Visibility buffer: the only geometry pass. One RG32UInt texel per pixel, x = mesh instance + 1
-// (0 where nothing was drawn), y = triangle index. Every later pass that needs the surface
+// Visibility buffer: the only geometry pass. One R32UInt texel per pixel, 1 + (visible cluster
+// slot << 7 | cluster triangle), see MeshClusters.hlsli; 0 where nothing was drawn. Meshes and
+// procedural foliage alike. Every later pass that needs the surface
 // rebuilds it here: the triangle's corners are fetched and intersected with the pixel (Burns and
 // Hunt 2013, Schied and Dachsbacher 2015), so interpolants and texture gradients are exact.
 //
@@ -13,15 +14,9 @@
 
 #define VISBUFFER_EMPTY 0u
 
-uint2 EncodeVisBuffer(uint ObjectId, uint Triangle)
+uint EncodeVisBuffer(uint ClusterSlot, uint Triangle)
 {
-    return uint2(ObjectId + 1u, Triangle);
-}
-
-// Procedural foliage, see VISBUFFER_FOLIAGE_BIT
-uint2 EncodeVisBufferFoliage(uint Instance, uint Prototype, uint Triangle)
-{
-    return uint2(VISBUFFER_FOLIAGE_BIT | Instance, (Prototype << VISBUFFER_FOLIAGE_TRIANGLE_BITS) | Triangle);
+    return 1u + ((ClusterSlot << CLUSTER_SLOT_SHIFT) | Triangle);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
@@ -144,10 +139,10 @@ struct VisBufferSurface
     float3 LightmapTint;
 };
 
-VisBufferSurface LoadVisBufferSurface(uint2 Ids, uint2 Pixel, float2 ViewSize)
+VisBufferSurface LoadVisBufferSurface(uint Id, uint2 Pixel, float2 ViewSize)
 {
-    uint Triangle;
-    const GPUSceneMeshCompact Mesh = GPUScene::LoadVisBufferMesh(Ids, Triangle);
+    MeshTriangle Triangle;
+    const GPUSceneMeshCompact Mesh = GPUScene::LoadVisBufferMesh(Id, Triangle);
     const GPUViewCamera CameraCur  = GPUScene::GPUSceneScene[0].CameraCur;
     const GPUViewCamera CameraPrev = GPUScene::GPUSceneScene[0].CameraPrev;
 
@@ -169,7 +164,7 @@ VisBufferSurface LoadVisBufferSurface(uint2 Ids, uint2 Pixel, float2 ViewSize)
     [unroll]
     for (uint Corner = 0; Corner < 3; Corner++)
     {
-        const GPUScene::Vertex Vertex = GPUScene::FetchVertexFromMesh(Mesh, Triangle * 3 + Corner);
+        const GPUScene::Vertex Vertex = GPUScene::FetchVertex(Triangle, Corner);
 
         const float4 Position     = mul(Mesh.Transform, float4(Vertex.Position, 1));
         const float4 PositionPrev = mul(Mesh.PrevTransform, float4(Vertex.PrevPosition, 1));
@@ -308,4 +303,34 @@ float3 VisBufferLightmapDensity(VisBufferSurface Surface)
 
     const uint2 Texel = uint2(max(Surface.LightmapUV * Surface.LightmapAtlasSize, 0));
     return Surface.LightmapTint * (((Texel.x + Texel.y) & 1u) != 0 ? 1.0 : 0.55);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////
+// Geometry debug views
+
+// Flat colours that still show the shape: lit from the camera
+float3 ShadeDebugColour(float3 Colour, float3 Normal, float3 View)
+{
+    return Colour * (0.35 + 0.65 * abs(dot(Normal, View)));
+}
+
+// LOD drawn: green 0, through yellow and orange to red 3, magenta, blue, cyan, white 7. The mesh
+// editor's LOD table uses the same colours (GetMeshLODDebugColour).
+float3 VisBufferLODColour(uint Id)
+{
+    static const float3 Colours[MESH_MAX_LODS] = {
+        float3(0.10, 0.70, 0.15), float3(0.80, 0.80, 0.08), float3(0.95, 0.42, 0.05), float3(0.90, 0.18, 0.18),
+        float3(0.80, 0.10, 0.80), float3(0.25, 0.40, 1.00), float3(0.05, 0.75, 0.85), float3(0.90, 0.90, 0.90),
+    };
+    return Colours[GPUScene::LoadVisBufferCluster(Id).y >> MESH_CLUSTER_LOD_SHIFT];
+}
+
+// A colour per cluster, slightly different per triangle
+float3 VisBufferClusterColour(uint Id)
+{
+    const uint2 Record   = GPUScene::LoadVisBufferCluster(Id);
+    const uint  Hash     = Random::Hash(Record.x * 7919u ^ Random::Hash(Record.y + 1u));
+    const uint  Triangle = Random::Hash((Id - 1u) & CLUSTER_TRIANGLE_MASK) & 255u;
+    const float3 Colour  = 0.08 + 0.92 * float3(Hash & 255u, (Hash >> 8) & 255u, (Hash >> 16) & 255u) / 255.0;
+    return Colour * (0.8 + 0.2 * Triangle / 255.0);
 }

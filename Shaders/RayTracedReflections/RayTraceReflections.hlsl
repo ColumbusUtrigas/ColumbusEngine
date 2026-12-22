@@ -133,7 +133,7 @@ void RayGen()
 		Ray.TMax = MaxDistance;
 
 		TraceRay(AccelerationStructure, RAY_FLAG_FORCE_OPAQUE,
-			~0, 0, 0, 0, Ray, payload);
+			RT_INSTANCE_MASK_VISIBLE, 0, 0, 0, Ray, payload);
 	}
 
 	float3 ColourResult = float3(0,0,0);

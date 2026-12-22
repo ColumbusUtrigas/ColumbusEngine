@@ -46,7 +46,7 @@ namespace Columbus
 		void BindDescriptorSetsRayTracing(const RayTracingPipeline* pipeline, uint32 firstSet, uint32 setCount, const VkDescriptorSet* sets);
 
 		void BindVertexBuffers(uint32_t first, uint32_t count, const Buffer** buffers, const VkDeviceSize* offsets);
-		void BindIndexBuffer(const Buffer* buffer, const VkDeviceSize offset);
+		void BindIndexBuffer(const Buffer* buffer, const VkDeviceSize offset, VkIndexType Type = VK_INDEX_TYPE_UINT32);
 
 		void SetViewport(float X, float Y, float Width, float Height, float MinDepth, float MaxDepth);
 		void SetScissor(i32 X, i32 Y, u32 Width, u32 Height);
@@ -58,6 +58,8 @@ namespace Columbus
 		void DrawIndexed(uint32 indexCount, uint32 instanceCount, uint32 firstIndex, int32 vertexOffset, uint32 firstInstance);
 		// DrawCount VkDrawIndexedIndirectCommands, Stride bytes apart, from Offset in an IndirectArgs buffer
 		void DrawIndexedIndirect(const Buffer* Args, u64 Offset, u32 DrawCount, u32 Stride);
+		// Draws min(the u32 at CountOffset in Count, MaxDrawCount) commands from Args
+		void DrawIndexedIndirectCount(const Buffer* Args, u64 Offset, const Buffer* Count, u64 CountOffset, u32 MaxDrawCount, u32 Stride);
 		void TraceRays(const RayTracingPipeline* pipeline, uint32_t x, uint32_t y, uint32_t depth);
 
 		void BuildAccelerationStructure(AccelerationStructure* AS, u32 NumPrimitives, AccelerationStructureBuildMode Mode = AccelerationStructureBuildMode::Build);

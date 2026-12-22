@@ -34,9 +34,10 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
 
     GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[NonUniformResourceIndex(InstanceID())];
 
-    GPUScene::Vertex vert1 = GPUScene::FetchVertex(NonUniformResourceIndex(ObjectId), NonUniformResourceIndex(PrimitiveIndex() * 3 + 0));
-    GPUScene::Vertex vert2 = GPUScene::FetchVertex(NonUniformResourceIndex(ObjectId), NonUniformResourceIndex(PrimitiveIndex() * 3 + 1));
-    GPUScene::Vertex vert3 = GPUScene::FetchVertex(NonUniformResourceIndex(ObjectId), NonUniformResourceIndex(PrimitiveIndex() * 3 + 2));
+    const MeshTriangle Triangle = GPUScene::LoadHitTriangle(Mesh, PrimitiveIndex());
+    GPUScene::Vertex vert1 = GPUScene::FetchVertex(Triangle, 0);
+    GPUScene::Vertex vert2 = GPUScene::FetchVertex(Triangle, 1);
+    GPUScene::Vertex vert3 = GPUScene::FetchVertex(Triangle, 2);
 
     float2 uv = BaryLerp(vert1.UV, vert2.UV, vert3.UV, barycentrics);
     float3 position1 = mul(Mesh.Transform, float4(vert1.Position, 1)).xyz;

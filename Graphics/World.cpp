@@ -37,23 +37,6 @@ IMPLEMENT_CPU_PROFILING_COUNTER("Transforms Update", "SceneCPU", CpuCounter_Scen
 namespace Columbus
 {
 
-	Buffer* CreateMeshBuffer(SPtr<DeviceVulkan> device, size_t size, bool usedInAS, const void* data, bool indexBuffer = false);
-	struct HMeshMorphVertexDelta
-	{
-		Vector3 Position;
-		Vector3 Normal;
-		Vector3 Tangent;
-	};
-
-	static_assert(sizeof(HMeshMorphVertexDelta) == sizeof(Vector3) * 3);
-
-	static void DestroyMeshBuffer(SPtr<DeviceVulkan> device, Buffer* buf)
-	{
-		if (buf)
-			RemoveProfilingMemory(MemoryCounter_SceneMeshes, buf->GetSize());
-		device->DestroyBufferDeferred(buf);
-	}
-
 	// TODO: figure out a better way
 	static void EnforcePhysicsThingTypesLinkage()
 	{
@@ -1124,19 +1107,7 @@ namespace Columbus
 
 		for (MeshPrimitive& Primitive : MeshAsset->Primitives)
 		{
-			DestroyMeshBuffer(Device, Primitive.GPU.Vertices);
-			DestroyMeshBuffer(Device, Primitive.GPU.Indices);
-			DestroyMeshBuffer(Device, Primitive.GPU.UV1);
-			DestroyMeshBuffer(Device, Primitive.GPU.UV2);
-			DestroyMeshBuffer(Device, Primitive.GPU.Normals);
-			DestroyMeshBuffer(Device, Primitive.GPU.Tangents);
-			DestroyMeshBuffer(Device, Primitive.GPU.BoneIndices);
-			DestroyMeshBuffer(Device, Primitive.GPU.BoneWeights);
-			DestroyMeshBuffer(Device, Primitive.GPU.MorphDeltas);
-			if (Primitive.GPU.BLAS)
-				RemoveProfilingMemory(MemoryCounter_SceneBLAS, Primitive.GPU.BLAS->GetSize());
-			Device->DestroyAccelerationStructureDeferred(Primitive.GPU.BLAS); // frames in flight may still trace it
-			Primitive.GPU = {};
+			Device->Resources->RemoveMesh(Primitive.GPU);
 		}
 	}
 
@@ -1166,55 +1137,48 @@ namespace Columbus
 			if (CPUMesh.Tangents.size() != CPUMesh.Vertices.size())
 				CPUMesh.CalculateTangents();
 
-			GPUMesh.VertexCount = (u32)CPUMesh.Vertices.size();
-			GPUMesh.IndicesCount = (u32)CPUMesh.Indices.size();
+			// loaded assets keep theirs; new or changed geometry gets them here, and keeps them when saved
+			if (!Primitive.Clusters.IsCurrentFor(CPUMesh))
+				BuildMeshClusters(Primitive, MeshAsset->ImportSettings);
 
-			GPUMesh.Vertices = CreateMeshBuffer(Device, sizeof(Vector3) * CPUMesh.Vertices.size(), true, CPUMesh.Vertices.data());
-			GPUMesh.Normals = CreateMeshBuffer(Device, sizeof(Vector3) * CPUMesh.Normals.size(), true, CPUMesh.Normals.data());
-			GPUMesh.Tangents = CreateMeshBuffer(Device, sizeof(Vector4) * CPUMesh.Tangents.size(), true, CPUMesh.Tangents.data());
-			GPUMesh.UV1 = CreateMeshBuffer(Device, sizeof(Vector2) * CPUMesh.UV1.size(), true, CPUMesh.UV1.data());
-			GPUMesh.Indices = CreateMeshBuffer(Device, sizeof(u32) * CPUMesh.Indices.size(), true, CPUMesh.Indices.data(), true);
-
-			if (!CPUMesh.UV2.empty())
-				GPUMesh.UV2 = CreateMeshBuffer(Device, sizeof(Vector2) * CPUMesh.UV2.size(), true, CPUMesh.UV2.data());
-			if (!CPUMesh.BoneIndices.empty())
-				GPUMesh.BoneIndices = CreateMeshBuffer(Device, sizeof(iVector4) * CPUMesh.BoneIndices.size(), true, CPUMesh.BoneIndices.data());
-			if (!CPUMesh.BoneWeights.empty())
-				GPUMesh.BoneWeights = CreateMeshBuffer(Device, sizeof(Vector4) * CPUMesh.BoneWeights.size(), true, CPUMesh.BoneWeights.data());
-
-			if (!CPUMesh.MorphTargets.empty())
+			for (const MeshMorphTarget& Target : CPUMesh.MorphTargets)
 			{
-				std::vector<HMeshMorphVertexDelta> MorphDeltas;
-				MorphDeltas.reserve(CPUMesh.MorphTargets.size() * CPUMesh.Vertices.size());
-
-				for (const MeshMorphTarget& Target : CPUMesh.MorphTargets)
+				Box DeltaBounds; // Include zero for conservative inactive-vertex coverage.
+				for (const Vector3& Delta : Target.PositionDeltas)
 				{
-					Box DeltaBounds; // Include zero for conservative inactive-vertex coverage.
-					for (const Vector3& Delta : Target.PositionDeltas)
-					{
-						DeltaBounds.Min = Vector3::Min(DeltaBounds.Min, Delta);
-						DeltaBounds.Max = Vector3::Max(DeltaBounds.Max, Delta);
-					}
-					GPUMesh.MorphPositionBounds.push_back(DeltaBounds);
-
-					assert(Target.PositionDeltas.size() == CPUMesh.Vertices.size());
-					assert(Target.NormalDeltas.size() == CPUMesh.Vertices.size());
-					assert(Target.TangentDeltas.size() == CPUMesh.Vertices.size());
-
-					for (size_t VertexIndex = 0; VertexIndex < CPUMesh.Vertices.size(); VertexIndex++)
-					{
-						MorphDeltas.push_back(HMeshMorphVertexDelta{
-							.Position = Target.PositionDeltas[VertexIndex],
-							.Normal = Target.NormalDeltas[VertexIndex],
-							.Tangent = Target.TangentDeltas[VertexIndex],
-						});
-					}
+					DeltaBounds.Min = Vector3::Min(DeltaBounds.Min, Delta);
+					DeltaBounds.Max = Vector3::Max(DeltaBounds.Max, Delta);
 				}
+				GPUMesh.MorphPositionBounds.push_back(DeltaBounds);
+			}
 
-				if (!MorphDeltas.empty())
+			if (CPUMesh.BoneIndices.size() == CPUMesh.Vertices.size() && CPUMesh.BoneWeights.size() == CPUMesh.Vertices.size())
+			{
+				const Box Empty(Vector3(FLT_MAX), Vector3(-FLT_MAX));
+				GPUMesh.BoneBounds.assign(1, Empty);
+				auto Include = [&](size_t Index, const Vector3& Vertex)
 				{
-					GPUMesh.MorphTargetCount = (u32)(MorphDeltas.size() / CPUMesh.Vertices.size());
-					GPUMesh.MorphDeltas = CreateMeshBuffer(Device, sizeof(HMeshMorphVertexDelta) * MorphDeltas.size(), false, MorphDeltas.data());
+					if (Index >= GPUMesh.BoneBounds.size())
+						GPUMesh.BoneBounds.resize(Index + 1, Empty);
+					GPUMesh.BoneBounds[Index].Min = Vector3::Min(GPUMesh.BoneBounds[Index].Min, Vertex);
+					GPUMesh.BoneBounds[Index].Max = Vector3::Max(GPUMesh.BoneBounds[Index].Max, Vertex);
+				};
+				for (size_t VertexIndex = 0; VertexIndex < CPUMesh.Vertices.size(); VertexIndex++)
+				{
+					const iVector4& Bones   = CPUMesh.BoneIndices[VertexIndex];
+					const Vector4&  Weights = CPUMesh.BoneWeights[VertexIndex];
+					const Vector3&  Vertex  = CPUMesh.Vertices[VertexIndex];
+					bool bMoved = false;
+					for (const auto& [Bone, Weight] : { std::pair(Bones.X, Weights.X), std::pair(Bones.Y, Weights.Y), std::pair(Bones.Z, Weights.Z), std::pair(Bones.W, Weights.W) })
+					{
+						if (Weight > 0.0f && Bone >= 0)
+						{
+							Include(size_t(Bone) + 1, Vertex);
+							bMoved = true;
+						}
+					}
+					if (!bMoved)
+						Include(0, Vertex);
 				}
 			}
 
@@ -1245,23 +1209,10 @@ namespace Columbus
 			MeshAsset->BoundingBox.Max = Vector3::Max(MeshAsset->BoundingBox.Max, Primitive.BoundingBox.Max);
 			bHasAnyBounds = true;
 
-			if (MeshAsset->ImportSettings.BuildBLAS)
-			{
-				AccelerationStructureDesc BlasDesc;
-				BlasDesc.Type = AccelerationStructureType::BLAS;
-				BlasDesc.Vertices = GPUMesh.Vertices;
-				BlasDesc.Indices = GPUMesh.Indices;
-				BlasDesc.VerticesCount = GPUMesh.VertexCount;
-				BlasDesc.IndicesCount = GPUMesh.IndicesCount;
-				GPUMesh.BLAS = Device->CreateAccelerationStructure(BlasDesc);
-
-				if (GPUMesh.BLAS)
-				{
-					if (!AssetDebugName.empty())
-						Device->SetDebugName(GPUMesh.BLAS, (AssetDebugName + " BLAS").c_str());
-					AddProfilingMemory(MemoryCounter_SceneBLAS, GPUMesh.BLAS->GetSize());
-				}
-			}
+			GPUResources& Resources = *Device->Resources;
+			if (!Resources.HasGeometryPool())
+				Resources.CreateGeometryPool(u64(GCurrentProject ? GCurrentProject->Rendering.GeometryPoolMB : EngineProject::HRenderingSettings{}.GeometryPoolMB) << 20);
+			Resources.AddMesh(GPUMesh, Primitive, MeshAsset->ImportSettings, AssetDebugName);
 		}
 
 		if (!bHasAnyBounds)
@@ -1622,17 +1573,6 @@ namespace Columbus
 		SceneGPU = nullptr;
 	}
 
-	Buffer* CreateMeshBuffer(SPtr<DeviceVulkan> device, size_t size, bool usedInAS, const void* data, bool indexBuffer)
-	{
-		BufferDesc desc;
-		desc.BindFlags = BufferType::UAV;
-		desc.Size = size;
-		desc.UsedInAccelerationStructure = usedInAS;
-		desc.UsedAsIndexBuffer = indexBuffer;
-		Buffer* result = device->CreateBuffer(desc, data);
-		AddProfilingMemory(MemoryCounter_SceneMeshes, result->GetSize());
-		return result;
-	}
 }
 
 
@@ -2159,15 +2099,21 @@ namespace Columbus
 		Super::OnDestroy();
 	}
 
+	static void DestroyMeshBody(PhysicsWorld& Physics, Rigidbody*& Body)
+	{
+		if (Body == nullptr)
+			return;
+
+		btCollisionShape* Shape = Body->mRigidbody->getCollisionShape();
+		Physics.RemoveRigidbody(Body);
+		delete Body;
+		Physics::DestroyPhysicsShape(Shape);
+		Body = nullptr;
+	}
+
 	void AMeshInstance::CreatePhysicsState()
 	{
-		if (PhysicsBody)
-		{
-			World->Physics.RemoveRigidbody(PhysicsBody);
-			delete PhysicsBody;
-
-			// TODO: delete shapes
-		}
+		DestroyMeshBody(World->Physics, PhysicsBody);
 
 		if (Mesh.Get() == nullptr)
 			return;
@@ -2188,6 +2134,8 @@ namespace Columbus
 			// apply settings from the desc
 			PhysicsBody->SetCollisionSettings(EffectiveCollisionSettings);
 
+			// placed first: bodies added at the origin would all overlap there
+			PhysicsBody->SetTransform(GetWorldTransform());
 			World->Physics.AddRigidbody(PhysicsBody);
 
 			if (EffectiveCollisionSettings.MotionType == ECollisionMotionType::Dynamic)
@@ -2195,8 +2143,6 @@ namespace Columbus
 				bNeedsPostPhysicsTicking = true;
 				PhysicsBody->Activate();
 			}
-
-			PhysicsBody->SetTransform(GetWorldTransform());
 		}
 	}
 
@@ -2290,6 +2236,7 @@ namespace Columbus
 			.SkinMatrices = SkinMatrices,
 			.MorphWeights = MorphWeights,
 			.CastShadows = ResolveCastShadows(),
+			.VisibleInMainView = VisibleInMainView,
 			.DecalLayers = ReceiveDecals.Mask & 0xFFu,
 		});
 		if (LightmapAtlas >= 0)
@@ -2316,22 +2263,23 @@ namespace Columbus
 			HCollisionShapeDesc EditorCollisionShape;
 			EditorCollisionShape.Type = ECollisionShape::TriMesh;
 
-			btCollisionShape* Shape = Physics::CreatePhysicsShapeFromDesc(EditorCollisionShape, Mesh.Get());
+			if (btCollisionShape* Shape = Physics::CreatePhysicsShapeFromDesc(EditorCollisionShape, Mesh.Get())) // null without triangles
+			{
+				EditorRigidbody = new Rigidbody(Shape);
+				EditorRigidbody->SetTransform(GetWorldTransform());
+				EditorRigidbody->SetMotionType(ECollisionMotionType::Static);
+				EditorRigidbody->mRigidbody->setUserPointer(this);
 
-			EditorRigidbody = new Rigidbody(Shape);
-			EditorRigidbody->SetTransform(GetWorldTransform());
-			EditorRigidbody->SetMotionType(ECollisionMotionType::Static);
-			EditorRigidbody->mRigidbody->setUserPointer(this);
+				// In a game world a mesh without a collision shape collides as this trimesh, by its
+				// profile; in the editor it is only for picking
+				HCollisionFilterBits Filter;
+				if (World->WorldType == EWorldType::Game)
+					Filter = ResolveCollisionFilter(Mesh->DefaultCollisionSettings.Collision, ECollisionMotionType::Static);
+				Filter.Layers |= ECollisionLayer::EditorPicking;
+				EditorRigidbody->SetCollisionFilter(Filter);
 
-			// In a game world a mesh without a collision shape collides as this trimesh, by its
-			// profile; in the editor it is only for picking
-			HCollisionFilterBits Filter;
-			if (World->WorldType == EWorldType::Game)
-				Filter = ResolveCollisionFilter(Mesh->DefaultCollisionSettings.Collision, ECollisionMotionType::Static);
-			Filter.Layers |= ECollisionLayer::EditorPicking;
-			EditorRigidbody->SetCollisionFilter(Filter);
-
-			World->Physics.AddRigidbody(EditorRigidbody);
+				World->Physics.AddRigidbody(EditorRigidbody);
+			}
 		}
 
 		OnUpdateRenderState();
@@ -2354,6 +2302,7 @@ namespace Columbus
 			.SkinMatrices = SkinMatrices,
 			.MorphWeights = MorphWeights,
 			.CastShadows = ResolveCastShadows(),
+			.VisibleInMainView = VisibleInMainView,
 			.DecalLayers = ReceiveDecals.Mask & 0xFFu,
 		});
 
@@ -2386,19 +2335,8 @@ namespace Columbus
 		MeshInstance = {};
 		MaterialIds.clear();
 
-		if (PhysicsBody)
-		{
-			World->Physics.RemoveRigidbody(PhysicsBody);
-			delete PhysicsBody;
-		}
-		PhysicsBody = nullptr;
-
-		if (EditorRigidbody)
-		{
-			World->Physics.RemoveRigidbody(EditorRigidbody);
-			delete EditorRigidbody;
-		}
-		EditorRigidbody = nullptr;
+		DestroyMeshBody(World->Physics, PhysicsBody);
+		DestroyMeshBody(World->Physics, EditorRigidbody);
 
 		Super::OnDestroy();
 	}
@@ -2679,6 +2617,43 @@ CREFLECT_STRUCT_BEGIN(MeshImportSettings, "")
 	CREFLECT_STRUCT_FIELD(bool, BuildBLAS, "")
 	CREFLECT_STRUCT_FIELD(bool, GenerateLightmapUVs, "")
 	CREFLECT_STRUCT_FIELD(int, LightmapUVResolution, "")
+	CREFLECT_STRUCT_FIELD(int, MaxLODs, "Min(1) Max(8) Tooltip(Levels of detail, including the source geometry; 1 for none)")
+	CREFLECT_STRUCT_FIELD(float, LODReduction, "SliderMin(0.1) SliderMax(0.9) Tooltip(Each LOD keeps about this share of the previous one's triangles)")
+	CREFLECT_STRUCT_FIELD(int, RayTracingLODBias, "SliderMin(0) SliderMax(4) Tooltip(Rays see the mesh this many LODs coarser: less ray tracing memory, but traced shadows and reflections of simplified geometry)")
+	CREFLECT_STRUCT_FIELD(int, ShadowLODBias, "SliderMin(-2) SliderMax(4) Tooltip(Added to the LOD shadow maps pick for this mesh; positive casts coarser shadows)")
+CREFLECT_STRUCT_END()
+
+CREFLECT_STRUCT_BEGIN(MeshLODData, "")
+	CREFLECT_STRUCT_FIELD(u32, ClusterCount, "")
+	CREFLECT_STRUCT_FIELD(u32, VertexCount, "")
+	CREFLECT_STRUCT_FIELD(u32, TriangleCount, "")
+	CREFLECT_STRUCT_FIELD(float, Error, "")
+	CREFLECT_STRUCT_FIELD(u32, Positions, "")
+	CREFLECT_STRUCT_FIELD(u32, Normals, "")
+	CREFLECT_STRUCT_FIELD(u32, UV1, "")
+	CREFLECT_STRUCT_FIELD(u32, UV2, "")
+	CREFLECT_STRUCT_FIELD(u32, Triangles, "")
+	CREFLECT_STRUCT_FIELD(u32, TriangleClusters, "")
+	CREFLECT_STRUCT_FIELD_ARRAY(u32, Block, "Noedit")
+CREFLECT_STRUCT_END()
+
+CREFLECT_STRUCT_BEGIN(MeshClusterData, "")
+	CREFLECT_STRUCT_FIELD(u32, BuildVersion, "")
+	CREFLECT_STRUCT_FIELD(u32, SourceVertexCount, "")
+	CREFLECT_STRUCT_FIELD(u32, SourceIndexCount, "")
+	CREFLECT_STRUCT_FIELD(u32, Flags, "")
+	CREFLECT_STRUCT_FIELD(Vector3, PositionCentre, "")
+	CREFLECT_STRUCT_FIELD(Vector3, PositionStep, "")
+	CREFLECT_STRUCT_FIELD_ARRAY(MeshLODData, LODs, "Noedit")
+	CREFLECT_STRUCT_FIELD_ARRAY(u32, SourceVertices, "Noedit")
+CREFLECT_STRUCT_END()
+
+CREFLECT_STRUCT_BEGIN(MeshCollisionData, "")
+	CREFLECT_STRUCT_FIELD(u32, BuildVersion, "")
+	CREFLECT_STRUCT_FIELD(u32, SourceVertexCount, "")
+	CREFLECT_STRUCT_FIELD(u32, SourceIndexCount, "")
+	CREFLECT_STRUCT_FIELD(Blob, TriMeshTree, "Noedit")
+	CREFLECT_STRUCT_FIELD_ARRAY(Vector3, HullPoints, "Noedit")
 CREFLECT_STRUCT_END()
 
 CREFLECT_STRUCT_BEGIN(MeshMorph, "")
@@ -2718,6 +2693,7 @@ CREFLECT_STRUCT_BEGIN(MeshPrimitive, "")
 	CREFLECT_STRUCT_FIELD_ASSETREF(Material, DefaultMaterial, "")
 	CREFLECT_STRUCT_FIELD(Box, BoundingBox, "Hidden")
 	CREFLECT_STRUCT_FIELD(CPUMeshResource, CPU, "Hidden")
+	CREFLECT_STRUCT_FIELD(MeshClusterData, Clusters, "Hidden")
 CREFLECT_STRUCT_END()
 
 CREFLECT_STRUCT_BEGIN(MeshSocket, "")
@@ -2755,6 +2731,7 @@ CREFLECT_STRUCT_BEGIN(Mesh2, "")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshSocket, Sockets, "")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshMorph, Morphs, "Noedit")
 	CREFLECT_STRUCT_FIELD_ARRAY(MeshPrimitive, Primitives, "Hidden NoArrayResize")
+	CREFLECT_STRUCT_FIELD(MeshCollisionData, Collision, "Hidden")
 CREFLECT_STRUCT_END()
 
 CREFLECT_STRUCT_BEGIN(Material, "")
@@ -2961,6 +2938,7 @@ CREFLECT_STRUCT_BEGIN(AMeshInstance, "")
 	CREFLECT_STRUCT_FIELD(bool, Lightmapped, "")
 	CREFLECT_STRUCT_FIELD(float, LightmapScale, "")
 	CREFLECT_STRUCT_FIELD(EShadowCastingOverride, ShadowCasting, "")
+	CREFLECT_STRUCT_FIELD(bool, VisibleInMainView, "Tooltip(Off: only the shadow it casts is seen, not the mesh; reflections and bounced light skip it too)")
 	CREFLECT_STRUCT_FIELD(HDecalLayers, ReceiveDecals, "Tooltip(The decal layers it receives; none for no decals)")
 CREFLECT_STRUCT_END()
 

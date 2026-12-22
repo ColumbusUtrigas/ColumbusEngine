@@ -35,7 +35,7 @@ struct _Params
 #endif
 
 #if MODE == 1 || MODE == 2
-[[vk::binding(1, SET)]] StructuredBuffer<uint2> Triangles; // x: GPUScene object id, y: triangle index
+[[vk::binding(1, SET)]] StructuredBuffer<uint2> Triangles; // x: GPUScene object id, LOD << 28; y: triangle index in the LOD
 #endif
 
 #if MODE == 3
@@ -106,7 +106,7 @@ void main(uint3 Id : SV_DispatchThreadID)
 	if (Id.x >= Params.Count)
 		return;
 
-	const uint ObjectId = Triangles[Id.x].x;
+	const uint ObjectId = Triangles[Id.x].x & 0x0FFFFFFF;
 	const uint Triangle = Triangles[Id.x].y;
 	const GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[ObjectId];
 
@@ -120,10 +120,11 @@ void main(uint3 Id : SV_DispatchThreadID)
 	float3 Normal[3];
 	float3 Tangent[3];
 	float TangentSign = 1.0;
+	const MeshTriangle MeshTri = LoadMeshTriangle(GPUScene::GPUSceneScene[0].GeometryPool, Mesh.Geometry, Triangles[Id.x].x >> 28, Triangle);
 	[unroll]
 	for (int k = 0; k < 3; k++)
 	{
-		const GPUScene::Vertex V = GPUScene::FetchVertex(ObjectId, Triangle * 3 + k);
+		const GPUScene::Vertex V = GPUScene::FetchVertex(MeshTri, k);
 		P[k]       = (V.UV2 * Mesh.LightmapScaleOffset.xy + Mesh.LightmapScaleOffset.zw) * Params.AtlasSize;
 		World[k]   = mul(Mesh.Transform, float4(V.Position, 1)).xyz;
 		// Same transforms as the GBuffer vertex shader, so the sampling frame matches its normal.

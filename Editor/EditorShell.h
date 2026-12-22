@@ -72,6 +72,7 @@ namespace Columbus
 		bool bShowLoadedAssets = false;
 		bool bShowStats = false;
 		bool bShowRenderGraphViz = false;
+		bool bShowProjectSettings = false;
 		bool bShowKeyboardShortcuts = false; // Help menu
 
 		bool bUiThemeApplied = false;

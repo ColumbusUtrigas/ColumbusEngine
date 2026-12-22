@@ -3,6 +3,7 @@
 #include "RenderPasses.h"
 #include "Graphics/ShaderCache.h"
 #include "Graphics/GPUResources.h"
+#include "Graphics/BLASSystem.h"
 #include "Graphics/Vulkan/AccelerationStructureVulkan.h"
 #include "Graphics/Vulkan/BufferVulkan.h"
 #include "Math/Frustum.h"
@@ -37,30 +38,38 @@ namespace Columbus
 
 	struct DeformMeshParams
 	{
-		u64 BaseVertices;
-		u64 BaseNormals;
-		u64 BaseTangents;
+		u64 Geometry;     // the mesh's header: LOD 0 is the rest pose
+		u64 GeometryPool;
 		u64 BoneIndices;
 		u64 BoneWeights;
 		u64 SkinMatrices;
-		u64 OutVertices;
-		u64 OutPrevVertices;
+		u64 OutPositions; // float3 + packed tangent
+		u64 OutPrevPositions;
 		u64 OutNormals;
-		u64 OutTangents;
 		u64 MorphDeltas;
 		u64 MorphWeights;
 		u32 VertexCount;
 		u32 SkinMatrixCount;
 		u32 MorphWeightCount;
-		u32 _pad;
+		u32 ClusterCount;
+		u64 OutGeometry;
+		u64 _Pad;
+		Vector4 BoundsSphere;
 	};
+	static_assert(sizeof(DeformMeshParams) == 128);
 
 	struct DeformMeshShader
 	{
 		static constexpr const char* Path = "./PrecompiledShaders/DeformMesh.csd";
 
-		struct Permutation {};
-		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder) {}
+		struct Permutation
+		{
+			int Pass = 0; // 0 vertices, 1 cluster bounds
+		};
+		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
+		{
+			Builder.Axis("PASS", &Permutation::Pass);
+		}
 
 		struct Parameters
 		{
@@ -82,20 +91,17 @@ namespace Columbus
 		assert(Instance != nullptr);
 
 		const bool bHasSkinning =
-			Mesh.MeshResource->BoneIndices != nullptr &&
-			Mesh.MeshResource->BoneWeights != nullptr &&
+			Mesh.MeshResource->BoneIndices != 0 &&
+			Mesh.MeshResource->BoneWeights != 0 &&
 			Instance->SkinMatricesAddress != 0 &&
 			Instance->SkinMatrixCount > 0;
 		const bool bHasMorphing =
-			Mesh.MeshResource->MorphDeltas != nullptr &&
+			Mesh.MeshResource->MorphDeltas != 0 &&
 			Instance->MorphWeightsAddress != 0 &&
 			Instance->MorphWeightCount > 0;
 
 		return
-			Mesh.Deform->Vertices != nullptr &&
-			Mesh.Deform->PrevVertices != nullptr &&
-			Mesh.Deform->Normals != nullptr &&
-			Mesh.Deform->Tangents != nullptr &&
+			Mesh.Deform->Header != 0 &&
 			Mesh.Deform->VertexCount > 0 &&
 			(bHasSkinning || bHasMorphing);
 	}
@@ -141,12 +147,13 @@ namespace Columbus
 		{
 			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterDeformMeshes, Context);
 
-			ComputePipeline* Pipeline = GetComputePipeline<DeformMeshShader>(Context, {});
+			ComputePipeline* Pipeline = GetComputePipeline<DeformMeshShader>(Context, { 0 });
 			Context.CommandBuffer->BindComputePipeline(Pipeline);
 
 			const bool bSupportsRayTracing = Context.Device->SupportsRayTracing();
-			std::vector<VkBufferMemoryBarrier> DeformBarriers;
+			bool bDeformed = false;
 			std::vector<AccelerationStructure*> RebuiltBLASes;
+			std::vector<DeformMeshParams> Deformed;
 			u32 FullBuildCount = 0;
 
 			for (u32 i = 0; i < Context.Scene->Meshes.Size(); i++)
@@ -160,60 +167,76 @@ namespace Columbus
 
 				GPUMeshDeform* Deform = Mesh.Deform;
 				const bool bHasSkinning =
-					Mesh.MeshResource->BoneIndices != nullptr &&
-					Mesh.MeshResource->BoneWeights != nullptr &&
+					Mesh.MeshResource->BoneIndices != 0 &&
+					Mesh.MeshResource->BoneWeights != 0 &&
 					Instance->SkinMatricesAddress != 0 &&
 					Instance->SkinMatrixCount > 0;
 				const bool bHasMorphing =
-					Mesh.MeshResource->MorphDeltas != nullptr &&
+					Mesh.MeshResource->MorphDeltas != 0 &&
 					Instance->MorphWeightsAddress != 0 &&
 					Instance->MorphWeightCount > 0;
 
 				DeformMeshShader::Parameters ShaderParameters;
 				ShaderParameters.Constants.Value = DeformMeshParams{
-					.BaseVertices = Mesh.MeshResource->Vertices->GetDeviceAddress(),
-					.BaseNormals = Mesh.MeshResource->Normals->GetDeviceAddress(),
-					.BaseTangents = Mesh.MeshResource->Tangents->GetDeviceAddress(),
-					.BoneIndices = bHasSkinning ? Mesh.MeshResource->BoneIndices->GetDeviceAddress() : 0,
-					.BoneWeights = bHasSkinning ? Mesh.MeshResource->BoneWeights->GetDeviceAddress() : 0,
+					.Geometry = Mesh.MeshResource->Geometry,
+					.GeometryPool = Context.Device->Resources->GetGeometryAddress(),
+					.BoneIndices = bHasSkinning ? Mesh.MeshResource->BoneIndices : 0,
+					.BoneWeights = bHasSkinning ? Mesh.MeshResource->BoneWeights : 0,
 					.SkinMatrices = bHasSkinning ? Instance->SkinMatricesAddress : 0,
-					.OutVertices = Deform->Vertices->GetDeviceAddress(),
-					.OutPrevVertices = Deform->PrevVertices->GetDeviceAddress(),
-					.OutNormals = Deform->Normals->GetDeviceAddress(),
-					.OutTangents = Deform->Tangents->GetDeviceAddress(),
-					.MorphDeltas = bHasMorphing ? Mesh.MeshResource->MorphDeltas->GetDeviceAddress() : 0,
+					.OutPositions = Deform->Positions,
+					.OutPrevPositions = Deform->PrevPositions,
+					.OutNormals = Deform->Normals,
+					.MorphDeltas = bHasMorphing ? Mesh.MeshResource->MorphDeltas : 0,
 					.MorphWeights = bHasMorphing ? Instance->MorphWeightsAddress : 0,
 					.VertexCount = Deform->VertexCount,
 					.SkinMatrixCount = bHasSkinning ? Instance->SkinMatrixCount : 0,
 					.MorphWeightCount = bHasMorphing ? Instance->MorphWeightCount : 0,
+					.ClusterCount = Deform->ClusterCount,
+					.OutGeometry = Deform->Header,
 				};
+				const Box Bounds = Context.Scene->GetLocalMeshBounds(Mesh);
+				ShaderParameters.Constants.Value.BoundsSphere = Bounds.IsValid()
+					? Vector4(Bounds.CalcCenter(), Bounds.CalcSize().Length() * 0.5f)
+					: Vector4(Mesh.MeshResource->Bounds.CalcCenter(), 1e6f); // unknown: always drawn, at LOD 0
+				Deformed.push_back(ShaderParameters.Constants.Value);
 				Context.BindComputeParameters<DeformMeshShader>(Pipeline, ShaderParameters);
 
 				const u32 GroupCount = (Deform->VertexCount + 63) / 64;
 				Context.CommandBuffer->Dispatch(GroupCount, 1, 1);
 
-				const VkAccessFlags DeformDstAccess = bSupportsRayTracing
-					? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR)
-					: VK_ACCESS_SHADER_READ_BIT;
-
-				AddBufferBarrier(DeformBarriers, Deform->Vertices, VK_ACCESS_SHADER_WRITE_BIT, DeformDstAccess);
-				AddBufferBarrier(DeformBarriers, Deform->PrevVertices, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-				AddBufferBarrier(DeformBarriers, Deform->Normals, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-				AddBufferBarrier(DeformBarriers, Deform->Tangents, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+				bDeformed = true;
 			}
 
-			if (!DeformBarriers.empty())
+			// the outputs live in the geometry pool: one memory barrier covers them. The BLAS
+			// refit reads the vertices as build input: shader read at the build stage.
+			if (bDeformed)
 			{
+				VkMemoryBarrier DeformBarrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+				DeformBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+				DeformBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+				// the posed clusters, from the posed vertices
+				vkCmdPipelineBarrier(Context.CommandBuffer->_CmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &DeformBarrier, 0, nullptr, 0, nullptr);
+				ComputePipeline* ClusterPipeline = GetComputePipeline<DeformMeshShader>(Context, { 1 });
+				Context.CommandBuffer->BindComputePipeline(ClusterPipeline);
+				for (const DeformMeshParams& Params : Deformed)
+				{
+					DeformMeshShader::Parameters ShaderParameters;
+					ShaderParameters.Constants.Value = Params;
+					Context.BindComputeParameters<DeformMeshShader>(ClusterPipeline, ShaderParameters);
+					Context.CommandBuffer->Dispatch((Params.ClusterCount + 63) / 64, 1, 1);
+				}
+
 				const VkPipelineStageFlags DeformDstStages = bSupportsRayTracing
-					? (VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR)
-					: VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+					? (VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR)
+					: (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
 				vkCmdPipelineBarrier(Context.CommandBuffer->_CmdBuf,
 					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 					DeformDstStages,
 					0,
+					1, &DeformBarrier,
 					0, nullptr,
-					(u32)DeformBarriers.size(), DeformBarriers.data(),
 					0, nullptr);
 			}
 
@@ -224,7 +247,10 @@ namespace Columbus
 			for (u32 i = 0; bSupportsRayTracing && i < Context.Scene->Meshes.Size(); i++)
 			{
 				GPUSceneMesh& Mesh = Context.Scene->Meshes[i];
-				if (!MeshNeedsDeform(*Context.Scene, Mesh) || Mesh.Deform->BLAS == nullptr)
+				if (!MeshNeedsDeform(*Context.Scene, Mesh))
+					continue;
+				AccelerationStructure* BLAS = Context.Device->BLASes->Get(Mesh.Deform->BLAS);
+				if (BLAS == nullptr)
 					continue;
 
 				GPUMeshDeform* Deform = Mesh.Deform;
@@ -237,7 +263,7 @@ namespace Columbus
 					? AccelerationStructureBuildMode::Build
 					: AccelerationStructureBuildMode::Update;
 
-				Context.CommandBuffer->BuildAccelerationStructure(Deform->BLAS, Mesh.MeshResource->IndicesCount / 3, BuildMode);
+				Context.CommandBuffer->BuildAccelerationStructure(BLAS, u32(BLAS->GetDesc().IndicesCount / 3), BuildMode);
 				if (bDoFullBuild)
 				{
 					Deform->FramesSinceFullBLASBuild = 0;
@@ -245,7 +271,7 @@ namespace Columbus
 					FullBuildCount++;
 				}
 
-				RebuiltBLASes.push_back(Mesh.Deform->BLAS);
+				RebuiltBLASes.push_back(BLAS);
 			}
 			AddProfilingCount(CountingCounter_GPUScene_DeformBLASFullBuilds, FullBuildCount);
 
@@ -323,12 +349,14 @@ namespace Columbus
 		Resources.Flush();
 
 		Graph.Scene->Update();
+		Graph.Scene->EnsureMeshCapacity();
 		if (DeferredContext)
 		{
 			PrepareShadows(Graph, View, DeferredContext->Shadows);
 		}
 
 		PrepareFoliageFrame(Graph, View);
+		PrepareClusterFrame(Graph, View, DeferredContext);
 
 		static std::vector<GPUDecalCompact> VisibleDecals;
 		GatherVisibleDecals(*Graph.Scene, Resources, View, VisibleDecals);
@@ -340,19 +368,21 @@ namespace Columbus
 			u32 FeedbackEnabled = 0;
 			Graph.Device->Streaming->GetFeedbackFrame(Compact.TextureFeedbackFrame, FeedbackEnabled);
 			Compact.TextureFeedbackAnisotropy = FeedbackEnabled != 0 ? Graph.Device->GetMaterialAnisotropy() : 0;
-			if (!Graph.Scene->FoliageFrame.Draws.empty())
+			if (!Graph.Scene->FoliageFrame.Dispatches.empty())
 			{
 				Compact.FoliageInstances  = Graph.Scene->FoliageInstancesBuffer->GetDeviceAddress();
 				Compact.FoliagePrototypes = Graph.Scene->FoliagePrototypesBuffer->GetDeviceAddress();
 			}
-			Graph.Device->UploadRing.UploadBuffer(&Compact, sizeof(Compact), 0, Graph.Scene->SceneBuffer);
+			Compact.VisibleClusters = Graph.Scene->VisibleClustersBuffer->GetDeviceAddress();
+			Compact.GeometryPool = Resources.GetGeometryAddress();
+			Graph.Device->Uploads.UploadBuffer(Graph.Scene->SceneBuffer, 0, &Compact, sizeof(Compact));
 		}
 
 		// Lights
 		if (Graph.Scene->Lights.Size() > 0)
 		{
 			u32 NumLights = (u32)Graph.Scene->Lights.Size();
-			void* Ptr = Graph.Device->UploadRing.UploadBufferMap(NumLights * sizeof(GPULightCompact), 0, Graph.Scene->LightsBuffer);
+			void* Ptr = Graph.Device->Uploads.MapBuffer(Graph.Scene->LightsBuffer, 0, NumLights * sizeof(GPULightCompact));
 
 			for (u32 i = 0; i < NumLights; i++)
 			{
@@ -399,7 +429,7 @@ namespace Columbus
 
 			if (SkinMatrixTotal > 0)
 			{
-				Matrix* SkinMatricesPtr = (Matrix*)Graph.Device->UploadRing.UploadBufferMap(SkinMatrixTotal * sizeof(Matrix), 0, Graph.Scene->SkinMatricesBuffer);
+				Matrix* SkinMatricesPtr = (Matrix*)Graph.Device->Uploads.MapBuffer(Graph.Scene->SkinMatricesBuffer, 0, SkinMatrixTotal * sizeof(Matrix));
 				for (u32 i = 0; i < NumMeshInstances; i++)
 				{
 					if (SkinMatrixOffsets[i] == (u32)-1)
@@ -417,7 +447,7 @@ namespace Columbus
 
 			if (MorphWeightTotal > 0)
 			{
-				float* MorphWeightsPtr = (float*)Graph.Device->UploadRing.UploadBufferMap(MorphWeightTotal * sizeof(float), 0, Graph.Scene->MorphWeightsBuffer);
+				float* MorphWeightsPtr = (float*)Graph.Device->Uploads.MapBuffer(Graph.Scene->MorphWeightsBuffer, 0, MorphWeightTotal * sizeof(float));
 				for (u32 i = 0; i < NumMeshInstances; i++)
 				{
 					if (MorphWeightOffsets[i] == (u32)-1)
@@ -433,7 +463,7 @@ namespace Columbus
 				}
 			}
 
-			void* Ptr = Graph.Device->UploadRing.UploadBufferMap(NumMeshes * sizeof(GPUSceneMeshCompact), 0, Graph.Scene->MeshesBuffer);
+			void* Ptr = Graph.Device->Uploads.MapBuffer(Graph.Scene->MeshesBuffer, 0, NumMeshes * sizeof(GPUSceneMeshCompact));
 
 			for (u32 i = 0; i < NumMeshes; i++)
 			{
@@ -443,12 +473,12 @@ namespace Columbus
 
 				Matrix NormalMatrix = Mesh.Transform.GetInverted().GetTransposed();
 				const bool bHasUploadedSkinning =
-					Mesh.MeshResource->BoneIndices != nullptr &&
-					Mesh.MeshResource->BoneWeights != nullptr &&
+					Mesh.MeshResource->BoneIndices != 0 &&
+					Mesh.MeshResource->BoneWeights != 0 &&
 					Instance->SkinMatricesAddress != 0 &&
 					Instance->SkinMatrixCount > 0;
 				const bool bHasUploadedMorphing =
-					Mesh.MeshResource->MorphDeltas != nullptr &&
+					Mesh.MeshResource->MorphDeltas != 0 &&
 					Mesh.MeshResource->MorphTargetCount > 0 &&
 					Instance->MorphWeightsAddress != 0 &&
 					Instance->MorphWeightCount > 0;
@@ -459,31 +489,20 @@ namespace Columbus
 				const bool bUseDeform =
 					(bHasUploadedSkinning || bHasUploadedMorphing) &&
 					Deform != nullptr &&
-					Deform->Vertices != nullptr &&
-					Deform->PrevVertices != nullptr &&
-					Deform->Normals != nullptr &&
-					Deform->Tangents != nullptr;
+					Deform->Header != 0;
 				if (bUseDeform)
 					AddProfilingCount(CountingCounter_GPUScene_DeformableMeshes, 1);
 				if (bUseDeform && bHasUploadedMorphing)
-					AddProfilingCount(CountingCounter_GPUScene_MorphVertices, (u64)Mesh.MeshResource->VertexCount * Instance->MorphWeightCount);
+					AddProfilingCount(CountingCounter_GPUScene_MorphVertices, (u64)Deform->VertexCount * Instance->MorphWeightCount);
 
 				GPUSceneMeshCompact Compact{
 					.Transform = Mesh.Transform,
 					.PrevTransform = Mesh.PrevTransform,
 					.NormalMatrix = NormalMatrix,
-					.VertexBufferAddress = bUseDeform ? Deform->Vertices->GetDeviceAddress() : Mesh.MeshResource->Vertices->GetDeviceAddress(),
-					.IndexBufferAddress = Mesh.MeshResource->Indices->GetDeviceAddress(),
-					.Uv1BufferAddress = Mesh.MeshResource->UV1->GetDeviceAddress(),
-					.Uv2BufferAddress = Mesh.MeshResource->UV2 ? Mesh.MeshResource->UV2->GetDeviceAddress() : 0,
-					.NormalsBufferAddress = bUseDeform ? Deform->Normals->GetDeviceAddress() : Mesh.MeshResource->Normals->GetDeviceAddress(),
-					.TangentsBufferAddress = bUseDeform ? Deform->Tangents->GetDeviceAddress() : Mesh.MeshResource->Tangents->GetDeviceAddress(),
-					.VertexCount = Mesh.MeshResource->VertexCount,
-					.IndexCount = Mesh.MeshResource->IndicesCount,
+					.GeometryAddress = bUseDeform ? Deform->Header : Mesh.MeshResource->Geometry, // a deformed instance: its own header
 					.MaterialId = Resources.Slot(Mesh.MaterialId),
 					.LightmapId = Graph.Scene->GetLightmapTextureIndex(Mesh.LightmapId), // bindless atlas texture
-					.PrevVertexBufferAddress = bUseDeform ? Deform->PrevVertices->GetDeviceAddress() : 0,
-					.Flags = (Mesh.MotionHistoryValid ? 1u : 0u) | ((Mesh.DecalLayers & 0xFFu) << 8),
+					.Flags = (Mesh.MotionHistoryValid ? 1u : 0u) | (bUseDeform ? 2u : 0u) | (Mesh.CastShadows ? 4u : 0u) | (Mesh.VisibleInMainView ? 0u : 8u) | ((Mesh.DecalLayers & 0xFFu) << 8),
 					.LightmapAtlasSize = (u32)Mesh.LightmapAtlasSize,
 					.LightmapScaleOffset = Mesh.LightmapScaleOffset,
 				};
@@ -496,7 +515,7 @@ namespace Columbus
 		// Decals: the visible ones, read by the tile prepare pass and every pass that applies them
 		if (!VisibleDecals.empty())
 		{
-			Graph.Device->UploadRing.UploadBuffer(VisibleDecals.data(), u32(VisibleDecals.size() * sizeof(GPUDecalCompact)), 0, Graph.Scene->DecalsBuffers);
+			Graph.Device->Uploads.UploadBuffer(Graph.Scene->DecalsBuffers, 0, VisibleDecals.data(), VisibleDecals.size() * sizeof(GPUDecalCompact));
 		}
 
 		// Particles
@@ -511,7 +530,7 @@ namespace Columbus
 				if (NumParticles == 0)
 					continue;
 
-				GPUParticleCompact* Ptr = (GPUParticleCompact*)Graph.Device->UploadRing.UploadBufferMap(NumParticles * sizeof(GPUParticleCompact), 0, Particles.DataBuffer);
+				GPUParticleCompact* Ptr = (GPUParticleCompact*)Graph.Device->Uploads.MapBuffer(Particles.DataBuffer, 0, NumParticles * sizeof(GPUParticleCompact));
 
 				// pack particles
 				for (u32 j = 0; j < NumParticles; j++)
@@ -531,7 +550,8 @@ namespace Columbus
 			}
 		}
 
-		Graph.Device->UploadRing.FlushUploads();
+		// first builds are recorded before the graph's updates of the same BLASes
+		Graph.Device->Uploads.Flush();
 
 		DeformMeshesRG(Graph);
 
@@ -551,16 +571,16 @@ namespace Columbus
 					const GPUSceneMesh& Mesh = Context.Scene->Meshes.Data()[i];
 
 					AccelerationStructureInstance& Instance = Desc.Instances.emplace_back();
-					Instance.Blas = MeshNeedsDeform(*Context.Scene, Context.Scene->Meshes[i]) && Mesh.Deform->BLAS != nullptr
-						? Mesh.Deform->BLAS
-						: Mesh.MeshResource->BLAS;
+					Instance.Blas = MeshNeedsDeform(*Context.Scene, Context.Scene->Meshes[i]) ? Context.Device->BLASes->Get(Mesh.Deform->BLAS) : nullptr;
+					if (Instance.Blas == nullptr)
+						Instance.Blas = Context.Device->BLASes->Get(Mesh.MeshResource->BLAS);
 					Instance.Transform = Mesh.Transform;
 
 					Instance.AlphaTested = Context.Scene->GetShadingMode(Mesh) == MaterialShadingMode::Masked;
-					Instance.Mask        = Mesh.CastShadows ? 0xFF : u8(0xFF & ~RTInstanceMaskShadowCaster);
+					Instance.Mask        = (Mesh.CastShadows ? RTInstanceMaskShadowCaster : u8(0)) | (Mesh.VisibleInMainView ? RTInstanceMaskVisible : u8(0));
 				}
 
-				Context.Device->UpdateAccelerationStructureBuffer(Context.Scene->TLAS, Context.CommandBuffer, (u32)Context.Scene->Meshes.Size());
+				Context.Device->UpdateAccelerationStructureBuffer(Context.Scene->TLAS, (u32)Context.Scene->Meshes.Size());
 				Context.CommandBuffer->BuildAccelerationStructure(Context.Scene->TLAS, (u32)Context.Scene->Meshes.Size());
 
 				// TLAS sync

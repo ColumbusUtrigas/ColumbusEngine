@@ -87,6 +87,7 @@ namespace Columbus
 		bool bShowCollision = true;
 		bool bShowBounds    = false;
 		bool bShowSkeleton  = false;
+		int  PreviewLOD     = -1; // -1: picked by its error on screen
 
 		Mesh2*                               MorphPreviewMesh = nullptr;
 		std::vector<HMeshMorphPreviewWeight> MorphPreviewWeights;

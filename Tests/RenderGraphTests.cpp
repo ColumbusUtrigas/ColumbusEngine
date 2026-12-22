@@ -1,6 +1,7 @@
 #include "TestFramework.h"
 
 #include "Core/Core.h"
+#include "Graphics/BLASSystem.h"
 #include "Graphics/RenderGraph.h"
 #include "Graphics/Vulkan/InstanceVulkan.h"
 #include "Graphics/Vulkan/TextureVulkan.h"
@@ -286,3 +287,80 @@ TEST_CASE(RenderGraph, SubresourceHazardsAndReuse)  { TestGraph(Testing::GetDevi
 
 // Needs a window system: run with --suite Desktop.
 TEST_CASE_EXPLICIT(Desktop, Swapchain)              { TestSwapchain(Testing::GetDevice(), Testing::GetInstance()); }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Upload queue
+
+TEST_CASE(Device, UploadsArriveInOrder)
+{
+	SPtr<DeviceVulkan> Device = Testing::GetDevice();
+	constexpr u64 MB = 1024 * 1024;
+
+	std::vector<u32> Expected(40 * MB / 4);
+	for (size_t i = 0; i < Expected.size(); i++)
+		Expected[i] = (u32)i * 2654435761u;
+
+	// larger than a chunk, then parts of it again in the same batch: the last write wins
+	Buffer* Target = Device->CreateBuffer(BufferDesc(Expected.size() * 4, BufferType::UAV), Expected.data());
+	for (u32 Pass = 0; Pass < 8; Pass++)
+	{
+		for (u32 Part = 0; Part < 16; Part++)
+		{
+			const size_t First = Part * 48 + Pass * 16;
+			for (size_t i = First; i < First + 64; i++)
+				Expected[i] = Pass * 1000 + Part;
+			Device->Uploads.UploadBuffer(Target, First * 4, &Expected[First], 64 * 4);
+		}
+	}
+	// destroyed before its upload was submitted, and more than the staging limit in total
+	Device->DestroyBuffer(Device->CreateBuffer(BufferDesc(256, BufferType::UAV), Expected.data()));
+	for (int i = 0; i < 20; i++)
+	{
+		const size_t First = (size_t)(i % 5) * MB;
+		Device->Uploads.UploadBuffer(Target, First * 4 + 4096, &Expected[First + 1024], 7 * MB);
+	}
+
+	std::vector<u32> Read(Expected.size());
+	REQUIRE(Device->ReadBuffer(Target, Read.data(), Read.size() * 4));
+	CHECK(Read == Expected);
+	Device->DestroyBuffer(Target);
+}
+
+TEST_CASE(Device, BLASesAreCompacted)
+{
+	SPtr<DeviceVulkan> Device = Testing::GetDevice();
+	if (!Device->SupportsRayTracing())
+		return;
+
+	constexpr u32 Side = 65;
+	std::vector<Vector4> Positions;
+	HBLASRequest Request;
+	for (u32 y = 0; y < Side; y++)
+		for (u32 x = 0; x < Side; x++)
+			Positions.push_back(Vector4((float)x, sinf((float)(x * y)), (float)y, 1.0f));
+	for (u32 y = 0; y + 1 < Side; y++)
+		for (u32 x = 0; x + 1 < Side; x++)
+			for (u32 Corner : { 0u, 1u, Side, 1u, Side + 1, Side })
+				Request.Indices.push_back(y * Side + x + Corner);
+
+	Buffer* Vertices = Device->CreateBuffer(BufferDesc(Positions.size() * sizeof(Vector4), BufferType::UAV, true), Positions.data());
+	Request.Positions      = Vertices->GetDeviceAddress();
+	Request.FloatPositions = true;
+	Request.VertexCount    = (u32)Positions.size();
+
+	HGPUBLAS Kept    = Device->BLASes->Add(Request);
+	HGPUBLAS Removed = Device->BLASes->Add(Request);
+	REQUIRE(Device->BLASes->Get(Kept) != nullptr);
+	AccelerationStructure* const Built = Device->BLASes->Get(Kept);
+	const u64 BuiltSize = Device->BLASes->GetSize(Kept);
+
+	Device->BLASes->Remove(Removed); // before it is built
+	Device->QueueWaitIdle();
+	for (int Frame = 0; Frame <= MaxFramesInFlight + 1; Frame++)
+		Device->BeginFrame();
+
+	CHECK(Device->BLASes->Get(Kept) != Built);
+	CHECK(Device->BLASes->GetSize(Kept) > 0 && Device->BLASes->GetSize(Kept) < BuiltSize);
+	Device->BLASes->Remove(Kept);
+	Device->DestroyBuffer(Vertices);
+}

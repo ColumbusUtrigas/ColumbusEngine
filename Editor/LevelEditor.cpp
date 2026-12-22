@@ -3244,7 +3244,7 @@ namespace Columbus
 				const Matrix WorldTransform = MeshInstance->GetWorldTransform().GetMatrix();
 				for (const MeshPrimitive& Primitive : MeshInstance->Mesh->Primitives)
 				{
-					Debug.AddMesh(WorldTransform, Primitive.GPU.Vertices, Primitive.GPU.Indices, Primitive.GPU.IndicesCount, HighlightColour, true);
+					Debug.AddMesh(WorldTransform, Primitive.GPU, HighlightColour, true);
 				}
 			}
 		}
@@ -3393,8 +3393,7 @@ namespace Columbus
 			for (AThing* Thing : World.AllThings)
 				if (auto* MeshThing = Reflection::Cast<AMeshInstance>(Thing); MeshThing && MeshThing->Mesh.Get())
 					for (const MeshPrimitive& Primitive : MeshThing->Mesh->Primitives)
-						World.MainView.DebugRender.AddMesh(Thing->GetWorldTransform().GetMatrix(), Primitive.GPU.Vertices,
-							Primitive.GPU.Indices, Primitive.GPU.IndicesCount, Vector4(1, 1, 1, 1), true);
+						World.MainView.DebugRender.AddMesh(Thing->GetWorldTransform().GetMatrix(), Primitive.GPU, Vector4(1, 1, 1, 1), true);
 		}
 		return true;
 	}

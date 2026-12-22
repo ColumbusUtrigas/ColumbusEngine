@@ -98,14 +98,19 @@ float EvaluateRasterShadow(GPULight Light, float3 WorldPosition, float3 Normal, 
 	}
 
 	uint Selected = 0;
+	float CascadeEdge = 0; // directional: how far out in its cascade the point is, max(|x|, |y|) in clip space
 
 	if (Light.Type == GPULIGHT_DIRECTIONAL)
 	{
+		// the first cascade whose map holds the point. A cascade skips casters the previous one
+		// holds entirely (ClusterCulling.hlsl): whatever they shadow is picked here before it.
 		[loop]
-		while (
-		    Selected < Light.ShadowViewCount && CameraDepth > ShadowViews[Light.FirstShadowView + Selected].Cascade.y)
+		for (; Selected < Light.ShadowViewCount; ++Selected)
 		{
-			++Selected;
+			const float3 Clip = mul(ShadowViews[Light.FirstShadowView + Selected].WorldToClip, float4(WorldPosition, 1)).xyz;
+			CascadeEdge = max(abs(Clip.x), abs(Clip.y));
+			if (CascadeEdge <= 1 && Clip.z >= 0 && Clip.z <= 1)
+				break;
 		}
 
 		if (Selected >= Light.ShadowViewCount)
@@ -127,7 +132,9 @@ float EvaluateRasterShadow(GPULight Light, float3 WorldPosition, float3 Normal, 
 
 	if (Light.Type == GPULIGHT_DIRECTIONAL)
 	{
-		float Blend = saturate((CameraDepth - View.Cascade.z) / max(View.Cascade.y - View.Cascade.z, 1e-5));
+		// the outer band of the cascade blends into the next one
+		const float BlendWidth = saturate(Light.ShadowCascadeBlend);
+		float Blend = BlendWidth > 0 ? saturate((CascadeEdge - (1 - BlendWidth)) / BlendWidth) : 0;
 
 		if (Blend > 0)
 		{

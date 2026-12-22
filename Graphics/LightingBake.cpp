@@ -567,10 +567,11 @@ namespace Columbus
 			if (Mesh.LightmapId != StepIndex || Mesh.MeshResource == nullptr)
 				continue;
 
-			const u32 Count = Mesh.MeshResource->IndicesCount / 3;
+			const u32 LOD   = Mesh.MeshResource->GetFinestTriangleLOD(); // what is drawn up close, whatever rays trace
+			const u32 Count = Mesh.MeshResource->GetTriangleCount(LOD);
 			for (u32 Triangle = 0; Triangle < Count; Triangle++)
 			{
-				TriangleList.push_back((u32)MeshIndex);
+				TriangleList.push_back((u32)MeshIndex | (LOD << 28));
 				TriangleList.push_back(Triangle);
 			}
 		}

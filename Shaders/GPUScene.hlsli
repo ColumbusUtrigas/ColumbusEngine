@@ -5,6 +5,7 @@
 #include "SkyCommon.hlsli"
 #include "Common.hlsli"
 #include "MaterialLayers.hlsli"
+#include "MeshClusters.hlsli"
 
 struct GPUViewCamera
 {
@@ -66,15 +67,28 @@ struct GPUSceneStruct
 	GPUVolumetricFogSettings VolumetricFog;
 
 	// Foliage placed this frame, see GPUScene::LoadFoliageMesh; 0 without
-	uint64_t FoliageInstances;  // 32 bytes each: float3 position, float scale, snorm16x4 quaternion
-	uint64_t FoliagePrototypes; // 64 bytes each, GPUFoliagePrototypeCompact
+	uint64_t FoliageInstances;  // GPUFoliageInstanceCompact, 32 bytes each
+	uint64_t FoliagePrototypes; // GPUFoliagePrototype each
+
+	// GPU-driven cluster draws of the view, see MeshClusters.hlsli
+	uint64_t VisibleClusters; // uint2 per slot: mesh, cluster id
+	uint64_t GeometryPool;    // GPUResources' geometry pool: every mesh, MeshClusters.hlsli
 };
 
-// Visibility buffer ids of procedural foliage (Graphics/Foliage.h): x = this bit | instance, y =
-// prototype << VISBUFFER_FOLIAGE_TRIANGLE_BITS | triangle. Mesh ids never reach the bit.
-#define VISBUFFER_FOLIAGE_BIT           0x80000000u
-#define VISBUFFER_FOLIAGE_TRIANGLE_BITS 20u
-#define VISBUFFER_FOLIAGE_TRIANGLE_MASK ((1u << VISBUFFER_FOLIAGE_TRIANGLE_BITS) - 1u)
+// A mesh index in cluster records and batches: of GPUSceneMeshes, or with this bit of the foliage
+// instances placed this frame (Graphics/Foliage.h). See GPUScene::LoadSceneMesh.
+#define MESH_INDEX_FOLIAGE_BIT 0x80000000u
+
+// Matches GPUFoliagePrototypeCompact in GPUScene.h
+struct GPUFoliagePrototype
+{
+	uint64_t Geometry;
+	int  MaterialId;
+	uint InstanceCapacity; // slots per draw
+	uint FirstDraw;        // its instanced draws in the cluster draw arguments: one per LOD and cluster...
+	uint FirstSlot;        // ...and their slots
+};
+#define FOLIAGE_PROTOTYPE_STRIDE 24
 
 struct GPULight
 {
@@ -115,7 +129,8 @@ struct GPULight
 
 // Ray tracing instance masks, see AccelerationStructureInstance::Mask. Shadow rays trace only this
 // bit, which meshes with CastShadows off lack; every other ray traces all instances.
-#define RT_INSTANCE_MASK_SHADOW_CASTER 0x01
+#define RT_INSTANCE_MASK_SHADOW_CASTER 0x01 // shadow rays
+#define RT_INSTANCE_MASK_VISIBLE       0xFE // every other ray: not the shadow only instances
 
 float3x3 AreaLightBasis(GPULight Light)
 {
@@ -134,6 +149,9 @@ float3x3 AreaLightBasis(GPULight Light)
 #define GPULIGHT_LINE 5
 
 #define GPUSCENE_MESH_FLAG_MOTION_VALID   1u
+#define GPUSCENE_MESH_FLAG_DEFORMED       2u // skinned or morphed this frame: its header, vertices and clusters are its own, see GPUMeshDeform
+#define GPUSCENE_MESH_FLAG_CAST_SHADOWS   4u
+#define GPUSCENE_MESH_FLAG_SHADOW_ONLY    8u // not in the main view
 #define GPUSCENE_MESH_DECAL_LAYERS_SHIFT  8u // 8 bits: HDecalLayers received
 
 struct GPUSceneMeshCompact
@@ -142,23 +160,14 @@ struct GPUSceneMeshCompact
 	float4x4 PrevTransform; // 128
     float4x4 NormalMatrix; // 192
 
-	uint64_t VertexBuffer;   // 192
-	uint64_t IndexBuffer;    // 200
-	uint64_t Uv1Buffer;      // 208
-	uint64_t Uv2Buffer;      // 216
-	uint64_t NormalsBuffer;  // 224
-	uint64_t TangentsBuffer; // 232
+	uint64_t Geometry; // 192, MeshGeometry (MeshClusters.hlsli): streams, LODs, clusters; 0 without
+	int MaterialId;    // 200
+	int LightmapId;    // 204
 
-	uint VertexCount; // 240
-	uint IndexCount;  // 244
-
-	int MaterialId; // 248
-	int LightmapId; // 252
-
-	uint64_t PrevVertexBuffer; // 256
-	uint Flags; // 264, GPUSCENE_MESH_FLAG_*
-	uint LightmapAtlasSize;  // 268, 0 without a lightmap
-	float4 LightmapScaleOffset; // 272, atlas UV = UV2 * xy + zw
+	uint Flags;             // 208, GPUSCENE_MESH_FLAG_*
+	uint LightmapAtlasSize; // 212, 0 without a lightmap
+	uint _Pad0, _Pad1;      // 216
+	float4 LightmapScaleOffset; // 224, atlas UV = UV2 * xy + zw
 };
 
 struct GPUSceneMaterialCompact
@@ -303,109 +312,58 @@ namespace GPUScene
         return GPUSceneScene[0].LightsCount;
     }
 	
-	struct Vertex
-	{
-		float3 Position;
-		float3 PrevPosition;
-		float3 Normal;
-		float4 TangentAndSign;
-		float2 UV;
-		float2 UV2;
-		uint   MaterialId;
-	};
-	
-	uint FetchIndex(uint ObjectId, uint Index)
-	{
-		// 4 is sizeof(uint)
-        return vk::RawBufferLoad(GPUSceneMeshes[NonUniformResourceIndex(ObjectId)].IndexBuffer + Index*4);
-    }
-	
-	float3 FetchVertexPositionFromMesh(GPUSceneMeshCompact Mesh, uint Index)
-	{
-		// 12 is sizeof(float3)
-        return vk::RawBufferLoad<float3>(Mesh.VertexBuffer + Index*12);
-	}
+	typedef MeshVertex Vertex;
 
-	float3 FetchVertexPrevPositionFromMesh(GPUSceneMeshCompact Mesh, uint Index, float3 Fallback)
-	{
-        if (Mesh.PrevVertexBuffer == 0)
-            return Fallback;
-
-		// 12 is sizeof(float3)
-        return vk::RawBufferLoad<float3>(Mesh.PrevVertexBuffer + Index*12);
-	}
-	
-    float3 FetchVertexNormalFromMesh(GPUSceneMeshCompact Mesh, uint Index)
+    // Mesh triangles, see MeshClusters.hlsli. Of a cluster id (its LOD in the top bits)...
+    MeshTriangle LoadClusterTriangle(GPUSceneMeshCompact Mesh, uint ClusterId, uint Triangle)
     {
-		// 12 is sizeof(float3)
-        return vk::RawBufferLoad<float3>(Mesh.NormalsBuffer + Index*12);
-    }
-	
-    float4 FetchVertexTangentFromMesh(GPUSceneMeshCompact Mesh, uint Index)
-    {
-		// 16 is sizeof(float4)
-        return vk::RawBufferLoad<float4>(Mesh.TangentsBuffer + Index*16);
+        return LoadMeshClusterTriangle(GPUSceneScene[0].GeometryPool, Mesh.Geometry, ClusterId, Triangle);
     }
 
-    float2 FetchVertexUVFromMesh(GPUSceneMeshCompact Mesh, uint Index)
+    // ...and of the LOD rays trace: Triangle is a hit's PrimitiveIndex()
+    MeshTriangle LoadHitTriangle(GPUSceneMeshCompact Mesh, uint Triangle)
     {
-		// 8 is sizeof(float2)
-        return vk::RawBufferLoad<float2>(Mesh.Uv1Buffer + Index*8);
+        const uint LOD = LoadMeshGeometry(Mesh.Geometry).RayTracingLOD;
+        return LoadMeshTriangle(GPUSceneScene[0].GeometryPool, Mesh.Geometry, LOD, Triangle);
     }
 
-    float2 FetchVertexUV2FromMesh(GPUSceneMeshCompact Mesh, uint Index)
+    Vertex FetchVertex(MeshTriangle Triangle, uint Corner)
     {
-        if (Mesh.Uv2Buffer != 0)
-        {
-			// 8 is sizeof(float2)
-			return vk::RawBufferLoad<float2>(Mesh.Uv2Buffer + Index*8);
-        }
-
-        return float2(0,0);
+        return LoadMeshTriangleVertex(GPUSceneScene[0].GeometryPool, Triangle, Corner);
     }
 
-    uint FetchVertexMaterialFromMesh(GPUSceneMeshCompact Mesh, uint Index)
+    // For vertex shaders of cluster draws: SV_VertexID is the vertex's index in the LOD
+    struct ClusterVertexSource
     {
-		// TODO: per-vertex materials
-        return Mesh.MaterialId;
-    }
-	
-    Vertex FetchVertexByIndex(uint ObjectId, uint Index)
-    {
-        GPUSceneMeshCompact mesh = GPUSceneMeshes[NonUniformResourceIndex(ObjectId)];
+        MeshGeometry Geometry;
+        MeshLOD      LOD;
+        uint         Cluster;
+    };
 
-        Vertex vertex;
-        vertex.Position       = FetchVertexPositionFromMesh(mesh, Index);
-        vertex.PrevPosition   = FetchVertexPrevPositionFromMesh(mesh, Index, vertex.Position);
-        vertex.Normal         = FetchVertexNormalFromMesh(mesh, Index);
-        vertex.TangentAndSign = FetchVertexTangentFromMesh(mesh, Index);
-        vertex.UV             = FetchVertexUVFromMesh(mesh, Index);
-        vertex.UV2            = FetchVertexUV2FromMesh(mesh, Index);
-        vertex.MaterialId     = FetchVertexMaterialFromMesh(mesh, Index);
-        return vertex;
-    }
-	
-	// reads index by VertexIndex
-    Vertex FetchVertex(uint ObjectId, uint VertexIndex)
+    ClusterVertexSource LoadClusterVertexSource(GPUSceneMeshCompact Mesh, uint ClusterId)
     {
-        uint index = FetchIndex(ObjectId, VertexIndex);
-        return FetchVertexByIndex(ObjectId, index);
+        ClusterVertexSource Result;
+        Result.Geometry = LoadMeshGeometry(Mesh.Geometry);
+        Result.LOD      = LoadMeshLOD(Mesh.Geometry, ClusterId >> MESH_CLUSTER_LOD_SHIFT);
+        Result.Cluster  = ClusterId & MESH_CLUSTER_INDEX_MASK;
+        return Result;
     }
 
-    // FetchVertex of a mesh that may not be in GPUSceneMeshes (foliage)
-    Vertex FetchVertexFromMesh(GPUSceneMeshCompact Mesh, uint VertexIndex)
+    float3 FetchClusterPosition(ClusterVertexSource Source, uint VertexId)
     {
-        const uint Index = vk::RawBufferLoad<uint>(Mesh.IndexBuffer + VertexIndex * 4);
+        return LoadMeshPosition(GPUSceneScene[0].GeometryPool, Source.Geometry, Source.LOD, VertexId);
+    }
 
-        Vertex vertex;
-        vertex.Position       = FetchVertexPositionFromMesh(Mesh, Index);
-        vertex.PrevPosition   = FetchVertexPrevPositionFromMesh(Mesh, Index, vertex.Position);
-        vertex.Normal         = FetchVertexNormalFromMesh(Mesh, Index);
-        vertex.TangentAndSign = FetchVertexTangentFromMesh(Mesh, Index);
-        vertex.UV             = FetchVertexUVFromMesh(Mesh, Index);
-        vertex.UV2            = FetchVertexUV2FromMesh(Mesh, Index);
-        vertex.MaterialId     = FetchVertexMaterialFromMesh(Mesh, Index);
-        return vertex;
+    float2 FetchClusterUV(ClusterVertexSource Source, uint VertexId)
+    {
+        const uint64_t Pool = GPUSceneScene[0].GeometryPool;
+        return LoadMeshUV1(Pool, Source.Geometry, Source.LOD, LoadMeshCluster(Pool, Source.LOD, Source.Cluster), VertexId);
+    }
+
+    Vertex FetchClusterVertex(ClusterVertexSource Source, uint VertexId)
+    {
+        const uint64_t Pool = GPUSceneScene[0].GeometryPool;
+        return LoadMeshVertex(Pool, Source.Geometry, Source.LOD, LoadMeshCluster(Pool, Source.LOD, Source.Cluster), VertexId);
     }
 
     ///////////////////////////////////////////////////////////////////////////////////////////
@@ -416,16 +374,30 @@ namespace GPUScene
         return float2(int2(int(V << 16) >> 16, int(V) >> 16)) / 32767.0;
     }
 
-    int LoadFoliagePrototypeMaterial(uint Prototype)
+    uint64_t GetFoliagePrototype(uint Instance)
     {
-        return vk::RawBufferLoad<int>(GPUSceneScene[0].FoliagePrototypes + uint64_t(Prototype) * 64 + 40);
+        const uint Prototype = vk::RawBufferLoad<uint>(GPUSceneScene[0].FoliageInstances + uint64_t(Instance) * 32 + 24);
+        return GPUSceneScene[0].FoliagePrototypes + uint64_t(Prototype) * FOLIAGE_PROTOTYPE_STRIDE;
     }
 
-    // A foliage instance as a mesh: the prototype's buffers placed by the instance. Static: the
-    // previous transform is the current one.
-    GPUSceneMeshCompact LoadFoliageMesh(uint Prototype, uint Instance)
+    GPUFoliagePrototype LoadFoliagePrototype(uint Instance)
     {
-        const uint64_t P = GPUSceneScene[0].FoliagePrototypes + uint64_t(Prototype) * 64;
+        const uint64_t P = GetFoliagePrototype(Instance);
+        const uint4    W = vk::RawBufferLoad<uint4>(P + 8);
+        GPUFoliagePrototype Result;
+        Result.Geometry         = vk::RawBufferLoad<uint64_t>(P, 8);
+        Result.MaterialId       = int(W.x);
+        Result.InstanceCapacity = W.y;
+        Result.FirstDraw        = W.z;
+        Result.FirstSlot        = W.w;
+        return Result;
+    }
+
+    // A foliage instance as a mesh: its prototype's (a layer mesh's primitive) geometry and
+    // material, placed by the instance. Static: the previous transform is the current one.
+    GPUSceneMeshCompact LoadFoliageMesh(uint Instance)
+    {
+        const uint64_t P = GetFoliagePrototype(Instance);
         const uint64_t I = GPUSceneScene[0].FoliageInstances + uint64_t(Instance) * 32;
 
         const float4 PositionScale = vk::RawBufferLoad<float4>(I, 16);
@@ -447,36 +419,42 @@ namespace GPUScene
         Mesh.PrevTransform = Mesh.Transform;
         Mesh.NormalMatrix  = float4x4(float4(R[0], 0), float4(R[1], 0), float4(R[2], 0), float4(0, 0, 0, 1));
 
-        Mesh.VertexBuffer   = vk::RawBufferLoad<uint64_t>(P + 0, 8);
-        Mesh.IndexBuffer    = vk::RawBufferLoad<uint64_t>(P + 8, 8);
-        Mesh.Uv1Buffer      = vk::RawBufferLoad<uint64_t>(P + 16, 8);
-        Mesh.NormalsBuffer  = vk::RawBufferLoad<uint64_t>(P + 24, 8);
-        Mesh.TangentsBuffer = vk::RawBufferLoad<uint64_t>(P + 32, 8);
-        Mesh.MaterialId     = vk::RawBufferLoad<int>(P + 40);
-        Mesh.IndexCount     = vk::RawBufferLoad<uint>(P + 44);
-        Mesh.LightmapId     = -1;
+        Mesh.Geometry   = vk::RawBufferLoad<uint64_t>(P, 8);
+        Mesh.MaterialId = vk::RawBufferLoad<int>(P + 8);
+        Mesh.LightmapId = -1;
         Mesh.Flags = GPUSCENE_MESH_FLAG_MOTION_VALID;
         return Mesh;
     }
 
-    // The mesh and triangle of a (non-empty) visibility buffer texel
-    GPUSceneMeshCompact LoadVisBufferMesh(uint2 Ids, out uint Triangle)
+    // A cluster record's mesh, see MESH_INDEX_FOLIAGE_BIT
+    GPUSceneMeshCompact LoadSceneMesh(uint MeshIndex)
     {
-        if ((Ids.x & VISBUFFER_FOLIAGE_BIT) != 0)
-        {
-            Triangle = Ids.y & VISBUFFER_FOLIAGE_TRIANGLE_MASK;
-            return LoadFoliageMesh(Ids.y >> VISBUFFER_FOLIAGE_TRIANGLE_BITS, Ids.x & ~VISBUFFER_FOLIAGE_BIT);
-        }
-
-        Triangle = Ids.y;
-        return GPUSceneMeshes[NonUniformResourceIndex(Ids.x - 1u)];
+        if ((MeshIndex & MESH_INDEX_FOLIAGE_BIT) != 0)
+            return LoadFoliageMesh(MeshIndex & ~MESH_INDEX_FOLIAGE_BIT);
+        return GPUSceneMeshes[NonUniformResourceIndex(MeshIndex)];
     }
 
-    int LoadVisBufferMaterialId(uint2 Ids)
+    // The cluster of a (non-empty) visibility buffer texel, 1 + (visible cluster slot << 7 |
+    // cluster triangle): x = mesh index, y = cluster id, see MeshClusters.hlsli
+    uint2 LoadVisBufferCluster(uint Id)
     {
-        if ((Ids.x & VISBUFFER_FOLIAGE_BIT) != 0)
-            return LoadFoliagePrototypeMaterial(Ids.y >> VISBUFFER_FOLIAGE_TRIANGLE_BITS);
-        return GPUSceneMeshes[NonUniformResourceIndex(Ids.x - 1u)].MaterialId;
+        return LoadVisibleCluster(GPUSceneScene[0].VisibleClusters, (Id - 1u) >> CLUSTER_SLOT_SHIFT);
+    }
+
+    GPUSceneMeshCompact LoadVisBufferMesh(uint Id, out MeshTriangle Triangle)
+    {
+        const uint2 Record = LoadVisBufferCluster(Id);
+        const GPUSceneMeshCompact Mesh = LoadSceneMesh(Record.x);
+        Triangle = LoadClusterTriangle(Mesh, Record.y, (Id - 1u) & CLUSTER_TRIANGLE_MASK);
+        return Mesh;
+    }
+
+    int LoadVisBufferMaterialId(uint Id)
+    {
+        const uint MeshIndex = LoadVisBufferCluster(Id).x;
+        if ((MeshIndex & MESH_INDEX_FOLIAGE_BIT) != 0)
+            return vk::RawBufferLoad<int>(GetFoliagePrototype(MeshIndex & ~MESH_INDEX_FOLIAGE_BIT) + 8);
+        return GPUSceneMeshes[NonUniformResourceIndex(MeshIndex)].MaterialId;
     }
 
     // Texture coordinates for material sampling. Raster passes use the hardware derivatives;
@@ -826,9 +804,10 @@ namespace GPUScene
             return false;
         }
 
-        Vertex Vert1 = FetchVertex(NonUniformResourceIndex(ObjectId), NonUniformResourceIndex(PrimitiveIndexValue * 3 + 0));
-        Vertex Vert2 = FetchVertex(NonUniformResourceIndex(ObjectId), NonUniformResourceIndex(PrimitiveIndexValue * 3 + 1));
-        Vertex Vert3 = FetchVertex(NonUniformResourceIndex(ObjectId), NonUniformResourceIndex(PrimitiveIndexValue * 3 + 2));
+        const MeshTriangle Triangle = LoadHitTriangle(Mesh, PrimitiveIndexValue);
+        Vertex Vert1 = FetchVertex(Triangle, 0);
+        Vertex Vert2 = FetchVertex(Triangle, 1);
+        Vertex Vert3 = FetchVertex(Triangle, 2);
 
         const float3 P0 = mul(Mesh.Transform, float4(Vert1.Position, 1)).xyz;
         const float3 P1 = mul(Mesh.Transform, float4(Vert2.Position, 1)).xyz;

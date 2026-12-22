@@ -64,13 +64,6 @@ namespace Columbus
 
 	StreamingSystem::StreamingSystem(DeviceVulkan* InDevice) : Device(InDevice)
 	{
-		for (HUploadSlot& Slot : Slots)
-		{
-			Slot.CommandBuffer = Device->CreateCommandBuffer();
-			Slot.Fence = Device->CreateFence(true);
-			Device->SetDebugName(Slot.CommandBuffer, "TextureStreaming");
-		}
-
 		const u64 FeedbackBytes = (u64)GPUResources::MaxTextures * sizeof(u32);
 		std::vector<u8> Zeros((size_t)FeedbackBytes, 0);
 		BufferDesc Desc;
@@ -91,29 +84,7 @@ namespace Columbus
 
 	StreamingSystem::~StreamingSystem()
 	{
-		// the device is idle (DeviceVulkan waits before deleting this): retired images go first,
-		// while the slots' fences RunRetired waits on still exist
-		for (HUploadSlot& Slot : Slots)
-		{
-			if (Slot.bRecording)
-			{
-				Slot.CommandBuffer->End();
-				Slot.bRecording = false;
-			}
-		}
-		RunRetired(true);
-
-		for (HUploadSlot& Slot : Slots)
-		{
-			Device->WaitForFence(Slot.Fence, UINT64_MAX);
-			if (Slot.Staging)
-			{
-				Device->UnmapBuffer(Slot.Staging);
-				Device->DestroyBuffer(Slot.Staging);
-			}
-			delete Slot.CommandBuffer;
-			Slot.Fence.reset();
-		}
+		RunRetired(true); // the device is idle: DeviceVulkan waits before deleting this
 
 		for (Buffer* Readback : FeedbackReadback)
 		{
@@ -273,7 +244,7 @@ namespace Columbus
 		DropMips((u64)std::max(1, CVar_TextureDropMB.GetValue()) * MB, Budget, bHardCap);
 		RequestReads(Budget, bHardCap, FillLimit);
 		RecordFeedbackCopy();
-		SubmitUploads();
+		Device->Uploads.Flush(); // the GPU can start before the next frame is there
 		UpdateStats(Budget);
 	}
 
@@ -286,19 +257,19 @@ namespace Columbus
 		OutEnabled = CVar_TextureFeedback.GetValue() && Textures.Size() > 0 ? 1u : 0u;
 	}
 
-	// The slot about to be recorded was submitted MaxFrames updates ago with the copy of that
-	// frame's feedback: once its fence is signalled the values are in its readback buffer.
+	// The readback buffer about to be used got its frame's feedback MaxFrames updates ago: once
+	// that upload batch is done the values are in it.
 	void StreamingSystem::ReadFeedback()
 	{
 		const bool bWindowEnds = UpdateCount % (u64)std::max(1, CVar_TextureFeedbackWindow.GetValue()) == 0;
 		const int  Bias = CVar_TextureFeedbackBias.GetValue();
 
 		const u32* Values = nullptr;
-		if (FeedbackPending[CurrentSlot])
+		if (FeedbackBatch[CurrentFeedback] != 0)
 		{
-			Device->WaitForFence(Slots[CurrentSlot].Fence, UINT64_MAX);
-			Values = FeedbackMapped[CurrentSlot];
-			FeedbackPending[CurrentSlot] = false;
+			Device->Uploads.Wait(FeedbackBatch[CurrentFeedback]);
+			Values = FeedbackMapped[CurrentFeedback];
+			FeedbackBatch[CurrentFeedback] = 0;
 		}
 
 		for (HStreamedTextureState* State : Textures)
@@ -325,14 +296,13 @@ namespace Columbus
 		}
 	}
 
-	// After the frame's passes wrote it: copy the feedback to this slot's readback buffer and clear
-	// it for the next frame, in this system's command buffer (submitted after the frame's work).
+	// After the frame's passes wrote it: copy the feedback to a readback buffer and clear it for the
+	// next frame, in the upload queue (submitted after the frame's work).
 	void StreamingSystem::RecordFeedbackCopy()
 	{
-		HUploadSlot& Slot = BeginUploads(0);
-		const VkCommandBuffer Cmd = Slot.CommandBuffer->_CmdBuf;
+		const VkCommandBuffer Cmd = Device->Uploads.GetCommandBuffer()->_CmdBuf;
 		const VkBuffer Feedback = static_cast<BufferVulkan*>(FeedbackBuffer)->_Buffer;
-		const VkBuffer Readback = static_cast<BufferVulkan*>(FeedbackReadback[CurrentSlot])->_Buffer;
+		const VkBuffer Readback = static_cast<BufferVulkan*>(FeedbackReadback[CurrentFeedback])->_Buffer;
 		const VkDeviceSize Bytes = (VkDeviceSize)GPUResources::MaxTextures * sizeof(u32);
 
 		VkMemoryBarrier Barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
@@ -352,7 +322,8 @@ namespace Columbus
 		Barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
 		vkCmdPipelineBarrier(Cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &Barrier, 0, nullptr, 0, nullptr);
 
-		FeedbackPending[CurrentSlot] = true;
+		FeedbackBatch[CurrentFeedback] = Device->Uploads.GetOpenBatch();
+		CurrentFeedback = (CurrentFeedback + 1) % (int)std::size(FeedbackBatch);
 	}
 
 	// Which bindless slots follow screen feedback: those materials sample in the passes that report.
@@ -561,7 +532,6 @@ namespace Columbus
 		if (Uploads.empty())
 			return;
 
-		BeginUploads(StagingBytes);
 		u64 Uploaded = 0;
 		for (HStreamedTextureState* State : Uploads)
 		{
@@ -737,8 +707,15 @@ namespace Columbus
 			return false;
 		Device->SetDebugName(NewImage, std::filesystem::path(State.Path).filename().string().c_str());
 
-		HUploadSlot& Slot = BeginUploads(0);
-		CommandBufferVulkan* Cmd = Slot.CommandBuffer;
+		HUploadQueue::HStaging Staging;
+		if (NewMipBytes != nullptr)
+		{
+			Staging = Device->Uploads.Stage(NewMipBytes->size(), 16);
+			memcpy(Staging.Mapped, NewMipBytes->data(), NewMipBytes->size());
+		}
+		CommandBufferVulkan* Cmd = Device->Uploads.GetCommandBuffer();
+		Device->Uploads.Use(static_cast<TextureVulkan*>(NewImage)->_Image);
+		Device->Uploads.Use(static_cast<TextureVulkan*>(Texture)->_Image);
 		Cmd->TransitionImageLayout(NewImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 		Cmd->TransitionImageLayout(Texture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
@@ -752,13 +729,7 @@ namespace Columbus
 		Cmd->CopyImage(Texture, NewImage, iVector3(0), iVector3(0), SharedSize, SrcRange, DstRange);
 
 		if (NewMipBytes != nullptr)
-		{
-			const u64 Bytes = NewMipBytes->size();
-			COLUMBUS_ASSERT(Slot.StagingUsed + Bytes <= Slot.StagingSize);
-			memcpy(Slot.StagingMapped + Slot.StagingUsed, NewMipBytes->data(), (size_t)Bytes);
-			Cmd->CopyBufferToImageMip(Slot.Staging, Slot.StagingUsed, NewImage, 0);
-			Slot.StagingUsed += AlignUp(Bytes, 16);
-		}
+			Cmd->CopyBufferToImageMip(Staging.Memory, Staging.Offset, NewImage, 0);
 
 		Cmd->TransitionImageLayout(NewImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 		Cmd->TransitionImageLayout(Texture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -780,54 +751,6 @@ namespace Columbus
 		return true;
 	}
 
-	StreamingSystem::HUploadSlot& StreamingSystem::BeginUploads(u64 StagingBytes)
-	{
-		HUploadSlot& Slot = Slots[CurrentSlot];
-		if (!Slot.bRecording)
-		{
-			// this slot's last submission, MaxFramesInFlight updates ago, is done before reuse
-			Device->WaitForFence(Slot.Fence, UINT64_MAX);
-			Device->ResetFence(Slot.Fence);
-			Slot.StagingUsed = 0;
-
-			if (StagingBytes > Slot.StagingSize)
-			{
-				if (Slot.Staging)
-				{
-					Device->UnmapBuffer(Slot.Staging);
-					Device->DestroyBuffer(Slot.Staging);
-				}
-				BufferDesc Desc;
-				Desc.HostVisible = true;
-				Desc.Size = std::max<u64>(AlignUp(StagingBytes, MB), 4 * MB);
-				Slot.Staging = Device->CreateBuffer(Desc, nullptr);
-				Slot.StagingMapped = (u8*)Device->MapBuffer(Slot.Staging);
-				Slot.StagingSize = Desc.Size;
-				Device->SetDebugName(Slot.Staging, "TextureStreamingStaging");
-			}
-
-			Slot.CommandBuffer->Reset();
-			Slot.CommandBuffer->Begin();
-			Slot.CommandBuffer->BeginDebugMarker("Texture Streaming");
-			Slot.bRecording = true;
-		}
-		COLUMBUS_ASSERT(Slot.StagingUsed + StagingBytes <= Slot.StagingSize); // staging is sized by the first call of the update
-		return Slot;
-	}
-
-	void StreamingSystem::SubmitUploads()
-	{
-		HUploadSlot& Slot = Slots[CurrentSlot];
-		if (!Slot.bRecording)
-			return;
-
-		Slot.CommandBuffer->EndDebugMarker();
-		Slot.CommandBuffer->End();
-		Device->Submit(Slot.CommandBuffer, Slot.Fence, 0, nullptr, 0, nullptr);
-		Slot.bRecording = false;
-		CurrentSlot = (CurrentSlot + 1) % (int)std::size(Slots);
-	}
-
 	void StreamingSystem::RetireImage(Texture2* Texture, u64 Bytes)
 	{
 		Retired.push_back({ Texture, UpdateCount, Bytes });
@@ -835,27 +758,19 @@ namespace Columbus
 	}
 
 	// A replaced image is read by the frames already submitted, by the descriptor set copies until
-	// each is rewritten at its frame's start, and by the copy that replaced it: all of that is done
-	// MaxFramesInFlight + 1 frames later, and every upload slot's fence then covers the copy.
+	// each is rewritten at its frame's start, and by the copy that replaced it: the frames are done
+	// MaxFramesInFlight + 1 frames later, and DestroyTexture waits for the copy if it has to.
 	void StreamingSystem::RunRetired(bool bAll)
 	{
 		if (Retired.empty())
 			return;
 
-		bool bWaited = false;
 		size_t Kept = 0;
 		for (size_t i = 0; i < Retired.size(); i++)
 		{
 			HRetiredImage& Entry = Retired[i];
 			if (bAll || UpdateCount - Entry.Frame > (u64)MaxFramesInFlight + 1)
 			{
-				if (!bWaited)
-				{
-					for (HUploadSlot& Slot : Slots)
-						if (!Slot.bRecording)
-							Device->WaitForFence(Slot.Fence, UINT64_MAX);
-					bWaited = true;
-				}
 				Device->DestroyTexture(Entry.Texture);
 				delete Entry.Texture;
 				RetiredBytes -= Entry.Bytes;

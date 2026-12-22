@@ -106,7 +106,7 @@ void RayGen()
 		Ray.Direction = Direction;
 		Ray.TMax      = 5000;
 		RayPayload Payload;
-		TraceRay(AccelerationStructure, RAY_FLAG_FORCE_OPAQUE, 0xff, 0, 0, 0, Ray, Payload);
+		TraceRay(AccelerationStructure, RAY_FLAG_FORCE_OPAQUE, RT_INSTANCE_MASK_VISIBLE, 0, 0, 0, Ray, Payload);
 
 		if (Payload.HitDistance < 0)
 		{

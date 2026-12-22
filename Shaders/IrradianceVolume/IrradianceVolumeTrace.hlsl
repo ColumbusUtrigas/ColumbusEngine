@@ -62,7 +62,7 @@ void RGS()
 		Ray.TMax = 5000.0;
 
 		RayPayload Payload = (RayPayload)0;
-		TraceRay(SceneTLAS, RAY_FLAG_NONE, 0xFF, 0, 0, 0, Ray, Payload);
+		TraceRay(SceneTLAS, RAY_FLAG_NONE, RT_INSTANCE_MASK_VISIBLE, 0, 0, 0, Ray, Payload);
 
 		float Distance = 1e27;
 		if (Payload.HitDistance >= 0.0)
@@ -91,7 +91,7 @@ void RGS()
 		Ray.TMax = 5000.0;
 
 		RayPayload Payload = (RayPayload)0;
-		TraceRay(SceneTLAS, RAY_FLAG_NONE, 0xFF, 0, 0, 0, Ray, Payload);
+		TraceRay(SceneTLAS, RAY_FLAG_NONE, RT_INSTANCE_MASK_VISIBLE, 0, 0, 0, Ray, Payload);
 
 		float Distance = Payload.HitDistance >= 0.0 ? Payload.HitDistance : 1e27;
 		IrradianceFixedRayDataBuffer[RayDataIndex].Distance = Distance;

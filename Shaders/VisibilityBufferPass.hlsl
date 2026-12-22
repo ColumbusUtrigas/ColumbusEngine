@@ -1,10 +1,9 @@
 #pragma pack_matrix(row_major)
 
-// Visibility buffer raster pass: depth and (instance, triangle) ids, see VisibilityBuffer.hlsli.
-// Meshes are drawn indexed: SV_VertexID is the vertex index.
+// Visibility buffer raster pass: depth and (visible cluster, triangle) ids, see VisibilityBuffer.hlsli.
+// Meshes and foliage are drawn as visible clusters (MeshClusters.hlsli), a multi-draw command each: the
+// instance is the cluster's slot, SV_VertexID the vertex in the LOD's streams.
 // OVERDRAW_STATS is a debug replay of the same draws that counts shading work per pixel instead.
-// FOLIAGE draws procedural foliage instanced: ObjectId is the prototype, instances start at InstanceBase
-// (see Graphics/Foliage.h).
 
 #include "GPUScene.hlsli"
 #include "Common.hlsli"
@@ -12,13 +11,6 @@
 #include "SH.hlsli"
 #include "Lightmaps/LightmapSH.hlsli"
 #include "VisibilityBuffer.hlsli"
-
-[[vk::push_constant]]
-struct _Params
-{
-    uint ObjectId;
-    uint InstanceBase; // FOLIAGE
-} Parameters;
 
 #if OVERDRAW_STATS
 // Counted per pixel over all draws, in submission order:
@@ -36,10 +28,7 @@ struct _Params
 struct VS_TO_PS
 {
     float4 Pos : SV_POSITION;
-    nointerpolation uint ObjectId : COLOR2; // push constants are vertex-stage only
-#if FOLIAGE
-    nointerpolation uint Instance : COLOR3;
-#endif
+    nointerpolation uint Slot : COLOR2; // of the cluster
 #if ALPHA_MASKED
     float2 Uv1 : TEXCOORD0;
     nointerpolation uint MaterialId : COLOR0;
@@ -50,19 +39,16 @@ VS_TO_PS VSMain(uint VertexId : SV_VertexID, uint InstanceId : SV_InstanceID)
 {
     VS_TO_PS Out;
 
-#if FOLIAGE
-    Out.Instance = Parameters.InstanceBase + InstanceId;
-    const GPUSceneMeshCompact Mesh = GPUScene::LoadFoliageMesh(Parameters.ObjectId, Out.Instance);
-#else
-    const GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[Parameters.ObjectId];
-#endif
-    const float4 Position = mul(Mesh.Transform, float4(GPUScene::FetchVertexPositionFromMesh(Mesh, VertexId), 1));
+    const uint2 Record = LoadVisibleCluster(GPUScene::GPUSceneScene[0].VisibleClusters, InstanceId);
+    const GPUSceneMeshCompact Mesh = GPUScene::LoadSceneMesh(Record.x);
+    Out.Slot = InstanceId;
+    const GPUScene::ClusterVertexSource Source = GPUScene::LoadClusterVertexSource(Mesh, Record.y);
+    const float4 Position = mul(Mesh.Transform, float4(GPUScene::FetchClusterPosition(Source, VertexId), 1));
 
-    Out.Pos      = mul(GPUScene::GPUSceneScene[0].CameraCur.ViewProjectionMatrix, Position) * float4(1, -1, 1, 1);
-    Out.ObjectId = Parameters.ObjectId;
+    Out.Pos = mul(GPUScene::GPUSceneScene[0].CameraCur.ViewProjectionMatrix, Position) * float4(1, -1, 1, 1);
 
 #if ALPHA_MASKED
-    Out.Uv1        = GPUScene::FetchVertexUVFromMesh(Mesh, VertexId);
+    Out.Uv1        = GPUScene::FetchClusterUV(Source, VertexId);
     Out.MaterialId = Mesh.MaterialId;
 #endif
 
@@ -116,17 +102,13 @@ void PSMain(VS_TO_PS In, uint Coverage : SV_Coverage)
 
 #else
 
-uint2 PSMain(VS_TO_PS In, uint PrimitiveId : SV_PrimitiveID) : SV_Target0
+uint PSMain(VS_TO_PS In, uint PrimitiveId : SV_PrimitiveID) : SV_Target0
 {
 #if ALPHA_MASKED
     clip(SampleAlphaCoverage(In));
 #endif
 
-#if FOLIAGE
-    return EncodeVisBufferFoliage(In.Instance, In.ObjectId, PrimitiveId);
-#else
-    return EncodeVisBuffer(In.ObjectId, PrimitiveId);
-#endif
+    return EncodeVisBuffer(In.Slot, PrimitiveId);
 }
 
 #endif

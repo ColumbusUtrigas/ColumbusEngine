@@ -1,5 +1,6 @@
 #include "CommandBufferVulkan.h"
 #include "Graphics/GPUResources.h"
+#include "Graphics/BLASSystem.h"
 #include "Graphics/StreamingSystem.h"
 
 #include "Common/Image/Image.h"
@@ -86,7 +87,9 @@ namespace Columbus
 		_DeviceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 		_Vulkan11Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
 		_Vulkan11Features.pNext = &_Vulkan12Features;
-		_DeviceFeatures.pNext = &_Vulkan11Features;
+		_IndexTypeUint8Features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_KHR };
+		_IndexTypeUint8Features.pNext = &_Vulkan11Features;
+		_DeviceFeatures.pNext = &_IndexTypeUint8Features;
 
 		vkGetPhysicalDeviceFeatures2(PhysicalDevice, &_DeviceFeatures);
 
@@ -109,6 +112,9 @@ namespace Columbus
 		COLUMBUS_ASSERT(_Vulkan12Features.descriptorBindingPartiallyBound);
 		COLUMBUS_ASSERT(_Vulkan12Features.descriptorBindingUpdateUnusedWhilePending); // shared bindless set, see GPUResources
 		COLUMBUS_ASSERT(_Vulkan12Features.bufferDeviceAddress);
+		COLUMBUS_ASSERT(_Vulkan12Features.drawIndirectCount); // GPU-driven cluster draws
+		COLUMBUS_ASSERT(_DeviceFeatures.features.multiDrawIndirect);
+		COLUMBUS_ASSERT(_IndexTypeUint8Features.indexTypeUint8); // 8-bit cluster triangle indices, see GPUResources' geometry pool
 #if ENABLE_RAY_TRACING
 		// TOOD: make some features optional
 		COLUMBUS_ASSERT(_RayTracingFeatures.rayTracingPipeline);
@@ -172,6 +178,9 @@ namespace Columbus
 
 			return false;
 		};
+
+		// 8-bit indices: KHR (Vulkan 1.4 core) or the EXT it was promoted from, same feature struct
+		extensions.push_back(IsDeviceExtensionSupported(VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME) ? VK_KHR_INDEX_TYPE_UINT8_EXTENSION_NAME : VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME);
 
 		if (IsVulkanDebugEnabled() && IsDeviceExtensionSupported(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME))
 		{
@@ -239,9 +248,7 @@ namespace Columbus
 		_Profiler.Device = this;
 		_Profiler.Init();
 
-		// initialise upload ring
-		UploadRing.Device = this;
-		UploadRing.Init();
+		Uploads.Init(this);
 
 		// initialise default textures
 		{
@@ -269,10 +276,14 @@ namespace Columbus
 
 	DeviceVulkan::~DeviceVulkan()
 	{
+		Uploads.WaitIdle();
 		VK_CHECK(vkDeviceWaitIdle(_Device));
 
 		delete Streaming;
 		Streaming = nullptr;
+
+		delete BLASes;
+		BLASes = nullptr;
 
 		delete Resources;
 		Resources = nullptr;
@@ -382,7 +393,7 @@ namespace Columbus
 		DefaultTextures.Transparent = nullptr;
 
 		_Profiler.Shutdown();
-		UploadRing.Shutdown();
+		Uploads.Shutdown();
 
 		VmaTotalStatistics TotalStats{};
 		vmaCalculateStatistics(_Allocator, &TotalStats);
@@ -773,55 +784,10 @@ namespace Columbus
 		vkUpdateDescriptorSets(_Device, 1, &write, 0, nullptr);
 	}
 
-	// TODO: REMOVE
-	struct StagingBufferVulkan
-	{
-		VkBuffer Buffer;
-		VmaAllocation Allocation;
-	};
-
-	// TODO: REMOVE
-	StagingBufferVulkan CreateStagingBufferVulkanInternal(VmaAllocator allocator, size_t size, size_t align, const void* data)
-	{
-		StagingBufferVulkan buffer;
-
-		VkBufferCreateInfo bufferInfo = {};
-		bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		bufferInfo.size = size + align;
-		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-
-		VmaAllocationCreateInfo vmaallocInfo = {};
-		vmaallocInfo.usage = VMA_MEMORY_USAGE_AUTO;
-		vmaallocInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
-		vmaallocInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-
-		VK_CHECK(vmaCreateBufferWithAlignment(allocator, &bufferInfo, &vmaallocInfo, align,
-			&buffer.Buffer,
-			&buffer.Allocation,
-			nullptr));
-
-		if (data != nullptr)
-		{
-			void* mapped;
-			VK_CHECK(vmaMapMemory(allocator, buffer.Allocation, &mapped));
-			memcpy(mapped, data, size);
-			vmaUnmapMemory(allocator, buffer.Allocation);
-		}
-
-		return buffer;
-	}
-
-	// TODO: REMOVE
-	void DestroyStagingBufferVulkanInternal(VmaAllocator allocator, StagingBufferVulkan& buf)
-	{
-		vmaDestroyBuffer(allocator, buf.Buffer, buf.Allocation);
-	}
-
 	Buffer* DeviceVulkan::CreateBuffer(const BufferDesc& Desc, const void* InitialData)
 	{
 		// TODO: Enhance buffer creation
 		auto result = new BufferVulkan(Desc);
-		StagingBufferVulkan staging;
 
 		VkBufferCreateInfo bufferInfo = {};
 		bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -845,9 +811,6 @@ namespace Columbus
 
 		if (InitialData != nullptr)
 		{
-			if (!Desc.HostVisible)
-				staging = CreateStagingBufferVulkanInternal(_Allocator, Desc.Size, Desc.Alignment, InitialData);
-
 			bufferInfo.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 		}
 
@@ -914,16 +877,7 @@ namespace Columbus
 			}
 			else
 			{
-				auto copyCmdBuf = CreateCommandBufferShared();
-				copyCmdBuf->Begin();
-				VkBufferCopy copy = vk::BufferCopy(0, 0, Desc.Size + Desc.Alignment);
-				vkCmdCopyBuffer(copyCmdBuf->_CmdBuf, staging.Buffer, result->_Buffer, 1, &copy);
-				copyCmdBuf->End();
-
-				Submit(copyCmdBuf.get());
-				QueueWaitIdle();
-
-				DestroyStagingBufferVulkanInternal(_Allocator, staging);
+				Uploads.UploadBuffer(result, 0, InitialData, Desc.Size);
 			}
 		}
 
@@ -937,6 +891,7 @@ namespace Columbus
 
 		auto vkbuf = static_cast<BufferVulkan*>(Buf);
 		COLUMBUS_ASSERT(vkbuf);
+		Uploads.WaitFor(vkbuf->_Buffer);
 
 		RemoveProfilingMemory(MemoryCounter_Vulkan_AllocatedBuffers, Buf->GetSize());
 		if (Buf->GetDesc().HostVisible)
@@ -1090,10 +1045,6 @@ namespace Columbus
 	{
 		auto result = _CreateTexture(Desc);
 
-		auto copyCmdBuf = CreateCommandBufferShared();
-		copyCmdBuf->Reset();
-		copyCmdBuf->Begin();
-
 		VkImageLayout newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
 		switch (Desc.Usage)
@@ -1123,18 +1074,15 @@ namespace Columbus
 		default: COLUMBUS_ASSERT(false);
 		};
 
-		TransitionImageLayout(copyCmdBuf->_CmdBuf,
+		Uploads.Use(result->_Image);
+		TransitionImageLayout(Uploads.GetCommandBuffer()->_CmdBuf,
 				result->_Image, result->_Layout, newLayout,
-			0, 0,
-			VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+			0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 			TextureUtils::TextureLayerCount(Desc), Desc.Format, Desc.Mips
 		);
 
 		result->_Layout = newLayout;
-
-		copyCmdBuf->End();
-		Submit(copyCmdBuf.get());
-		QueueWaitIdle();
 
 		return result;
 	}
@@ -1167,8 +1115,6 @@ namespace Columbus
 		TextureVulkan* vktex = static_cast<TextureVulkan*>(Tex);
 		TextureDesc2 Desc = Tex->GetDesc();
 
-		// TODO: support async transfer
-
 		Image Img; // dummy image for size calculations
 		Img.Width = Desc.Width;
 		Img.Height = Desc.Height;
@@ -1193,14 +1139,13 @@ namespace Columbus
 			UploadBytes = Img.GetSize((u32)Mip);
 		}
 
-		StagingBufferVulkan staging;
-		staging = CreateStagingBufferVulkanInternal(_Allocator, UploadBytes, 0, Data);
+		// aligned for every texel format, 12-byte ones included
+		const HUploadQueue::HStaging Staging = Uploads.Stage(UploadBytes, 48);
+		memcpy(Staging.Mapped, Data, UploadBytes);
+		const VkCommandBuffer Cmd = Uploads.GetCommandBuffer()->_CmdBuf;
+		Uploads.Use(vktex->_Image);
 
-		auto copyCmdBuf = CreateCommandBufferShared();
-		copyCmdBuf->Reset();
-		copyCmdBuf->Begin();
-
-		TransitionImageLayout(copyCmdBuf->_CmdBuf,
+		TransitionImageLayout(Cmd,
 			vktex->_Image,
 			vktex->_Layout,
 			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1219,7 +1164,7 @@ namespace Columbus
 				const u32 CurrentMip = FirstMip + MipIndex;
 				const u32 ImageLayer = FirstLayer + CurrentLayer;
 				VkBufferImageCopy Region{};
-				Region.bufferOffset = bUploadWholeTexture ? Img.GetOffset(ImageLayer, CurrentMip) : 0;
+				Region.bufferOffset = Staging.Offset + (bUploadWholeTexture ? Img.GetOffset(ImageLayer, CurrentMip) : 0);
 				Region.bufferRowLength = 0;
 				Region.bufferImageHeight = 0;
 				Region.imageSubresource.aspectMask = TextureFormatToAspectMaskVk(Desc.Format);
@@ -1236,29 +1181,23 @@ namespace Columbus
 			}
 		}
 
-		vkCmdCopyBufferToImage(copyCmdBuf->_CmdBuf,
-			staging.Buffer,
+		vkCmdCopyBufferToImage(Cmd,
+			static_cast<BufferVulkan*>(Staging.Memory)->_Buffer,
 			vktex->_Image,
 			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 			(u32)regions.size(),
 			regions.data()
 		);
 
-		TransitionImageLayout(copyCmdBuf->_CmdBuf,
+		TransitionImageLayout(Cmd,
 			vktex->_Image,
 			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 			TextureUtils::TextureLayerCount(Desc), Desc.Format, Desc.Mips
 		);
 		vktex->_Layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-		copyCmdBuf->End();
-		Submit(copyCmdBuf.get());
-		QueueWaitIdle();
-
-		DestroyStagingBufferVulkanInternal(_Allocator, staging);
 	}
 
 	void UploadTextureData(Texture2* Tex, int Mip, int NumMips, const void* Data)
@@ -1318,6 +1257,7 @@ namespace Columbus
 		}
 
 		auto* Texture = static_cast<TextureVulkan*>(Tex);
+		Uploads.WaitFor(Texture->_Image);
 		for (TextureViewVulkan* View : Texture->_CachedViews)
 		{
 			vkDestroyImageView(_Device, View->_View, nullptr);
@@ -1541,7 +1481,7 @@ namespace Columbus
 	{
 		_Profiler.BeginFrame();
 		_CBufPool.BeginFrame();
-		UploadRing.BeginFrame();
+		Uploads.BeginFrame();
 
 		// run deferred destroy logic
 
@@ -1564,6 +1504,10 @@ namespace Columbus
 		if (Resources)
 		{
 			Resources->BeginFrame();
+		}
+		if (BLASes)
+		{
+			BLASes->BeginFrame();
 		}
 	}
 
@@ -1603,6 +1547,7 @@ namespace Columbus
 	void DeviceVulkan::Submit(CommandBufferVulkan* Buffer, SPtr<FenceVulkan> fence, uint32_t waitSemaphoresCount, VkSemaphore* waitSemaphores, uint32_t signalSemaphoresCount, VkSemaphore* signalSemaphores)
 	{
 		PROFILE_CPU(CpuCounter_Vulkan_SubmitTime);
+		Uploads.Flush(); // what is submitted sees them
 
 		VkPipelineStageFlags waitStages[] = {
 			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -1634,6 +1579,7 @@ namespace Columbus
 	void DeviceVulkan::Submit(CommandBufferVulkan* Buffer)
 	{
 		PROFILE_CPU(CpuCounter_Vulkan_SubmitTime);
+		Uploads.Flush(); // what is submitted sees them
 
 		VkSubmitInfo submit_info;
 		submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1652,6 +1598,7 @@ namespace Columbus
 	void DeviceVulkan::QueueWaitIdle()
 	{
 		PROFILE_CPU(CpuCounter_Vulkan_QueueWaitIdleTime);
+		Uploads.Flush();
 
 		VK_CHECK(vkQueueWaitIdle(_ComputeQueue));
 	}

@@ -51,15 +51,19 @@ namespace Columbus
 	};
 
 	// Per-primitive dynamic deformation resources owned by a GPU scene primitive proxy.
+	// A deformed (skinned, morphed) instance's own geometry: one range of the geometry pool
+	// with its copy of the mesh header, which points the deformed streams at the outputs here
 	struct GPUMeshDeform
 	{
-		Buffer* Vertices     = nullptr;
-		Buffer* PrevVertices = nullptr;
-		Buffer* Normals      = nullptr;
-		Buffer* Tangents     = nullptr;
-		AccelerationStructure* BLAS = nullptr;
+		GPUPoolRange Range;    // of the geometry pool: all of the below, device addresses
+		u64 Header        = 0; // the instance's own GPUMeshGeometry: the streams and clusters below, the rest the mesh's
+		u64 Positions     = 0; // float3 + packed tangent
+		u64 PrevPositions = 0; // float3 + unused, last frame's
+		u64 Normals       = 0; // packed
+		HGPUBLAS BLAS;         // refitted every frame
 
-		u32 VertexCount = 0;
+		u32 VertexCount  = 0; // LOD 0's: the other LODs use them too
+		u32 ClusterCount = 0; // of all LODs, theirs with posed bounds: after the normals
 		u32 FramesSinceFullBLASBuild = 0;
 	};
 
@@ -78,6 +82,7 @@ namespace Columbus
 		int LightmapAtlasSize = 0;
 		Vector4 LightmapScaleOffset = Vector4(0.0f); // atlas UV = UV2 * xy + zw
 		bool CastShadows        = true; // into shadow maps and shadow rays, see AMeshInstance::CastShadows
+		bool VisibleInMainView  = true; // off: only its shadow is seen, see AMeshInstance::VisibleInMainView
 		u32  DecalLayers        = 1;    // HDecalLayers it receives
 		bool MotionHistoryValid = false;
 		bool UploadedThisFrame  = false;
@@ -91,6 +96,7 @@ namespace Columbus
 		std::span<const Matrix> SkinMatrices;
 		std::span<const float> MorphWeights;
 		bool CastShadows = true;
+		bool VisibleInMainView = true;
 		u32  DecalLayers = 1;
 	};
 
@@ -101,26 +107,18 @@ namespace Columbus
 		Matrix PrevTransform;
 		Matrix NormalMatrix;
 
-		u64 VertexBufferAddress;
-		u64 IndexBufferAddress;
-		u64 Uv1BufferAddress;
-		u64 Uv2BufferAddress;
-		u64 NormalsBufferAddress;
-		u64 TangentsBufferAddress;
-
-		u32 VertexCount;
-		u32 IndexCount;
-
+		u64 GeometryAddress; // GPUMeshGeometry: the mesh's streams, LODs and clusters (a deformed instance's own copy); 0 without
 		int MaterialId;
 		int LightmapId;
 
-		u64 PrevVertexBufferAddress;
-		u32 Flags; // GPUSCENE_MESH_FLAG_*, GPUScene.hlsli: bit 0 motion history valid, bits 8-15 decal layers received
+		u32 Flags; // GPUSCENE_MESH_FLAG_*, GPUScene.hlsli: motion history valid, deformed, casts shadows, shadow only; bits 8-15 decal layers received
 		u32 LightmapAtlasSize;
+		u32 _Pad0;
+		u32 _Pad1;
 		Vector4 LightmapScaleOffset;
 	};
 
-	static_assert(sizeof(GPUSceneMeshCompact) == 288, "GPUSceneMeshCompact must match shader layout");
+	static_assert(sizeof(GPUSceneMeshCompact) == 240, "GPUSceneMeshCompact must match shader layout");
 
 	struct GPUCamera
 	{
@@ -356,37 +354,110 @@ namespace Columbus
 		// Foliage placed this frame, see GPUFoliageFrame; 0 without
 		u64 FoliageInstances  = 0; // GPUFoliageInstanceCompact[]
 		u64 FoliagePrototypes = 0; // GPUFoliagePrototypeCompact[]
+
+		// GPU-driven cluster draws of the view, see Shaders/MeshClusters.hlsli
+		u64 VisibleClusters = 0; // u32x2 per slot: mesh index (foliage: MESH_INDEX_FOLIAGE_BIT | instance), cluster id
+		u64 GeometryPool    = 0; // GPUResources' geometry pool: every mesh, see Mesh.h
+	};
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// GPU-driven cluster draws, see Graphics/RenderPasses/GeometryRG.cpp and Shaders/ClusterCulling.hlsl
+
+	// A raster view the clusters are culled for: 320 bytes, GPUCullView in ClusterCulling.hlsl
+	struct GPUCullView
+	{
+		Matrix  ViewProjection;
+		Vector4 Origin;    // xyz camera position; w 1 perspective, 0 orthographic
+		Vector4 Direction; // xyz view direction (orthographic); w LOD scale: pixels per unit error at distance 1 (or per unit, orthographic)
+		float   LODErrorPixels = 1.0f;
+		int     ForceLOD = -1;
+		int     LODBias = 0;
+		u32     Flags = 0; // CULL_VIEW_FLAG_*
+		u32     BinBase[4]{};
+		u32     BinCapacity[4]{};
+		u32     BatchBase = 0;
+		u32     BatchCapacity = 0;
+		u32     CounterBase = 0;
+		float   ExcludeLimit = 1.0f; // CullViewFlagExclude: |x|, |y| in Exclude's clip space
+		Matrix  Exclude;             // CullViewFlagExclude: what lies entirely inside this view (the previous cascade) is skipped
+		u32     InstanceBase  = 0;   // the view's mesh list in the cull instances buffer...
+		u32     InstanceCount = ~0u; // ...or ~0u: every mesh
+		u32     PhaseTwoView  = 0;   // CullViewFlagOcclusionPrev: where clusters last frame's HZB hides go
+		u32     HZBMips       = 0;
+		Matrix  OcclusionViewProjection; // CullViewFlagOcclusion: the view the HZB was made with
+		float   ScreenSize[2]{};         // pixels of the depth the HZB was made from
+		u32     HZBSize[2]{};            // mip 0
+	};
+
+	static_assert(sizeof(GPUCullView) == 320, "GPUCullView must match ClusterCulling.hlsl");
+
+	// Bins of cluster draws: a pipeline each
+	enum EClusterBin : u32
+	{
+		ClusterBinOpaque          = 0,
+		ClusterBinMasked          = 1,
+		ClusterBinTwoSided        = 2,
+		ClusterBinMaskedTwoSided  = 3,
+		ClusterBinCount           = 4,
+	};
+
+	enum ECullViewFlags : u32
+	{
+		CullViewFlagShadow    = 1, // CULL_VIEW_FLAG_* in ClusterCulling.hlsl
+		CullViewFlagNoFrustum = 2,
+		CullViewFlagNoCone    = 4,
+		CullViewFlagExclude   = 8,
+		CullViewFlagOcclusion = 16,
+		CullViewFlagOcclusionPrev = 32, // phase 1: last frame's HZB with the meshes' previous transforms
+	};
+
+	// This frame's culled views; the slot and batch ranges are upper bounds from the meshes' LOD 0
+	struct GPUClusterFrame
+	{
+		std::vector<GPUCullView> Views;
+		std::vector<u32> Instances; // the mesh lists of views that have one
+
+		// Occlusion of the main view, see ClusterCulling.hlsl: its phase two view (~0u without),
+		// last frame's HZB (phase 1, null without) and the one this frame builds (phase 2)
+		u32     PhaseTwoView = ~0u;
+		Buffer* HZBPrevious  = nullptr;
+		Buffer* HZBCurrent   = nullptr;
+		u32 SlotCount  = 0;
+		u32 BatchCount = 0;
+
+		// The main view's instanced foliage draws, behind the slots' draw arguments
+		struct FoliageDraws { EClusterBin Bin; u32 First, Count; };
+		std::vector<FoliageDraws> Foliage;
+		u32 FoliageDrawCount = 0;
+		u32 FoliageSlotCount = 0; // behind the views' slots
 	};
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Procedural foliage, see Graphics/Foliage.h. Matches Shaders/GPUScene.hlsli and Shaders/Foliage.
 
-	// A placed clump, written by the generate pass: 32 bytes
+	// A primitive of a placed clump, written by the generate pass: 32 bytes. Culled and drawn as
+	// a mesh with the prototype's geometry and material, see LoadFoliageMesh in GPUScene.hlsli.
 	struct GPUFoliageInstanceCompact
 	{
 		Vector3 Position;
 		float   Scale;
 		u32     Rotation[2]; // quaternion xyzw, snorm16
-		u32     _Pad[2];
+		u32     Prototype;
+		u32     _Pad;
 	};
 	static_assert(sizeof(GPUFoliageInstanceCompact) == 32);
 
-	// One primitive of a layer's mesh: one indirect draw of its layer's instances
+	// One primitive of a layer's mesh, with an instanced draw for each cluster of each of its LODs:
+	// the culling fills the draws in, see PASS 4 of ClusterCulling.hlsl
 	struct GPUFoliagePrototypeCompact
 	{
-		u64 VertexBuffer;
-		u64 IndexBuffer;
-		u64 Uv1Buffer;
-		u64 NormalsBuffer;
-		u64 TangentsBuffer; // 40
+		u64 Geometry; // the mesh's GPUMeshGeometry header
 		i32 MaterialId;
-		u32 IndexCount;
-		u32 Layer;            // its layer's counter
-		u32 InstanceCapacity; // of its layer's slice
-		u32 InstanceBase;
-		u32 _Pad;             // 64
+		u32 InstanceCapacity = 0; // cluster slots per draw
+		u32 FirstDraw = 0;        // in the cluster draw arguments
+		u32 FirstSlot = 0;        // its draws' cluster slots, one draw's after the other's
 	};
-	static_assert(sizeof(GPUFoliagePrototypeCompact) == 64);
+	static_assert(sizeof(GPUFoliagePrototypeCompact) == 24);
 
 	struct GPUFoliageVolumeCompact
 	{
@@ -408,14 +479,14 @@ namespace Columbus
 		float   CellSize;
 		u32     Seed;
 		u32     Volume;
-		u32     Layer;
+		u32     _Pad;
 		float   ScaleMin, ScaleMax, CosMaxSlope, AlignToGround;
 		float   FadeStart, FadeEnd, ShrinkDistance, Keep;
 		Vector4 Bounds; // mesh bounding sphere at scale 1: xyz centre, w radius
-		u32     InstanceBase;
-		u32     InstanceCapacity;
+		u32     FirstPrototype; // the primitives of the layer's mesh
+		u32     PrototypeCount;
 		u32     GroupsX;
-		u32     _Pad;
+		u32     InstanceCapacity; // of all layers together
 		u64     Instances;
 		u64     Volumes;
 	};
@@ -444,22 +515,14 @@ namespace Columbus
 		std::vector<GPUFoliageLayer> Layers;
 	};
 
-	struct GPUFoliageDraw
-	{
-		GPUMeshResource* Resource = nullptr;
-		u32 Prototype = 0;
-		u32 InstanceBase = 0;
-		int AlphaMasked = 0;
-		int TwoSided = 0;
-	};
-
-	// What UploadGPUSceneRG prepared for this frame's foliage passes, see RenderFoliage
+	// What UploadGPUSceneRG prepared for this frame's foliage passes, see PlaceFoliage
 	struct GPUFoliageFrame
 	{
-		std::vector<GPUFoliageGenerateConstants> Dispatches;
-		std::vector<GPUFoliageDraw> Draws;
-		u32 LayerCount = 0;
-		u32 InstanceCount = 0; // reserved slots
+		std::vector<GPUFoliageGenerateConstants> Dispatches; // a layer each; none: no foliage
+		std::vector<GPUFoliagePrototypeCompact>  Prototypes; // draws and slots laid out by PrepareClusterFrame
+		std::vector<HGPUMaterial> Materials;  // per prototype
+		std::vector<u32>          DrawCounts; // per prototype: clusters of all LODs
+		u32 InstanceCapacity = 0;
 	};
 
 	using HStableLightId     = TStableSparseArray<GPULight>::Handle;
@@ -471,15 +534,14 @@ namespace Columbus
 
 	struct GPUScene
 	{
-		static constexpr int MaxMeshes    = 8192;
+		static constexpr int InitialMeshCapacity = 8192; // mesh records and TLAS instances; both grow, see EnsureMeshCapacity
 		static constexpr int MaxGPULights = 8192;
 		static constexpr int MaxDecals        = 8192;
 		static constexpr int MaxVisibleDecals = 2048; // per view, see GatherVisibleDecals: 64 words of decal bits per tile
 		static constexpr int MaxSkinMatrices = 65536;
 		static constexpr int MaxMorphWeights = 65536;
 		static constexpr int MaxFoliageVolumes    = 256;
-		static constexpr int MaxFoliageLayers     = 256;
-		static constexpr int MaxFoliagePrototypes = 1024; // VISBUFFER_FOLIAGE_PROTOTYPE_BITS
+		static constexpr int MaxFoliagePrototypes = 4096; // primitives of all layers in view
 
 		AccelerationStructure* TLAS = nullptr;
 
@@ -526,8 +588,32 @@ namespace Columbus
 		Buffer* FoliagePrototypesBuffer = nullptr;
 		Buffer* FoliageInstancesBuffer = nullptr; // grows on demand, see PrepareFoliageFrame
 
+		// GPU-driven cluster draws, see PrepareClusterFrame; grow on demand
+		static constexpr u32 MaxCullViews = 64;
+		GPUClusterFrame ClusterFrame;
+		Buffer* CullViewsBuffer        = nullptr; // GPUCullView[MaxCullViews]
+		Buffer* ClusterDrawArgsBuffer  = nullptr; // VkDrawIndexedIndirectCommand per slot
+		Buffer* VisibleClustersBuffer  = nullptr; // u32x2 per slot: mesh, cluster id
+		Buffer* ClusterBatchesBuffer   = nullptr; // u32x4 per batch
+		Buffer* CullInstancesBuffer    = nullptr; // GPUClusterFrame::Instances
+
+		// The cull counters of past frames, for the statistics (ReadbackClusterCounters): a
+		// mapped buffer per frame in flight, and how the frame that filled it laid out its views
+		struct HClusterCountersReadback
+		{
+			Buffer*    Buffer = nullptr;
+			const u32* Mapped = nullptr;
+			u32        ViewCount = 0;
+			u32        PhaseTwoView = ~0u;
+			bool       bFilled = false;
+		};
+		static constexpr u32 ClusterReadbackCount = 4; // MaxFramesInFlight + 1
+		HClusterCountersReadback ClusterReadback[ClusterReadbackCount];
+		u64 ClusterReadbackFrame = 0;
+
 		// Set 1 of the GPUScene shaders: the buffers above, GPUResources' materials and the scene
-		// sampler. Made once with the scene (the buffers never move); set 0 is GPUResources' textures.
+		// sampler. Made once with the scene; set 0 is GPUResources' textures. The meshes buffer
+		// moves when it grows (EnsureMeshCapacity), which rewrites its binding.
 		VkDescriptorSetLayout SceneSetLayout = VK_NULL_HANDLE;
 		VkDescriptorSet       SceneSet       = VK_NULL_HANDLE;
 
@@ -546,8 +632,13 @@ namespace Columbus
 
 	public:
 		void Update();
+
+		// Grows the mesh records and the TLAS to hold every mesh; waits for the GPU when it does
+		void EnsureMeshCapacity();
+		u32 MeshCapacity = 0;
 		void SavePreviousMeshTransforms();
-		Box GetMeshBounds(const GPUSceneMesh& Mesh);
+		Box GetMeshBounds(const GPUSceneMesh& Mesh);      // world space, of the current pose
+		Box GetLocalMeshBounds(const GPUSceneMesh& Mesh); // mesh space
 		// Shading mode of the mesh's material in GPUResources; Opaque when it has none.
 		MaterialShadingMode GetShadingMode(const GPUSceneMesh& Mesh) const;
 		void UpdateShadowCaster(HStableMeshId Id, bool Removed = false);

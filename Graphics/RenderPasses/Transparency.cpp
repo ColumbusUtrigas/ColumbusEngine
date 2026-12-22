@@ -1,5 +1,6 @@
 #include "RenderPasses.h"
 #include "Graphics/ShaderCache.h"
+#include "Graphics/GPUResources.h"
 #include "ShaderBytecode/ShaderBytecode.h"
 #include "Math/Quaternion.h"
 #include <algorithm>
@@ -243,7 +244,7 @@ namespace Columbus
 		for (int i = 0; i < Context.Scene->Meshes.Size(); i++)
 		{
 			const GPUSceneMesh& Mesh = Context.Scene->Meshes.Data()[i];
-			if (!IsTransparentMesh(Context.Scene, Mesh))
+			if (!Mesh.VisibleInMainView || !IsTransparentMesh(Context.Scene, Mesh))
 				continue;
 
 			TransparentMeshes.push_back(TransparentMeshDrawItem{
@@ -271,8 +272,7 @@ namespace Columbus
 			ForwardTransparentShader::DrawParameters DrawParams;
 			DrawParams.Object.Value.ObjectId = DrawItem.ObjectId;
 			Context.BindGraphicsParameters<ForwardTransparentShader>(Pipeline, DrawParams);
-			Context.CommandBuffer->BindIndexBuffer(Mesh.MeshResource->Indices, 0);
-			Context.CommandBuffer->DrawIndexed(Mesh.MeshResource->IndicesCount, 1, 0, 0, 0);
+			Context.Device->Resources->DrawMesh(Context.CommandBuffer, *Mesh.MeshResource);
 		}
 	}
 

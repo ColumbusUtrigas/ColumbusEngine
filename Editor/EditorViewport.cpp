@@ -42,8 +42,10 @@ namespace Columbus
 		"Lightmap Diffuse",
 		"Material AO",
 		"Shading Tiles",
+		"Mesh LODs",
+		"Mesh Clusters",
 	};
-	static_assert(std::size(GVisualisationModes) == (size_t)EDeferredRenderVisualisationMode::ShadingTiles + 1,
+	static_assert(std::size(GVisualisationModes) == (size_t)EDeferredRenderVisualisationMode::MeshClusters + 1,
 		"GVisualisationModes must name every EDeferredRenderVisualisationMode, in order");
 
 	static const char* const GGlobalIlluminationModes[] = { "None", "RTGI", "Irradiance Volumes" };
@@ -219,8 +221,7 @@ namespace Columbus
 			{
 				for (const MeshPrimitive& Primitive : Mesh->Primitives)
 				{
-					if (Primitive.GPU.Vertices && Primitive.GPU.Indices && Primitive.GPU.IndicesCount > 0)
-						Debug.AddMesh(ShapeTransform, Primitive.GPU.Vertices, Primitive.GPU.Indices, Primitive.GPU.IndicesCount, WireColour, true);
+					Debug.AddMesh(ShapeTransform, Primitive.GPU, WireColour, true);
 				}
 			}
 			break;
@@ -457,9 +458,7 @@ namespace Columbus
 		Instance.PrimitiveMaterials.reserve(Mesh.Primitives.size());
 		for (MeshPrimitive& Primitive : Mesh.Primitives)
 		{
-			COLUMBUS_ASSERT(Primitive.GPU.Vertices != nullptr);
-			COLUMBUS_ASSERT(Primitive.GPU.Indices != nullptr);
-
+			// no geometry (the pool was full, logged): the primitive just doesn't draw
 			Instance.PrimitiveMaterials.push_back(Primitive.DefaultMaterial.IsValid() ? Primitive.DefaultMaterial->GPU : DefaultMaterial);
 		}
 

@@ -162,20 +162,24 @@ static void TestRasterCoverageShaders(const std::filesystem::path& shaderDirecto
 		return LoadCompiledShaderData(path.string());
 	};
 	const auto ShadowDepth = load("ShadowDepth.csd");
-	const bool HasCoverageAxis = ShadowDepth.PermutationAxes.size() == 1 && ShadowDepth.PermutationAxes[0].Name == "ALPHA_MASKED" &&
-	                             ShadowDepth.PermutationAxes[0].MinValue == 0 && ShadowDepth.PermutationAxes[0].MaxValue == 1;
-	REQUIRE_MSG(HasCoverageAxis && ShadowDepth.Permutations.size() == 2, "Shadow depth requires opaque and masked permutations in one CSD");
+	// axes ALPHA_MASKED 0..1, CLUSTERS 0..1 (cluster draws, or the foliage capture's mesh draws)
+	const bool HasCoverageAxis = ShadowDepth.PermutationAxes.size() == 2 && ShadowDepth.PermutationAxes[0].Name == "ALPHA_MASKED" &&
+	                             ShadowDepth.PermutationAxes[0].MinValue == 0 && ShadowDepth.PermutationAxes[0].MaxValue == 1 &&
+	                             ShadowDepth.PermutationAxes[1].Name == "CLUSTERS" &&
+	                             ShadowDepth.PermutationAxes[1].MinValue == 0 && ShadowDepth.PermutationAxes[1].MaxValue == 1;
+	REQUIRE_MSG(HasCoverageAxis && ShadowDepth.Permutations.size() == 4, "Shadow depth requires opaque and masked permutations, with and without clusters, in one CSD");
 
-	bool FoundOpaque = false;
-	bool FoundMasked = false;
+	bool FoundOpaque[2] = {};
+	bool FoundMasked[2] = {};
 
 	for (const auto& Permutation : ShadowDepth.Permutations)
 	{
-		REQUIRE_MSG(Permutation.AxisValues.size() == 1, "Missing shadow coverage permutation value");
+		REQUIRE_MSG(Permutation.AxisValues.size() == 2, "Missing shadow coverage permutation value");
 		const bool Masked = Permutation.AxisValues[0] == 1;
 		REQUIRE_MSG(Permutation.AxisValues[0] == 0 || Masked, "Invalid shadow coverage permutation value");
+		REQUIRE_MSG(Permutation.AxisValues[1] == 0 || Permutation.AxisValues[1] == 1, "Invalid shadow clusters permutation value");
 
-		bool& FoundPermutation = Masked ? FoundMasked : FoundOpaque;
+		bool& FoundPermutation = (Masked ? FoundMasked : FoundOpaque)[Permutation.AxisValues[1]];
 		REQUIRE_MSG(!FoundPermutation, "Duplicate shadow coverage permutation value");
 		FoundPermutation = true;
 
@@ -199,21 +203,20 @@ static void TestRasterCoverageShaders(const std::filesystem::path& shaderDirecto
 		REQUIRE_MSG(FoundVertex && (FoundPixel == Masked), "Opaque shadows must be vertex-only; masked shadows require vertex and pixel stages");
 	}
 
-	REQUIRE_MSG(FoundOpaque && FoundMasked, "Missing opaque or masked shadow permutation");
+	REQUIRE_MSG(FoundOpaque[0] && FoundOpaque[1] && FoundMasked[0] && FoundMasked[1], "Missing opaque or masked shadow permutation");
 
 	// Visibility buffer: the only geometry pass. Opaque must not discard (early depth stays on);
-	// every pixel stage writes one uint2 id target, except the overdraw replay which writes none.
+	// every pixel stage writes one uint id target, except the overdraw replay which writes none.
 	const auto VisBuffer = load("VisibilityBufferPass.csd");
-	REQUIRE_MSG(VisBuffer.PermutationAxes.size() == 3 && VisBuffer.PermutationAxes[0].Name == "ALPHA_MASKED" &&
+	REQUIRE_MSG(VisBuffer.PermutationAxes.size() == 2 && VisBuffer.PermutationAxes[0].Name == "ALPHA_MASKED" &&
 	            VisBuffer.PermutationAxes[0].MinValue == 0 && VisBuffer.PermutationAxes[0].MaxValue == 1 &&
 	            VisBuffer.PermutationAxes[1].Name == "OVERDRAW_STATS" && VisBuffer.PermutationAxes[1].MinValue == 0 && VisBuffer.PermutationAxes[1].MaxValue == 1 &&
-	            VisBuffer.PermutationAxes[2].Name == "FOLIAGE" && VisBuffer.PermutationAxes[2].MinValue == 0 && VisBuffer.PermutationAxes[2].MaxValue == 1 &&
-	            VisBuffer.Permutations.size() == 8,
-	    "The visibility buffer requires opaque/masked mesh and foliage variants with optional overdraw replay");
+	            VisBuffer.Permutations.size() == 4,
+	    "The visibility buffer requires opaque/masked variants with optional overdraw replay");
 
 	for (const auto& Permutation : VisBuffer.Permutations)
 	{
-		REQUIRE_MSG(Permutation.AxisValues.size() == 3, "Missing visibility buffer coverage, overdraw or foliage permutation value");
+		REQUIRE_MSG(Permutation.AxisValues.size() == 2, "Missing visibility buffer coverage or overdraw permutation value");
 		const bool Masked        = Permutation.AxisValues[0] != 0;
 		const bool OverdrawStats = Permutation.AxisValues[1] != 0;
 		bool FoundPixel = false;
@@ -244,7 +247,7 @@ static void TestRasterCoverageShaders(const std::filesystem::path& shaderDirecto
 				}
 
 				Targets++;
-				REQUIRE_MSG(Output->location == 0 && Output->numeric.vector.component_count == 2, "The visibility buffer writes one uint2 (instance + 1, triangle) target");
+				REQUIRE_MSG(Output->location == 0 && Output->numeric.vector.component_count <= 1, "The visibility buffer writes one uint (1 + slot and triangle) target");
 			}
 
 			REQUIRE_MSG(Targets == (OverdrawStats ? 0u : 1u), "Unexpected visibility buffer render targets");
@@ -627,4 +630,241 @@ TEST_CASE(Rendering, LightShadowPropertiesSerialisation)
 	ALight legacy;
 	Reflection_DeserialiseStructJson(legacy, json);
 	REQUIRE_MSG(legacy.RayTracedShadows, "Legacy lights must default to ray-traced shadows");
+}
+
+// ---- Mesh geometry format (Graphics/Mesh.h) -------------------------------------------------
+
+namespace
+{
+	using namespace Columbus;
+
+	// A bumpy UV sphere, Offset and Scale in mesh units
+	MeshPrimitive MakeTestMesh(float Scale, const Vector3& Offset, float UVScale)
+	{
+		constexpr int Rings = 48, Sides = 64;
+		MeshPrimitive Result;
+		CPUMeshResource& Mesh = Result.CPU;
+		for (int r = 0; r <= Rings; r++)
+			for (int s = 0; s <= Sides; s++)
+			{
+				const float Theta = 3.14159265f * r / Rings, Phi = 6.28318531f * s / Sides;
+				const Vector3 N(sinf(Theta) * cosf(Phi), cosf(Theta), sinf(Theta) * sinf(Phi));
+				Mesh.Vertices.push_back(Offset + N * (Scale * (1.0f + 0.05f * sinf(Phi * 7.0f))));
+				Mesh.Normals.push_back(N);
+				Mesh.Tangents.push_back(Vector4(-sinf(Phi), 0.0f, cosf(Phi), s % 2 ? 1.0f : -1.0f));
+				Mesh.UV1.push_back(Vector2(float(s) / Sides, float(r) / Rings) * UVScale);
+				Mesh.UV2.push_back(Vector2(float(s) / Sides, float(r) / Rings));
+			}
+		for (int r = 0; r < Rings; r++)
+			for (int s = 0; s < Sides; s++)
+			{
+				const u32 A = r * (Sides + 1) + s, B = A + Sides + 1;
+				for (u32 i : { A, B, A + 1, A + 1, B, B + 1 })
+					Mesh.Indices.push_back(i);
+			}
+		// clusters of deformable meshes keep their source vertices, which the checks use
+		Mesh.BoneIndices.resize(Mesh.Vertices.size());
+		Mesh.BoneWeights.resize(Mesh.Vertices.size());
+		return Result;
+	}
+
+	void CheckMeshClusters(const MeshPrimitive& Primitive, u32 ExpectedFlags)
+	{
+		const CPUMeshResource& Mesh = Primitive.CPU;
+		const MeshClusterData& Data = Primitive.Clusters;
+		REQUIRE(Data.IsCurrentFor(Mesh));
+		REQUIRE(Data.LODs.size() > 1);
+		CHECK(Data.Flags == ExpectedFlags);
+
+		for (size_t l = 0; l < Data.LODs.size(); l++)
+		{
+			const MeshLODData& LOD = Data.LODs[l];
+			const u8*  Block = reinterpret_cast<const u8*>(LOD.Block.data());
+			const u16* TriangleClusters = reinterpret_cast<const u16*>(Block + LOD.TriangleClusters);
+			u32 Vertices = 0, Triangles = 0;
+			bool bTable = LOD.TriangleClusters != 0, bIndices = true;
+			for (u32 c = 0; c < LOD.ClusterCount; c++)
+			{
+				const MeshCluster& Cluster = LOD.GetClusters()[c];
+				REQUIRE(Cluster.VertexOffset == Vertices && Cluster.TriangleOffset == Triangles);
+				REQUIRE(Cluster.GetVertexCount() <= MeshClusterMaxVertices && Cluster.GetTriangleCount() <= MeshClusterMaxTriangles);
+				for (u32 t = 0; t < Cluster.GetTriangleCount(); t++)
+				{
+					bTable = bTable && TriangleClusters[Triangles + t] == c;
+					for (int k = 0; k < 3; k++)
+						bIndices = bIndices && LOD.GetTriangles()[(Triangles + t) * 3 + k] < Cluster.GetVertexCount();
+				}
+				Vertices  += Cluster.GetVertexCount();
+				Triangles += Cluster.GetTriangleCount();
+			}
+			CHECK(bTable);
+			CHECK(bIndices);
+			CHECK(Vertices == LOD.VertexCount && Triangles == LOD.TriangleCount);
+			CHECK(Data.MakeTriangleList((u32)l).size() == size_t(LOD.TriangleCount) * 3);
+		}
+
+		// LOD 0 is the source geometry: the same triangles, and vertices within the grids' precision
+		const MeshLODData& LOD = Data.LODs[0];
+		const u8* Block = reinterpret_cast<const u8*>(LOD.Block.data());
+		REQUIRE(LOD.TriangleCount * 3 == Mesh.Indices.size());
+
+		// every LOD's vertices are source vertices, and LOD 0 has them all: deformed instances share them
+		size_t AllVertices = 0;
+		for (const MeshLODData& L : Data.LODs)
+			AllVertices += L.VertexCount;
+		REQUIRE(Data.SourceVertices.size() == AllVertices);
+		std::vector<bool> InLOD0(Mesh.Vertices.size());
+		for (u32 v = 0; v < LOD.VertexCount; v++)
+			InLOD0[Data.SourceVertices[v]] = true;
+		CHECK(std::all_of(Data.SourceVertices.begin(), Data.SourceVertices.end(), [&](u32 v) { return InLOD0[v]; }));
+
+		auto Triangles = [](std::vector<u32> List)
+		{
+			std::vector<std::array<u32, 3>> Result;
+			for (size_t i = 0; i < List.size(); i += 3)
+			{
+				std::array<u32, 3> T{ List[i], List[i + 1], List[i + 2] };
+				std::rotate(T.begin(), std::min_element(T.begin(), T.end()), T.end()); // keeps the winding
+				Result.push_back(T);
+			}
+			std::sort(Result.begin(), Result.end());
+			return Result;
+		};
+		std::vector<u32> List = Data.MakeTriangleList(0);
+		for (u32& Index : List)
+			Index = Data.SourceVertices[Index];
+		CHECK(Triangles(List) == Triangles(Mesh.Indices));
+
+		float PositionError = 0, NormalError = 0, TangentError = 0, UV1Error = 0, UV2Error = 0;
+		bool bSigns = true, bInBounds = true;
+		for (u32 c = 0; c < LOD.ClusterCount; c++)
+		{
+			const MeshCluster& Cluster = LOD.GetClusters()[c];
+			for (u32 v = Cluster.VertexOffset; v < Cluster.VertexOffset + Cluster.GetVertexCount(); v++)
+			{
+				const u32 Source = Data.SourceVertices[v];
+				Vector3 Position;
+				u32 Tangent;
+				if (Data.Flags & MeshFlagFloatPositions)
+				{
+					memcpy(&Position, Block + LOD.Positions + v * 16, 12);
+					memcpy(&Tangent, Block + LOD.Positions + v * 16 + 12, 4);
+				}
+				else
+				{
+					i16 Q[4];
+					memcpy(Q, Block + LOD.Positions + v * 8, 8);
+					Position = Data.PositionCentre + Vector3((float)Q[0], (float)Q[1], (float)Q[2]) * Data.PositionStep;
+					Tangent  = (u16)Q[3];
+				}
+				PositionError = std::max(PositionError, (Position - Mesh.Vertices[Source]).Length());
+				bInBounds = bInBounds && (Position - Vector3(Cluster.Center[0], Cluster.Center[1], Cluster.Center[2])).Length() <= Cluster.Radius * 1.0001f + 1e-5f;
+
+				u32 Normal;
+				memcpy(&Normal, Block + LOD.Normals + v * 4, 4);
+				Vector3 X, Y;
+				const Vector4 T = DecodeMeshTangent(Normal, Tangent);
+				const Vector4 S = Mesh.Tangents[Source];
+				NormalError  = std::max(NormalError, (DecodeMeshNormal(Normal, X, Y) - Mesh.Normals[Source]).Length());
+				TangentError = std::max(TangentError, (Vector3(T.X, T.Y, T.Z) - Vector3(S.X, S.Y, S.Z)).Length());
+				bSigns = bSigns && T.W == S.W;
+
+				Vector2 UV;
+				if (Data.Flags & MeshFlagFloatUV1)
+					memcpy(&UV, Block + LOD.UV1 + v * 8, 8);
+				else
+				{
+					u16 Q[2];
+					memcpy(Q, Block + LOD.UV1 + v * 4, 4);
+					UV = Vector2(Cluster.UVMin[0] + Q[0] * Cluster.UVStep, Cluster.UVMin[1] + Q[1] * Cluster.UVStep);
+				}
+				UV1Error = std::max({ UV1Error, fabsf(UV.X - Mesh.UV1[Source].X), fabsf(UV.Y - Mesh.UV1[Source].Y) });
+				u16 Q[2];
+				memcpy(Q, Block + LOD.UV2 + v * 4, 4);
+				UV2Error = std::max({ UV2Error, fabsf(Q[0] / 65535.0f - Mesh.UV2[Source].X), fabsf(Q[1] / 65535.0f - Mesh.UV2[Source].Y) });
+			}
+		}
+		CHECK(PositionError <= MeshMaxPositionStep);
+		CHECK(NormalError < 1e-4f);
+		CHECK(TangentError < 4e-4f);
+		CHECK(bSigns);
+		CHECK(bInBounds);
+		CHECK(UV1Error <= MeshMaxUVStep * 0.5f);
+		CHECK(UV2Error <= 1.0f / 65535.0f);
+	}
+}
+
+TEST_CASE(Rendering, MeshClusterFormat)
+{
+	MeshPrimitive Small = MakeTestMesh(1.0f, Vector3(3.0f, 0.5f, -2.0f), 1.0f);
+	BuildMeshClusters(Small, {});
+	CheckMeshClusters(Small, 0);
+
+	// too big for the position grid, and UVs for theirs
+	MeshPrimitive Big = MakeTestMesh(200.0f, Vector3(0.0f), 4000.0f);
+	BuildMeshClusters(Big, {});
+	CheckMeshClusters(Big, MeshFlagFloatPositions | MeshFlagFloatUV1);
+}
+
+// Bounds from per-bone bounds hold every posed vertex and are tighter than the whole mesh under every bone
+TEST_CASE(Rendering, SkinnedBoundsPerBone)
+{
+	// a bar along X whose far half swings up: bone 0 holds x < 1, bone 1 x > 1, blended around it
+	std::vector<Vector3> Vertices;
+	std::vector<Vector2> Weights;
+	std::vector<Box> BoneBounds(3, Box(Vector3(FLT_MAX), Vector3(-FLT_MAX)));
+	Box Rest(Vector3(FLT_MAX), Vector3(-FLT_MAX));
+	auto Include = [](Box& B, const Vector3& V) { B.Min = Vector3::Min(B.Min, V); B.Max = Vector3::Max(B.Max, V); };
+	for (int i = 0; i <= 100; i++)
+	{
+		const Vector3 V(i * 0.02f, i % 2 ? 0.05f : -0.05f, 0.0f);
+		const float W = std::clamp((V.X - 0.9f) * 5.0f, 0.0f, 1.0f);
+		Vertices.push_back(V);
+		Weights.push_back(Vector2(1.0f - W, W));
+		Include(Rest, V);
+		if (W < 1.0f) Include(BoneBounds[1], V);
+		if (W > 0.0f) Include(BoneBounds[2], V);
+	}
+	Matrix Skins[2] = { Matrix(1), Matrix(1) };
+	Skins[1].M[0][0] = 0; Skins[1].M[0][1] = -1; Skins[1].M[0][3] = 1; // 90 degrees about (1, 0, 0)
+	Skins[1].M[1][0] = 1; Skins[1].M[1][1] = 0;  Skins[1].M[1][3] = -1;
+
+	const Box Tight = Rest.CalcDeformedBox({}, {}, Skins, BoneBounds);
+	const Box Loose = Rest.CalcDeformedBox({}, {}, Skins);
+	REQUIRE(Tight.IsValid() && Loose.IsValid());
+	for (size_t i = 0; i < Vertices.size(); i++)
+	{
+		const Vector3 P = (Skins[0] * Vector4(Vertices[i], 1)).XYZ() * Weights[i].X + (Skins[1] * Vector4(Vertices[i], 1)).XYZ() * Weights[i].Y;
+		CHECK(P.X >= Tight.Min.X - 1e-5f && P.X <= Tight.Max.X + 1e-5f && P.Y >= Tight.Min.Y - 1e-5f && P.Y <= Tight.Max.Y + 1e-5f);
+	}
+	CHECK(Tight.CalcSize().Length() < Loose.CalcSize().Length() * 0.8f);
+}
+
+// Round coordinates are stored exactly, so meshes of different sizes built to touch still do
+TEST_CASE(Rendering, MeshPositionGridKeepsRoundCoordinates)
+{
+	for (const float Size : { 0.25f, 1.0f, 2.5f, 7.75f, 30.0f })
+	{
+		MeshPrimitive Primitive;
+		CPUMeshResource& Mesh = Primitive.CPU;
+		Mesh.Vertices = { Vector3(0, 0, 0), Vector3(Size, 0, 0), Vector3(Size, 0, Size + 0.5f) }; // flat in Y
+		Mesh.Normals.assign(3, Vector3(0, 1, 0));
+		Mesh.Tangents.assign(3, Vector4(1, 0, 0, 1));
+		Mesh.UV1.assign(3, Vector2(0.0f, 0.0f));
+		Mesh.Indices = { 0, 1, 2 };
+		Mesh.BoneIndices.resize(3);
+		BuildMeshClusters(Primitive, {});
+
+		const MeshClusterData& Data = Primitive.Clusters;
+		REQUIRE(Data.LODs.size() == 1 && (Data.Flags & MeshFlagFloatPositions) == 0);
+		CHECK(Data.PositionStep.Y > 0.0f);
+		for (u32 v = 0; v < 3; v++)
+		{
+			i16 Q[4];
+			memcpy(Q, reinterpret_cast<const u8*>(Data.LODs[0].Block.data()) + Data.LODs[0].Positions + v * 8, 8);
+			const Vector3 Position = Data.PositionCentre + Vector3((float)Q[0], (float)Q[1], (float)Q[2]) * Data.PositionStep;
+			const Vector3 Source   = Mesh.Vertices[Data.SourceVertices[v]];
+			CHECK(Position.X == Source.X && Position.Y == Source.Y && Position.Z == Source.Z);
+		}
+	}
 }

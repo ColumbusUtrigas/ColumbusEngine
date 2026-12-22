@@ -5,6 +5,7 @@
 #include "Core/CVar.h"
 #include "Graphics/ShaderCache.h"
 #include "Graphics/Material.h"
+#include "Graphics/RenderPasses/RenderPasses.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -607,7 +608,7 @@ namespace Columbus
 			const auto&     Mesh     = Scene.Meshes[i];
 			const MaterialShadingMode Mode = Scene.GetShadingMode(Mesh);
 
-			const bool HasGeometry   = Mesh.MeshResource && Mesh.MeshResource->IndicesCount;
+			const bool HasGeometry   = Mesh.MeshResource && Mesh.MeshResource->Geometry != 0;
 			const bool IsTransparent = Mode == MaterialShadingMode::Transparent;
 			const bool IsRefractive  = Mode == MaterialShadingMode::Refractive;
 
@@ -1073,8 +1074,6 @@ namespace Columbus
 		u32    ObjectId;
 	};
 
-	IMPLEMENT_COUNTING_PROFILING_COUNTER("Shadow Triangles", "Shadows", CounterShadowTriangles, true);
-
 	struct ShadowDepthShader
 	{
 		static constexpr const char* Path = "./PrecompiledShaders/ShadowDepth.csd";
@@ -1082,11 +1081,13 @@ namespace Columbus
 		struct Permutation
 		{
 			int AlphaMasked = 0;
+			int Clusters    = 1;
 		};
 
 		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
 		{
 			Builder.Axis("ALPHA_MASKED", &Permutation::AlphaMasked);
+			Builder.Axis("CLUSTERS", &Permutation::Clusters);
 		}
 
 		struct PipelinePermutation
@@ -1117,10 +1118,9 @@ namespace Columbus
 		}
 	};
 
-	static void RenderShadowView(RenderGraphContext& Context, const ShadowDrawView& View, const ShadowDepthShader::Parameters& ShaderParams)
+	// The view's visible clusters (CullClusters): opaque bins, then masked ones
+	static void RenderShadowView(RenderGraphContext& Context, const ShadowDrawView& View, const ShadowDepthShader::Parameters& ShaderParams, const ClusterCullingRG& Culling)
 	{
-		GraphicsPipeline* Pipelines[2]  = {};
-		GraphicsPipeline* BoundPipeline = nullptr;
 		const auto& Tile = View.Tile.Block;
 
 		VkClearAttachment Clear{};
@@ -1137,37 +1137,31 @@ namespace Columbus
 		// Rasterise the guard region too, with the same projection-to-texel mapping.
 		Context.CommandBuffer->SetScissor(Tile.X, Tile.Y, Tile.Size, Tile.Size);
 
-		for (u32 ObjectId : View.Casters)
+		if (View.CullView != ~0u)
 		{
-			const auto&     Mesh     = Context.Scene->Meshes[ObjectId];
-			const bool      Masked   = Context.Scene->GetShadingMode(Mesh) == MaterialShadingMode::Masked;
+			GraphicsPipeline* Pipelines[2] = {
+				GetGraphicsPipeline<ShadowDepthShader>(Context, { 0, 1 }, { View.SlopeBias }),
+				GetGraphicsPipeline<ShadowDepthShader>(Context, { 1, 1 }, { View.SlopeBias }),
+			};
+			GraphicsPipeline* Bound = nullptr;
+			const ShadowDrawConstants Constants{ View.RasterWorldToClip, 0 };
 
-			GraphicsPipeline*& Pipeline = Pipelines[Masked ? 1 : 0];
-
-			if (!Pipeline)
+			DrawClusterBins(Context, Culling, View.CullView, [&](EClusterBin Bin)
 			{
-				Pipeline = GetGraphicsPipeline<ShadowDepthShader>(Context, { Masked ? 1 : 0 }, { View.SlopeBias });
-			}
-
-			// Keep the prepared caster order; sorting is a separate change.
-			if (Pipeline != BoundPipeline)
-			{
+				GraphicsPipeline* Pipeline = Pipelines[(Bin & ClusterBinMasked) != 0 ? 1 : 0];
+				if (Pipeline == Bound)
+					return;
 				Context.CommandBuffer->BindGraphicsPipeline(Pipeline);
 				Context.BindGraphicsParameters<ShadowDepthShader>(Pipeline, ShaderParams);
-				BoundPipeline = Pipeline;
-			}
-
-			ShadowDrawConstants Constants{ View.RasterWorldToClip, ObjectId };
-			Context.CommandBuffer->PushConstantsGraphics(Pipeline, ShaderType::Vertex, 0, sizeof(Constants), &Constants);
-			Context.CommandBuffer->BindIndexBuffer(Mesh.MeshResource->Indices, 0);
-			Context.CommandBuffer->DrawIndexed(Mesh.MeshResource->IndicesCount, 1, 0, 0, 0);
-			AddProfilingCount(CounterShadowTriangles, Mesh.MeshResource->IndicesCount / 3);
+				Context.CommandBuffer->PushConstantsGraphics(Pipeline, ShaderType::Vertex, 0, sizeof(Constants), &Constants);
+				Bound = Pipeline;
+			});
 		}
 
 		*View.RenderedRevision = View.Revision;
 	}
 
-	static void AddShadowAtlasPass(RenderGraph& Graph, RenderGraphTextureRef Atlas, u32 AtlasIndex, std::vector<ShadowDrawView> Views)
+	static void AddShadowAtlasPass(RenderGraph& Graph, RenderGraphTextureRef Atlas, u32 AtlasIndex, std::vector<ShadowDrawView> Views, const ClusterCullingRG& Culling)
 	{
 		RenderPassParameters Parameters;
 		Parameters.DepthStencilAttachment = RenderPassAttachment{ AttachmentLoadOp::Load, Atlas, AttachmentClearValue{ {}, 0, 0 } };
@@ -1176,24 +1170,25 @@ namespace Columbus
 		RenderPassDependencies Dependencies(Graph.Allocator);
 		ShadowDepthShader::Parameters ShaderParams;
 		Dependencies.Bind<ShadowDepthShader>(ShaderParams);
+		AddClusterDrawDependencies(Dependencies, Culling);
 
 		char Name[64];
 		snprintf(Name, sizeof(Name), "ShadowMap Atlas %u", AtlasIndex);
 
 		Graph.AddPass(Name, RenderGraphPassType::Raster, Parameters, Dependencies,
-			[Views = std::move(Views), ShaderParams](RenderGraphContext& Context)
+			[Views = std::move(Views), ShaderParams, Culling](RenderGraphContext& Context)
 			{
 				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterShadowMaps, Context);
 
 				for (const auto& View : Views)
 				{
-					RenderShadowView(Context, View, ShaderParams);
+					RenderShadowView(Context, View, ShaderParams, Culling);
 				}
 			}
 		);
 	}
 
-	void RenderShadowMaps(RenderGraph& Graph, const ShadowFrameData& Frame)
+	void RenderShadowMaps(RenderGraph& Graph, const ShadowFrameData& Frame, const ClusterCullingRG& Culling)
 	{
 		RENDER_GRAPH_SCOPED_MARKER(Graph, "Raster Shadows");
 
@@ -1211,7 +1206,7 @@ namespace Columbus
 
 			if (!Views.empty())
 			{
-				AddShadowAtlasPass(Graph, Frame.Atlases[Atlas], Atlas, std::move(Views));
+				AddShadowAtlasPass(Graph, Frame.Atlases[Atlas], Atlas, std::move(Views), Culling);
 			}
 		}
 	}

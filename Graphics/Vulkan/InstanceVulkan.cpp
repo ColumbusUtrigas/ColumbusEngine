@@ -1,5 +1,6 @@
 #include "InstanceVulkan.h"
 #include "Graphics/GPUResources.h"
+#include "Graphics/BLASSystem.h"
 #include "Graphics/StreamingSystem.h"
 
 bool GVulkanDebugEnabled = false;
@@ -106,6 +107,7 @@ namespace Columbus
 		// TODO: choose the most powerful device
 		auto Result = SPtr<DeviceVulkan>(new DeviceVulkan(devices[0], instance));
 		Result->Resources = new GPUResources(Result.get());
+		Result->BLASes = new BLASSystem(Result.get());
 		Result->Streaming = new StreamingSystem(Result.get());
 		Log::Initialization("Vulkan Device created");
 

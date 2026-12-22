@@ -142,25 +142,6 @@ static bool IsInvisibleWallShapeSupported(const HCollisionShapeDesc& Desc)
 	return false;
 }
 
-static void DeleteCollisionShapeTree(btCollisionShape* Shape)
-{
-	if (Shape == nullptr)
-	{
-		return;
-	}
-
-	if (Shape->isCompound())
-	{
-		btCompoundShape* Compound = static_cast<btCompoundShape*>(Shape);
-		for (int ChildIndex = 0; ChildIndex < Compound->getNumChildShapes(); ChildIndex++)
-		{
-			DeleteCollisionShapeTree(Compound->getChildShape(ChildIndex));
-		}
-	}
-
-	delete Shape;
-}
-
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Invisible Walls
 
@@ -243,7 +224,7 @@ void AInvisibleWall::DestroyPhysicsState()
 		PhysicsBody = nullptr;
 	}
 
-	DeleteCollisionShapeTree(Shape);
+	Physics::DestroyPhysicsShape(Shape);
 	Shape = nullptr;
 }
 

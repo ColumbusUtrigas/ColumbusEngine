@@ -6,6 +6,7 @@
 #include "Core/Serialisation.h"
 #include "Editor/CommonUI.h"
 #include "Editor/EditorPanels.h"
+#include "Graphics/BLASSystem.h"
 #include "Graphics/UIIcons.h"
 #include "Graphics/DebugUI.h"
 #include "Graphics/GPUResources.h"
@@ -1012,6 +1013,7 @@ namespace Columbus
 
 		Preview.BeginFrame();
 		Preview.SetOrbitCamera(Target, 0.01f, 256.0f);
+		Preview.View.DeferredSettings.ForceMeshLOD = MeshState.PreviewLOD;
 
 		if (MeshState.CurrentMesh == nullptr)
 		{
@@ -1024,10 +1026,7 @@ namespace Columbus
 		{
 			for (const MeshPrimitive& Primitive : MeshState.CurrentMesh->Primitives)
 			{
-				if (Primitive.GPU.Vertices && Primitive.GPU.Indices && Primitive.GPU.IndicesCount > 0)
-				{
-					Debug.AddMesh(Matrix(1), Primitive.GPU.Vertices, Primitive.GPU.Indices, Primitive.GPU.IndicesCount, Vector4(0.92f, 0.95f, 1.0f, 0.9f), true, true);
-				}
+				Debug.AddMesh(Matrix(1), Primitive.GPU, Vector4(0.92f, 0.95f, 1.0f, 0.9f), true, true, true, MeshState.PreviewLOD);
 			}
 		}
 
@@ -1058,6 +1057,146 @@ namespace Columbus
 				Vector4(0.12f, 0.78f, 0.84f, 0.10f),
 				Vector4(0.08f, 0.95f, 1.0f, 0.95f));
 		}
+	}
+
+	///////////////////////////////////////////////////////////////////////////////////////////////
+	// Mesh editor: levels of detail
+
+	static int GetMeshLODCount(const Mesh2& Mesh)
+	{
+		size_t Count = 0;
+		for (const MeshPrimitive& Primitive : Mesh.Primitives)
+			Count = std::max(Count, Primitive.Clusters.LODs.size());
+		return (int)Count;
+	}
+
+	// As the Mesh LODs view mode, see VisBufferLODColour
+	static ImVec4 GetMeshLODDebugColour(int LOD)
+	{
+		static constexpr u32 Colours[MeshMaxLODs] = { 0x1AB326, 0xCCCC14, 0xF26B0D, 0xE62E2E, 0xCC1ACC, 0x4066FF, 0x0DBFD9, 0xE6E6E6 };
+		return DebugUI::Srgb(Colours[std::clamp(LOD, 0, (int)MeshMaxLODs - 1)]);
+	}
+
+	static void DrawMeshPreviewLODControls(HMeshEditorState& MeshState)
+	{
+		auto& ViewMode = MeshState.Preview.View.DeferredSettings.VisualisationMode;
+		using EMode = EDeferredRenderVisualisationMode;
+		static constexpr std::pair<const char*, EMode> Modes[] = { { "Lit", EMode::Final }, { "Mesh LODs", EMode::MeshLODs }, { "Mesh Clusters", EMode::MeshClusters } };
+
+		const char* ModeName = "Lit";
+		for (const auto& [Name, Mode] : Modes)
+		{
+			if (Mode == ViewMode)
+				ModeName = Name;
+		}
+		const std::string Label = MeshState.PreviewLOD < 0 ? std::string(ModeName) : std::string(ModeName) + ", LOD " + std::to_string(MeshState.PreviewLOD);
+
+		if (Editor::BeginDropdown("##MeshViewMode", ICON_LAYERS, Label.c_str(), "View mode and level of detail"))
+		{
+			ImGui::PushID("ViewMode");
+			Editor::MenuSection("View mode");
+			for (const auto& [Name, Mode] : Modes)
+			{
+				if (Editor::MenuItem(nullptr, Name, nullptr, ViewMode == Mode, true, true))
+					ViewMode = Mode;
+			}
+			ImGui::PopID();
+
+			ImGui::PushID("LOD");
+			Editor::MenuSection("Level of detail");
+			if (Editor::MenuItem(nullptr, "Automatic", nullptr, MeshState.PreviewLOD < 0, true, true))
+				MeshState.PreviewLOD = -1;
+			const int LODCount = MeshState.CurrentMesh != nullptr ? GetMeshLODCount(*MeshState.CurrentMesh) : 0;
+			for (int LOD = 0; LOD < LODCount; LOD++)
+			{
+				ImGui::PushID(LOD);
+				if (Editor::MenuItem(nullptr, ("LOD " + std::to_string(LOD)).c_str(), nullptr, MeshState.PreviewLOD == LOD, true, true))
+					MeshState.PreviewLOD = LOD;
+				ImGui::PopID();
+			}
+			ImGui::PopID();
+			Editor::EndDropdown();
+		}
+	}
+
+	// All primitives together; one with fewer LODs counts with its last, as it is drawn
+	static void DrawMeshLODTable(HMeshEditorState& MeshState, EngineWorld& World)
+	{
+		const Mesh2& Mesh = *MeshState.CurrentMesh;
+		const int LODCount = GetMeshLODCount(Mesh);
+		if (LODCount == 0)
+		{
+			ImGui::TextDisabled("No geometry.");
+			return;
+		}
+
+		ImGui::PushID("MeshLODs");
+		size_t GeometryBytes = 0;
+		if (ImGui::BeginTable("Table", 7, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
+		{
+			ImGui::TableSetupColumn("LOD", ImGuiTableColumnFlags_WidthStretch, 0.75f);
+			ImGui::TableSetupColumn("Tris", ImGuiTableColumnFlags_WidthStretch, 0.9f);
+			ImGui::TableSetupColumn("Verts", ImGuiTableColumnFlags_WidthStretch, 0.9f);
+			ImGui::TableSetupColumn("Clusters", ImGuiTableColumnFlags_WidthStretch, 0.85f);
+			ImGui::TableSetupColumn("Error", ImGuiTableColumnFlags_WidthStretch, 0.95f);
+			ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthStretch, 0.95f);
+			ImGui::TableSetupColumn("Rays", ImGuiTableColumnFlags_WidthStretch, 0.55f);
+			ImGui::TableHeadersRow();
+
+			for (int LOD = 0; LOD < LODCount; LOD++)
+			{
+				u64   Triangles = 0, Vertices = 0, Clusters = 0, Bytes = 0;
+				float Error = 0.0f;
+				int   Traced = 0;
+				for (const MeshPrimitive& Primitive : Mesh.Primitives)
+				{
+					const auto& LODs = Primitive.Clusters.LODs;
+					if (LODs.empty())
+						continue;
+					const MeshLODData& Data = LODs[std::min<size_t>(LOD, LODs.size() - 1)];
+					Triangles += Data.TriangleCount;
+					Vertices  += Data.VertexCount;
+					Clusters  += Data.ClusterCount;
+					Error      = std::max(Error, Data.Error);
+					if (LOD < (int)LODs.size())
+						Bytes += Data.Block.size() * sizeof(Data.Block[0]);
+					if (Primitive.GPU.GetTracedTriangleCount() > 0 && (int)Primitive.GPU.Header.RayTracingLOD == LOD)
+						Traced++;
+				}
+				GeometryBytes += Bytes;
+
+				ImGui::PushID(LOD);
+				ImGui::TableNextRow();
+				ImGui::TableNextColumn();
+				ImGui::PushStyleColor(ImGuiCol_Text, GetMeshLODDebugColour(LOD));
+				const bool bClicked = ImGui::Selectable(("LOD " + std::to_string(LOD)).c_str(), MeshState.PreviewLOD == LOD, ImGuiSelectableFlags_SpanAllColumns);
+				ImGui::PopStyleColor();
+				if (bClicked)
+					MeshState.PreviewLOD = MeshState.PreviewLOD == LOD ? -1 : LOD;
+				ImGui::SetItemTooltip("Show this LOD in the preview; again for automatic");
+				ImGui::TableNextColumn();
+				ImGui::Text("%llu", (unsigned long long)Triangles);
+				ImGui::TableNextColumn();
+				ImGui::Text("%llu", (unsigned long long)Vertices);
+				ImGui::TableNextColumn();
+				ImGui::Text("%llu", (unsigned long long)Clusters);
+				ImGui::TableNextColumn();
+				ImGui::Text("%.4f", Error);
+				ImGui::TableNextColumn();
+				ImGui::Text("%.1f KB", Bytes / 1024.0);
+				ImGui::TableNextColumn();
+				ImGui::TextUnformatted(Traced > 0 ? "Yes" : "-");
+				ImGui::PopID();
+			}
+			ImGui::EndTable();
+		}
+
+		u64 BLASBytes = 0;
+		for (const MeshPrimitive& Primitive : Mesh.Primitives)
+			BLASBytes += World.Device->BLASes->GetSize(Primitive.GPU.BLAS);
+		Editor::PropertyText("Geometry Memory", "%.1f KB", GeometryBytes / 1024.0);
+		Editor::PropertyText("Ray Tracing Memory", "%.1f KB", BLASBytes / 1024.0);
+		ImGui::PopID();
 	}
 
 	void DrawMeshWorkspace(EngineWorld& World, HMeshEditorState& MeshState, const HDocumentHost<HMeshEditorState>& Host)
@@ -1180,6 +1319,8 @@ namespace Columbus
 							Editor::EndDropdown();
 						}
 						ImGui::SameLine();
+						DrawMeshPreviewLODControls(MeshState);
+						ImGui::SameLine();
 						DrawPreviewLightingControls(MeshState.Preview, "MeshViewportRenderSettings");
 					}
 					EndPreviewOverlay();
@@ -1287,6 +1428,10 @@ namespace Columbus
 
 							ImGui::EndTable();
 						}
+						ImGui::Separator();
+
+						Editor::SectionTitle("Levels of Detail");
+						DrawMeshLODTable(MeshState, World);
 						ImGui::Separator();
 
 						Editor::SectionTitle("Morph Targets");

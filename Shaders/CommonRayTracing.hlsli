@@ -276,7 +276,7 @@ float3 RayTraceAccumulateWithFlags(const in RaytracingAccelerationStructure AS,
 		Ray.TMin = 0;
 		Ray.Direction = Direction;
 		Ray.TMax = 5000;
-		TraceRay(AS, PathRayFlags, ~0, 0, 0, 0, Ray, payload);
+		TraceRay(AS, PathRayFlags, RT_INSTANCE_MASK_VISIBLE, 0, 0, 0, Ray, payload);
 
 		if (payload.HitDistance > 0)
 		{

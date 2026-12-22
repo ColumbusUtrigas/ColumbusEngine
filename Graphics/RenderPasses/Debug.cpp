@@ -1,3 +1,5 @@
+#include "Graphics/GPUResources.h"
+#include "Graphics/Mesh.h"
 #include "Core/CVar.h"
 #include "Core/Util.h"
 #include "Core/Asset.h"
@@ -27,6 +29,26 @@ ConsoleVariable<float> CVar_DebugReflectionCaptureBallRoughness("r.Debug.Reflect
 namespace Columbus
 {
 
+	void DebugRender::AddMesh(const Matrix& Transform, const GPUMeshResource& Mesh, Vector4 Colour, bool Wireframe, bool ZTest, bool UseUnjitteredCamera, int LOD)
+	{
+		const u32 DrawnLOD = std::max(Mesh.GetFinestTriangleLOD(), LOD < 0 ? 0u : std::min((u32)LOD, Mesh.Header.LODCount > 0 ? Mesh.Header.LODCount - 1 : 0u));
+		DebugRenderObject Object{
+			.Type = DebugRenderObjectType::Mesh,
+			.Transform = Transform,
+			.Colour = Colour,
+			.DrawOutline = false,
+			.UseZTest = ZTest,
+			.Wireframe = Wireframe,
+			.UseUnjitteredCamera = UseUnjitteredCamera,
+			.Vertices = { {}, {}, {}},
+			.MeshGeometry = Mesh.Geometry,
+			.MeshLOD = DrawnLOD,
+			.MeshTriangleCount = Mesh.GetTriangleCount(DrawnLOD),
+		};
+		if (Object.MeshGeometry != 0 && Object.MeshTriangleCount != 0)
+			Objects.push_back(Object);
+	}
+
 	struct DebugObjectParameters
 	{
 		Matrix Model = Matrix(1.0f);
@@ -34,10 +56,11 @@ namespace Columbus
 		Vector4 Colour;
 		Vector4 Vertices[3]{};
 
-		u64 VertexBuffer = 0;
-		u64 IndexBuffer = 0;
+		u64 MeshGeometry = 0;
+		u64 GeometryPool = 0;
 
 		u32 Type;
+		u32 MeshLOD = 0;
 	};
 
 	struct DebugIrradianceProbesParameters
@@ -467,12 +490,13 @@ namespace Columbus
 				}
 				else if (Object.Type == DebugRenderObjectType::Mesh)
 				{
-					DrawParams.Constants.Value.VertexBuffer = Object.VertexBuffer->GetDeviceAddress();
-					DrawParams.Constants.Value.IndexBuffer = Object.IndexBuffer->GetDeviceAddress();
+					DrawParams.Constants.Value.MeshGeometry = Object.MeshGeometry;
+					DrawParams.Constants.Value.GeometryPool = Context.Device->Resources->GetGeometryAddress();
+					DrawParams.Constants.Value.MeshLOD = Object.MeshLOD;
 
 					Context.CommandBuffer->BindGraphicsPipeline(DebugPipeline);
 					Context.BindGraphicsParameters<DebugOverlayShader>(DebugPipeline, DrawParams);
-					Context.CommandBuffer->Draw(Object.MeshNumIndices, 1, 0, 0);
+					Context.CommandBuffer->Draw(Object.MeshTriangleCount * 3, 1, 0, 0);
 				}
 			}
 
@@ -570,6 +594,8 @@ namespace Columbus
 		case EDeferredRenderVisualisationMode::LightmapDiffuse:
 		case EDeferredRenderVisualisationMode::MaterialAO:
 		case EDeferredRenderVisualisationMode::ShadingTiles:
+		case EDeferredRenderVisualisationMode::MeshLODs:
+		case EDeferredRenderVisualisationMode::MeshClusters:
 			// written by the shading pass, see EShadingPassDebug
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
 			ImagesParams[0].Texture = Textures.MaterialDebug;

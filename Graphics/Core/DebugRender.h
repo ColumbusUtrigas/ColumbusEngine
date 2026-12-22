@@ -8,6 +8,8 @@
 namespace Columbus
 {
 
+	struct GPUMeshResource;
+
 	enum class DebugRenderObjectType
 	{
 		Box,
@@ -35,10 +37,10 @@ namespace Columbus
 
 		Vector3 Vertices[3]; // for triangle and primitive parameters
 
-		// for mesh
-		Buffer* VertexBuffer = nullptr;
-		Buffer* IndexBuffer = nullptr;
-		u32 MeshNumIndices = 0;
+		// for mesh: the header's device address, and the LOD to draw
+		u64 MeshGeometry = 0;
+		u32 MeshLOD = 0;
+		u32 MeshTriangleCount = 0;
 	};
 
 	struct DebugRender
@@ -223,23 +225,8 @@ namespace Columbus
 			Objects.push_back(Object);
 		}
 
-		void AddMesh(const Matrix& Transform, Buffer* VB, Buffer* IB, u32 NumIndices, Vector4 Colour, bool Wireframe = false, bool ZTest = true, bool UseUnjitteredCamera = true)
-		{
-			DebugRenderObject Object{
-				.Type = DebugRenderObjectType::Mesh,
-				.Transform = Transform,
-				.Colour = Colour,
-				.DrawOutline = false,
-				.UseZTest = ZTest,
-				.Wireframe = Wireframe,
-				.UseUnjitteredCamera = UseUnjitteredCamera,
-				.Vertices = { {}, {}, {}},
-				.VertexBuffer = VB,
-				.IndexBuffer = IB,
-				.MeshNumIndices = NumIndices,
-			};
-			Objects.push_back(Object);
-		}
+		// A LOD of the mesh, clamped to its last; -1 its finest. In RenderPasses/Debug.cpp
+		void AddMesh(const Matrix& Transform, const GPUMeshResource& Mesh, Vector4 Colour, bool Wireframe = false, bool ZTest = true, bool UseUnjitteredCamera = true, int LOD = -1);
 
 		void Clear()
 		{

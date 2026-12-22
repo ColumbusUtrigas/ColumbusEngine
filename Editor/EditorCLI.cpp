@@ -9,6 +9,7 @@
 #include "Scene/AssetImport.h"
 #include "Scene/AssetIndex.h"
 #include "Scene/LightmapUVs.h"
+#include "Scene/MeshAsset.h"
 #include "Graphics/Mesh.h"
 
 #include <algorithm>
@@ -40,7 +41,7 @@ namespace
 	using Json = nlohmann::ordered_json;
 	constexpr size_t ArrayPreviewCount = 4;
 
-	enum class CliCommand { Inspect, Reflection, ImportTexture, ImportSound, EditTexture, ImportGltf, EditMesh, GenerateLightmapUVs, Assets };
+	enum class CliCommand { Inspect, Reflection, ImportTexture, ImportSound, EditTexture, ImportGltf, EditMesh, GenerateLightmapUVs, ResaveMeshes, Assets };
 
 	struct CliOptions
 	{
@@ -71,6 +72,7 @@ namespace
 			"       TestGameEditor.exe [--project=<directory>] --cli import-gltf <source.gltf|source.glb> <new-output-folder>\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli generate-lightmap-uvs <mesh.cas|folder>\n"
 			"                         [--force] [--set LightmapUVResolution=N]\n"
+			"       TestGameEditor.exe [--project=<directory>] --cli resave-meshes <mesh.cas|folder>\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli assets reindex [--full]\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli assets thumbnails\n"
 			"       TestGameEditor.exe [--project=<directory>] --cli assets query \"<filter>\"\n"
@@ -135,6 +137,11 @@ namespace
 			"and regenerates meshes whose value changed. Generation splits vertices along chart\n"
 			"seams. Each file is verified before replacing the original. Stdout lists every mesh\n"
 			"with its status; the exit code is 1 if any mesh failed.\n"
+			"\nresave-meshes stores what a mesh otherwise has to build on every load (clusters, LODs\n"
+			"and collision) in a Mesh2 .cas, or in every one under a folder (paths follow inspect;\n"
+			". is all of Data/ with --project). Meshes that have all of it are left alone. Each file\n"
+			"is verified before replacing the original. Stdout lists every mesh with its status;\n"
+			"the exit code is 1 if any mesh failed.\n"
 			"\nassets searches the asset index, Intermediate/AssetIndex.db in the project\n"
 			"(default: the working directory). It is a disposable SQLite database of facts read\n"
 			"from every file under Data/; each command first brings it up to date (only new and\n"
@@ -260,6 +267,15 @@ namespace
 			Options.Command = CliCommand::GenerateLightmapUVs;
 			Options.Asset = Positional[1];
 		}
+		else if (!Positional.empty() && Positional[0] == "resave-meshes")
+		{
+			if (Positional.size() != 2 || Positional[1].empty() || Options.Full)
+			{
+				return CLI::Invalid("Expected: --cli resave-meshes <mesh.cas|folder>");
+			}
+			Options.Command = CliCommand::ResaveMeshes;
+			Options.Asset = Positional[1];
+		}
 		else if (!Positional.empty() && Positional[0] == "assets")
 		{
 			const bool bValid = Positional.size() >= 2 &&
@@ -286,7 +302,7 @@ namespace
 		{
 			if (Positional.size() != 2 || Positional[0] != "inspect" || Positional[1].empty())
 			{
-				return CLI::Invalid("Expected a CLI command: inspect, reflection, import-texture, import-sound, edit-texture, import-gltf, edit-mesh, generate-lightmap-uvs or assets.");
+				return CLI::Invalid("Expected a CLI command: inspect, reflection, import-texture, import-sound, edit-texture, import-gltf, edit-mesh, generate-lightmap-uvs, resave-meshes or assets.");
 			}
 			Options.Asset = Positional[1];
 		}
@@ -993,6 +1009,32 @@ namespace
 		return TypeGuid && *TypeGuid.Value == Reflection::FindStruct<Mesh2>()->Guid;
 	}
 
+	// The mesh, or every mesh under the folder
+	CLI::Result<std::vector<std::filesystem::path>> FindMeshAssets(const std::filesystem::path& Path)
+	{
+		std::vector<std::filesystem::path> Meshes;
+		CLI_TRY(IsFolder, CLI::FS::IsDirectory(Path));
+		if (IsFolder)
+		{
+			std::error_code Error;
+			for (auto It = std::filesystem::recursive_directory_iterator(Path, Error); !Error && It != std::filesystem::recursive_directory_iterator(); It.increment(Error))
+			{
+				std::error_code FileError;
+				std::string Extension = It->path().extension().string();
+				std::transform(Extension.begin(), Extension.end(), Extension.begin(), [](unsigned char C) { return (char)std::tolower(C); });
+				if (It->is_regular_file(FileError) && Extension == ".cas" && IsMeshAssetFile(It->path()))
+					Meshes.push_back(It->path());
+			}
+			if (Error)
+			{
+				return CLI::Failed("Cannot list " + Path.string() + ": " + Error.message());
+			}
+			std::sort(Meshes.begin(), Meshes.end());
+		}
+		else Meshes.push_back(Path);
+		return Meshes;
+	}
+
 	size_t CountMeshVertices(const Mesh2& Mesh)
 	{
 		size_t Count = 0;
@@ -1035,6 +1077,7 @@ namespace
 			return CLI::Failed(Error);
 		}
 
+		CookMeshAsset(Mesh);
 		auto TemporaryPath = Path;
 		TemporaryPath += ".editing";
 		CLI_CHECK(SaveNewAsset(Mesh, TemporaryPath));
@@ -1066,6 +1109,57 @@ namespace
 		return Entry;
 	}
 
+	CLI::Result<std::string> ResaveMesh(const std::filesystem::path& Path)
+	{
+		CLI_TRY(Asset, LoadAsset(Path, Reflection::FindStruct<Mesh2>()));
+		if (Asset.Summary["stored_version"] > Asset.Summary["current_version"] || !Asset.Summary["unrecognized_fields"].empty())
+		{
+			return CLI::Failed("Mesh has a newer version or unrecognized top-level fields.");
+		}
+		auto& Mesh = *static_cast<Mesh2*>(Asset.Object.get());
+		if (!CookMeshAsset(Mesh))
+		{
+			return std::string("skipped_current");
+		}
+
+		std::fprintf(stderr, "[resave-meshes] %s\n", Path.string().c_str());
+		std::fflush(stderr);
+		CLI_TRY(Before, InspectMeshSettings(Mesh));
+		auto TemporaryPath = Path;
+		TemporaryPath += ".editing";
+		CLI_CHECK(SaveNewAsset(Mesh, TemporaryPath));
+		CLI::FileCleanup Cleanup{TemporaryPath};
+		CLI_TRY(Verified, LoadAsset(TemporaryPath, Asset.Type));
+		auto& Saved = *static_cast<Mesh2*>(Verified.Object.get());
+		CLI_TRY(After, InspectMeshSettings(Saved));
+		if (After != Before || CountMeshVertices(Saved) != CountMeshVertices(Mesh) || CookMeshAsset(Saved))
+		{
+			return CLI::Failed("Saved mesh failed verification; original mesh is unchanged.");
+		}
+		CLI_CHECK(CLI::FS::Rename(TemporaryPath, Path));
+		return std::string("resaved");
+	}
+
+	CLI::Result<Json> ResaveMeshesCommand(const std::filesystem::path& Path)
+	{
+		CLI_TRY(Meshes, FindMeshAssets(Path));
+		Json Results = Json::array();
+		Json Counts{{"resaved", 0}, {"skipped_current", 0}, {"failed", 0}};
+		for (const auto& Mesh : Meshes)
+		{
+			Json Entry{{"path", Mesh.generic_string()}};
+			auto Saved = ResaveMesh(Mesh);
+			const std::string Status = Saved ? *Saved.Value : "failed";
+			Entry["status"] = Status;
+			if (!Saved)
+				Entry["error"] = Saved.Failure.Message;
+			Counts[Status] = Counts[Status].get<int>() + 1;
+			Results.push_back(std::move(Entry));
+		}
+		const bool Success = Counts["failed"].get<int>() == 0;
+		return Json{{"success", Success}, {"counts", std::move(Counts)}, {"meshes", std::move(Results)}};
+	}
+
 	CLI::Result<Json> GenerateLightmapUVsCommand(const CliOptions& Options, const std::filesystem::path& Path)
 	{
 		std::optional<int> Resolution;
@@ -1082,26 +1176,7 @@ namespace
 			Resolution = Value;
 		}
 
-		std::vector<std::filesystem::path> Meshes;
-		CLI_TRY(IsFolder, CLI::FS::IsDirectory(Path));
-		if (IsFolder)
-		{
-			std::error_code Error;
-			for (auto It = std::filesystem::recursive_directory_iterator(Path, Error); !Error && It != std::filesystem::recursive_directory_iterator(); It.increment(Error))
-			{
-				std::error_code FileError;
-				std::string Extension = It->path().extension().string();
-				std::transform(Extension.begin(), Extension.end(), Extension.begin(), [](unsigned char C) { return (char)std::tolower(C); });
-				if (It->is_regular_file(FileError) && Extension == ".cas" && IsMeshAssetFile(It->path()))
-					Meshes.push_back(It->path());
-			}
-			if (Error)
-			{
-				return CLI::Failed("Cannot list " + Path.string() + ": " + Error.message());
-			}
-			std::sort(Meshes.begin(), Meshes.end());
-		}
-		else Meshes.push_back(Path);
+		CLI_TRY(Meshes, FindMeshAssets(Path));
 
 		Json Results = Json::array();
 		Json Counts{{"generated", 0}, {"skipped_has_uvs", 0}, {"skipped_skinned", 0}, {"failed", 0}};
@@ -1496,7 +1571,7 @@ std::optional<int> Columbus::RunEditorCLI(int argc, char** argv, const std::stri
 			CLI_TRY(Resolved, ResolveAssetPath(Options));
 			Path = std::move(Resolved);
 		}
-		else if (Options.Command == CliCommand::GenerateLightmapUVs)
+		else if (Options.Command == CliCommand::GenerateLightmapUVs || Options.Command == CliCommand::ResaveMeshes)
 		{
 			CLI_TRY(Resolved, ResolveAssetOrFolderPath(Options));
 			Path = std::move(Resolved);
@@ -1517,6 +1592,7 @@ std::optional<int> Columbus::RunEditorCLI(int argc, char** argv, const std::stri
 		case CliCommand::EditMesh: return EditMesh(Options, Path);
 		case CliCommand::ImportGltf: return ImportGltf(Options);
 		case CliCommand::GenerateLightmapUVs: return GenerateLightmapUVsCommand(Options, Path);
+		case CliCommand::ResaveMeshes: return ResaveMeshesCommand(Path);
 		case CliCommand::Assets: return AssetsCommand(Options);
 		}
 
@@ -1532,7 +1608,7 @@ std::optional<int> Columbus::RunEditorCLI(int argc, char** argv, const std::stri
 
 	// Commands that report per-item results return 1 when any item failed.
 	const CliCommand Command = Parsed.Value->Command;
-	const bool bReportsSuccess = Command == CliCommand::ImportGltf || Command == CliCommand::GenerateLightmapUVs;
+	const bool bReportsSuccess = Command == CliCommand::ImportGltf || Command == CliCommand::GenerateLightmapUVs || Command == CliCommand::ResaveMeshes;
 	const int ExitCode = bReportsSuccess && !(*Result.Value)["success"].get<bool>() ? 1 : 0;
 	std::cout << Result.Value->dump(2) << '\n';
 	return std::cout.good() ? ExitCode : 1;

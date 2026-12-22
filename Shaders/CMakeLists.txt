@@ -48,7 +48,7 @@ compile_shader_hlsl(RayTracedGlobalIllumination/Temporal.hlsl main:cs SHADER_BIN
 
 compile_shader_hlsl(TiledLightsPrepare.hlsl main:cs SHADER_BINARIES)
 compile_shader_hlsl(MemsetTexture.hlsl main:cs SHADER_BINARIES)
-compile_shader_hlsl(DeformMesh.hlsl main:cs SHADER_BINARIES)
+compile_shader_hlsl_permutation_ranges(DeformMesh.hlsl main:cs SHADER_BINARIES PASS 0 1)
 
 compile_shader_glsl(FSR1/FSR1CS.glsl main:cs SHADER_BINARIES)
 compile_shader_glsl(FSR1/FSR1PS.glsl main:vs,main:ps SHADER_BINARIES)
@@ -62,8 +62,10 @@ compile_shader_hlsl(IrradianceVolume/IrradianceVolumeApply.hlsl main:cs SHADER_B
 compile_shader_hlsl(IrradianceVolume/IrradianceVolumeVisualise.hlsl Vertex:vs,Pixel:ps SHADER_BINARIES)
 
 # Opaque depth draws have no fragment stage; both variants share vertex/coverage code.
-compile_shader_hlsl_permutation_ranges(ShadowDepth.hlsl VSMain:vs,PSMain:ps:ALPHA_MASKED=1 SHADER_BINARIES ALPHA_MASKED 0 1)
-compile_shader_hlsl_permutation_ranges(VisibilityBufferPass.hlsl VSMain:vs,PSMain:ps SHADER_BINARIES ALPHA_MASKED 0 1 OVERDRAW_STATS 0 1 FOLIAGE 0 1)
+compile_shader_hlsl_permutation_ranges(ShadowDepth.hlsl VSMain:vs,PSMain:ps:ALPHA_MASKED=1 SHADER_BINARIES ALPHA_MASKED 0 1 CLUSTERS 0 1)
+compile_shader_hlsl_permutation_ranges(ClusterCulling.hlsl main:cs SHADER_BINARIES PASS 0 4)
+compile_shader_hlsl_permutation_ranges(HZB.hlsl main:cs SHADER_BINARIES PASS 0 1)
+compile_shader_hlsl_permutation_ranges(VisibilityBufferPass.hlsl VSMain:vs,PSMain:ps SHADER_BINARIES ALPHA_MASKED 0 1 OVERDRAW_STATS 0 1)
 compile_shader_hlsl_permutation_ranges(Foliage/FoliageGenerate.hlsl main:cs SHADER_BINARIES FINALIZE 0 1)
 compile_shader_hlsl_permutation_ranges(ThinGBuffer.hlsl main:cs SHADER_BINARIES GEOMETRIC_NORMALS 0 1)
 compile_shader_hlsl(ForwardTransparent.hlsl VSMain:vs,PSMain:ps SHADER_BINARIES)

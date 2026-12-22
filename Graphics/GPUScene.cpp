@@ -1,6 +1,7 @@
 #include "GPUScene.h"
 #include "Graphics/StreamingSystem.h"
 #include "GPUResources.h"
+#include "BLASSystem.h"
 #include "ShadowMaps.h"
 #include "Core/Hash.h"
 #include <cstring>
@@ -15,7 +16,6 @@
 #include <stdio.h>
 
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_SceneMeshes);
-DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_SceneBLAS);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Animation/deform", "SceneMemory", MemoryCounter_SceneAnimationDeform);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Irradiance probes", "SceneMemory", MemoryCounter_SceneIrradianceProbes);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("Reflection captures", "SceneMemory", MemoryCounter_SceneReflectionCaptures);
@@ -159,6 +159,39 @@ namespace Columbus
 		Device->DestroyBuffer(Buf);
 	}
 
+	// An empty TLAS sized for Capacity instances
+	static AccelerationStructure* CreateSceneTLAS(SPtr<DeviceVulkan> Device, u32 Capacity)
+	{
+		AccelerationStructureDesc TlasDesc{};
+		TlasDesc.Type = AccelerationStructureType::TLAS;
+		TlasDesc.Instances.assign(Capacity, { Matrix(1), nullptr });
+		return Device->CreateAccelerationStructure(TlasDesc);
+	}
+
+	void GPUScene::EnsureMeshCapacity()
+	{
+		const u32 Needed = (u32)Meshes.Size();
+		if (Needed <= MeshCapacity)
+			return;
+
+		u32 Capacity = MeshCapacity;
+		while (Capacity < Needed)
+			Capacity *= 2;
+
+		// the scene set and the TLAS are in use by the frames in flight; growing is rare
+		Device->QueueWaitIdle();
+
+		DestroyGPUSceneBuffers(Device, MeshesBuffer);
+		CreateGPUSceneBuffers(Device, u64(Capacity) * sizeof(GPUSceneMeshCompact), "GPUScene.Meshes", MeshesBuffer);
+		Device->UpdateDescriptorSet(SceneSet, 2, 0, MeshesBuffer);
+
+		Device->DestroyAccelerationStructure(TLAS);
+		TLAS = CreateSceneTLAS(Device, Capacity);
+
+		Log::Message("GPUScene: mesh capacity %u -> %u", MeshCapacity, Capacity);
+		MeshCapacity = Capacity;
+	}
+
 	static VkDescriptorSetLayout CreateSceneSetLayout(DeviceVulkan* Device)
 	{
 		const VkDescriptorType Types[] = {
@@ -189,44 +222,15 @@ namespace Columbus
 		return Layout;
 	}
 
-	static Buffer* CreateSceneMeshBuffer(SPtr<DeviceVulkan> Device, size_t Size, bool bUsedInAS, const void* Data)
-	{
-		BufferDesc Desc;
-		Desc.BindFlags = BufferType::UAV;
-		Desc.Size = Size;
-		Desc.UsedInAccelerationStructure = bUsedInAS;
-		Buffer* Result = Device->CreateBuffer(Desc, Data);
-		AddProfilingMemory(MemoryCounter_SceneMeshes, Result->GetSize());
-		AddProfilingMemory(MemoryCounter_SceneAnimationDeform, Result->GetSize());
-		return Result;
-	}
-
-	static void DestroySceneMeshBuffer(SPtr<DeviceVulkan> Device, Buffer* Buffer)
-	{
-		if (Buffer)
-		{
-			RemoveProfilingMemory(MemoryCounter_SceneMeshes, Buffer->GetSize());
-			RemoveProfilingMemory(MemoryCounter_SceneAnimationDeform, Buffer->GetSize());
-		}
-		Device->DestroyBufferDeferred(Buffer);
-	}
-
 	static void DestroySceneMeshDeform(SPtr<DeviceVulkan> Device, GPUMeshDeform* Deform)
 	{
 		if (Deform == nullptr)
 			return;
 
-		DestroySceneMeshBuffer(Device, Deform->Vertices);
-		DestroySceneMeshBuffer(Device, Deform->PrevVertices);
-		DestroySceneMeshBuffer(Device, Deform->Normals);
-		DestroySceneMeshBuffer(Device, Deform->Tangents);
-
-		if (Deform->BLAS)
-		{
-			RemoveProfilingMemory(MemoryCounter_SceneBLAS, Deform->BLAS->GetSize());
-			RemoveProfilingMemory(MemoryCounter_SceneAnimationDeform, Deform->BLAS->GetSize());
-		}
-		Device->DestroyAccelerationStructureDeferred(Deform->BLAS); // frames in flight may still trace it
+		Device->Resources->FreeGeometry(Deform->Range.Offset, Deform->Range.Size); // reused after the frames in flight
+		RemoveProfilingMemory(MemoryCounter_SceneMeshes, Deform->Range.Size);
+		RemoveProfilingMemory(MemoryCounter_SceneAnimationDeform, Deform->Range.Size + Device->BLASes->GetSize(Deform->BLAS));
+		Device->BLASes->Remove(Deform->BLAS);
 
 		*Deform = {};
 	}
@@ -236,62 +240,92 @@ namespace Columbus
 		if (Device == nullptr || MeshAsset == nullptr)
 			return nullptr;
 
-		const CPUMeshResource& CPU = Primitive.CPU;
-		const GPUMeshResource& GPU = Primitive.GPU;
-		const bool bHasSkinningInput =
-			CPU.BoneIndices.size() == CPU.Vertices.size() &&
-			CPU.BoneWeights.size() == CPU.Vertices.size() &&
-			GPU.BoneIndices != nullptr &&
-			GPU.BoneWeights != nullptr;
-		const bool bHasMorphInput =
-			!CPU.MorphTargets.empty() &&
-			GPU.MorphDeltas != nullptr &&
-			GPU.MorphTargetCount > 0;
+		const CPUMeshResource&  CPU    = Primitive.CPU;
+		const GPUMeshResource&  GPU    = Primitive.GPU;
+		const std::vector<u32>& Source = Primitive.Clusters.SourceVertices;
+		const bool bSkinned = GPU.BoneIndices != 0 && GPU.BoneWeights != 0;
+		const bool bMorphed = GPU.MorphDeltas != 0 && GPU.MorphTargetCount > 0;
+		if (GPU.Geometry == 0 || (!bSkinned && !bMorphed))
+			return nullptr;
 
-		if (CPU.Vertices.empty() ||
-			CPU.Normals.size() != CPU.Vertices.size() ||
-			CPU.Tangents.size() != CPU.Vertices.size() ||
-			GPU.Indices == nullptr ||
-			(!bHasSkinningInput && !bHasMorphInput))
+		// One range of the geometry pool: the instance's header, then the deform outputs, LOD 0's
+		// positions, previous positions and normals, starting as the rest pose, and every LOD's
+		// clusters, for their posed bounds (DeformMesh.hlsl writes them before they are read).
+		// Coarser LODs' vertices are among LOD 0's: they find theirs with VertexRemap. UVs and
+		// triangles stay the mesh's.
+		const u64 N = Primitive.Clusters.LODs[0].VertexCount;
+		COLUMBUS_ASSERT(Source.size() >= N);
+		u32 ClusterCount = 0;
+		for (u32 i = 0; i < GPU.Header.LODCount; i++)
+			ClusterCount += GPU.Header.LODs[i].ClusterCount;
+		auto Align = [](u64 V) { return (V + GPUResources::GeometryAlignment - 1) & ~(GPUResources::GeometryAlignment - 1); };
+		const u64 HeaderSize    = Align(sizeof(GPUMeshGeometry));
+		const u64 PositionsSize = sizeof(Vector4) * N;
+		const u64 NormalsSize   = Align(sizeof(u32) * N);
+		const u64 Size = HeaderSize + PositionsSize * 2 + NormalsSize + Align(sizeof(MeshCluster) * ClusterCount);
+
+		GPUResources& Resources = *Device->Resources;
+		const u64 Offset = Resources.AllocateGeometry(Size);
+		if (Offset == GPUResources::InvalidGeometry)
 		{
+			Log::Error("Geometry pool is full (%llu of %llu MB used): %s doesn't deform. Raise Rendering.GeometryPoolMB in the project.",
+				Resources.GetGeometryUsed() >> 20, Resources.GetGeometryCapacity() >> 20, DebugName.c_str());
 			return nullptr;
 		}
 
 		GPUMeshDeform* Deform = new GPUMeshDeform();
-		Deform->VertexCount = (u32)CPU.Vertices.size();
-		Deform->Vertices = CreateSceneMeshBuffer(Device, sizeof(Vector3) * CPU.Vertices.size(), true, CPU.Vertices.data());
-		Deform->PrevVertices = CreateSceneMeshBuffer(Device, sizeof(Vector3) * CPU.Vertices.size(), false, CPU.Vertices.data());
-		Deform->Normals = CreateSceneMeshBuffer(Device, sizeof(Vector3) * CPU.Normals.size(), false, CPU.Normals.data());
-		Deform->Tangents = CreateSceneMeshBuffer(Device, sizeof(Vector4) * CPU.Tangents.size(), false, CPU.Tangents.data());
+		Deform->VertexCount   = (u32)N;
+		Deform->Range         = { Offset, Size };
+		Deform->Header        = Resources.GetGeometryAddress() + Offset;
+		Deform->Positions     = Deform->Header + HeaderSize;
+		Deform->PrevPositions = Deform->Positions + PositionsSize;
+		Deform->Normals       = Deform->PrevPositions + PositionsSize;
+		Deform->ClusterCount  = ClusterCount;
 
-		if (!DebugName.empty())
+		GPUMeshGeometry Header = GPU.Header;
+		Header.Flags |= MeshFlagFloatPositions;
+		u32 Clusters = u32(Offset + HeaderSize + PositionsSize * 2 + NormalsSize);
+		for (u32 i = 0; i < Header.LODCount; i++)
 		{
-			Device->SetDebugName(Deform->Vertices, (DebugName + " Deform Vertices").c_str());
-			Device->SetDebugName(Deform->PrevVertices, (DebugName + " Deform PrevVertices").c_str());
-			Device->SetDebugName(Deform->Normals, (DebugName + " Deform Normals").c_str());
-			Device->SetDebugName(Deform->Tangents, (DebugName + " Deform Tangents").c_str());
+			GPUMeshLOD& LOD = Header.LODs[i];
+			LOD.Clusters      = Clusters;
+			LOD.Positions     = u32(Offset + HeaderSize);
+			LOD.PrevPositions = u32(Offset + HeaderSize + PositionsSize);
+			LOD.Normals       = u32(Offset + HeaderSize + PositionsSize * 2);
+			LOD.VertexRemap   = GPU.DeformRemaps[i];
+			Clusters += LOD.ClusterCount * sizeof(MeshCluster);
 		}
 
-		if (MeshAsset->ImportSettings.BuildBLAS)
+		std::vector<u32> Block(Size / sizeof(u32), 0);
+		memcpy(Block.data(), &Header, sizeof(Header));
+		u32* Positions     = Block.data() + HeaderSize / 4;
+		u32* PrevPositions = Positions + N * 4;
+		u32* Normals       = PrevPositions + N * 4;
+		for (u64 i = 0; i < N; i++)
 		{
-			AccelerationStructureDesc BlasDesc;
-			BlasDesc.Type = AccelerationStructureType::BLAS;
-			BlasDesc.Vertices = Deform->Vertices;
-			BlasDesc.Indices = GPU.Indices;
-			BlasDesc.VerticesCount = (int)GPU.VertexCount;
-			BlasDesc.IndicesCount = (int)GPU.IndicesCount;
-			BlasDesc.AllowUpdate = true;
-			BlasDesc.PreferFastBuild = true;
-			Deform->BLAS = Device->CreateAccelerationStructure(BlasDesc);
-
-			if (Deform->BLAS)
-			{
-				if (!DebugName.empty())
-					Device->SetDebugName(Deform->BLAS, (DebugName + " Deform BLAS").c_str());
-				AddProfilingMemory(MemoryCounter_SceneBLAS, Deform->BLAS->GetSize());
-				AddProfilingMemory(MemoryCounter_SceneAnimationDeform, Deform->BLAS->GetSize());
-			}
+			const u32 Vertex = Source[i];
+			Normals[i] = EncodeMeshNormal(CPU.Normals[Vertex]);
+			memcpy(Positions + i * 4, &CPU.Vertices[Vertex], sizeof(Vector3));
+			Positions[i * 4 + 3] = EncodeMeshTangent(Normals[i], CPU.Tangents[Vertex]);
+			memcpy(PrevPositions + i * 4, &CPU.Vertices[Vertex], sizeof(Vector3));
 		}
+		Resources.UploadGeometry(Offset, Block.data(), Size);
+
+		if (MeshAsset->ImportSettings.BuildBLAS && GPU.GetTracedTriangleCount() > 0)
+		{
+			HBLASRequest Request;
+			Request.Positions          = Deform->Positions;
+			Request.FloatPositions     = true;
+			Request.VertexCount        = Deform->VertexCount;
+			Request.ResidentIndices    = GPU.DeformIndices;
+			Request.ResidentIndexCount = GPU.GetTracedTriangleCount() * 3;
+			Request.AllowRefit         = true;
+			Request.Name               = DebugName + " Deform BLAS";
+			Deform->BLAS = Device->BLASes->Add(Request);
+		}
+
+		AddProfilingMemory(MemoryCounter_SceneMeshes, Size);
+		AddProfilingMemory(MemoryCounter_SceneAnimationDeform, Size + Device->BLASes->GetSize(Deform->BLAS));
 
 		return Deform;
 	}
@@ -406,6 +440,11 @@ namespace Columbus
 
 	Box GPUScene::GetMeshBounds(const GPUSceneMesh& Mesh)
 	{
+		return GetLocalMeshBounds(Mesh).CalcTransformedBox(Mesh.Transform);
+	}
+
+	Box GPUScene::GetLocalMeshBounds(const GPUSceneMesh& Mesh)
+	{
 		const auto& Resource = *Mesh.MeshResource;
 
 		if (!Resource.HasBounds)
@@ -422,10 +461,10 @@ namespace Columbus
 
 			const std::span<const float> Weights = Resource.MorphDeltas ? std::span<const float>(Instance->MorphWeights) : std::span<const float>();
 			const std::span<const Matrix> Skins = Resource.BoneIndices && Resource.BoneWeights ? std::span<const Matrix>(Instance->SkinMatrices) : std::span<const Matrix>();
-			Local = Local.CalcDeformedBox(Resource.MorphPositionBounds, Weights, Skins);
+			Local = Local.CalcDeformedBox(Resource.MorphPositionBounds, Weights, Skins, Resource.BoneBounds);
 		}
 
-		return Local.CalcTransformedBox(Mesh.Transform);
+		return Local;
 	}
 
 	HStableFoliageVolumeId GPUScene::AddFoliageVolume()
@@ -490,7 +529,7 @@ namespace Columbus
 
 	static bool IsShadowCaster(GPUScene& Scene, const GPUSceneMesh* Mesh)
 	{
-		if (!Mesh || !Mesh->MeshResource || !Mesh->MeshResource->IndicesCount)
+		if (!Mesh || !Mesh->MeshResource || Mesh->MeshResource->Geometry == 0)
 		{
 			return false;
 		}
@@ -620,6 +659,7 @@ namespace Columbus
 			Mesh.PrevTransform = State.Transform;
 			Mesh.MaterialId = State.Materials[PrimitiveIndex];
 			Mesh.CastShadows = State.CastShadows;
+			Mesh.VisibleInMainView = State.VisibleInMainView;
 			Mesh.DecalLayers = State.DecalLayers;
 
 			std::string DebugName;
@@ -753,6 +793,7 @@ namespace Columbus
 			Mesh->Transform   = State.Transform;
 			Mesh->MaterialId  = MaterialId;
 			Mesh->CastShadows = State.CastShadows;
+			Mesh->VisibleInMainView = State.VisibleInMainView;
 			Mesh->DecalLayers = State.DecalLayers;
 
 			if (TransformChanged || MaterialChanged || ShadowsChanged || SkinChanged || MorphChanged)
@@ -1037,7 +1078,8 @@ namespace Columbus
 
 		CreateGPUSceneBuffers(Device, sizeof(GPUSceneCompact), "GPUScene.Scene", Scene->SceneBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxGPULights * sizeof(GPULightCompact), "GPUScene.Lights", Scene->LightsBuffer);
-		CreateGPUSceneBuffers(Device, GPUScene::MaxMeshes * sizeof(GPUSceneMeshCompact), "GPUScene.Meshes", Scene->MeshesBuffer);
+		Scene->MeshCapacity = GPUScene::InitialMeshCapacity;
+		CreateGPUSceneBuffers(Device, u64(Scene->MeshCapacity) * sizeof(GPUSceneMeshCompact), "GPUScene.Meshes", Scene->MeshesBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxVisibleDecals * sizeof(GPUDecalCompact), "GPUScene.Decals", Scene->DecalsBuffers);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxSkinMatrices * sizeof(Matrix), "GPUScene.SkinMatrices", Scene->SkinMatricesBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxMorphWeights * sizeof(float), "GPUScene.MorphWeights", Scene->MorphWeightsBuffer);
@@ -1099,19 +1141,7 @@ namespace Columbus
 
 		Scene->DebugFontAtlas = ShaderDebugText::CreateFontAtlas(Device);
 
-		// allocate empty TLAS
-		{
-			AccelerationStructureDesc TlasDesc{};
-			TlasDesc.Type = AccelerationStructureType::TLAS;
-			TlasDesc.Instances = {};
-
-			for (int i = 0; i < MaxMeshes; i++)
-			{
-				TlasDesc.Instances.push_back({ Matrix(1), nullptr });
-			}
-
-			Scene->TLAS = Device->CreateAccelerationStructure(TlasDesc);
-		}
+		Scene->TLAS = CreateSceneTLAS(Device, Scene->MeshCapacity);
 
 		return Scene;
 	}
@@ -1161,6 +1191,20 @@ namespace Columbus
 		DestroyGPUSceneBuffers(Device, Scene->FoliagePrototypesBuffer);
 		if (Scene->FoliageInstancesBuffer)
 			DestroyGPUSceneBuffers(Device, Scene->FoliageInstancesBuffer);
+		for (Buffer* ClusterBuffer : { Scene->CullViewsBuffer, Scene->ClusterDrawArgsBuffer, Scene->VisibleClustersBuffer, Scene->ClusterBatchesBuffer, Scene->CullInstancesBuffer })
+		{
+			if (ClusterBuffer)
+				DestroyGPUSceneBuffers(Device, ClusterBuffer);
+		}
+		for (GPUScene::HClusterCountersReadback& Readback : Scene->ClusterReadback)
+		{
+			if (Readback.Buffer)
+			{
+				Device->UnmapBuffer(Readback.Buffer);
+				Device->DestroyBuffer(Readback.Buffer);
+			}
+			Readback = {};
+		}
 		for (u32 i = 0; i < (u32)Scene->FoliageVolumes.Size(); i++)
 			if (Scene->FoliageVolumes[i].Heights)
 				DestroyGPUSceneBuffers(Device, Scene->FoliageVolumes[i].Heights);

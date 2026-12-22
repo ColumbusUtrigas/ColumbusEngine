@@ -48,7 +48,7 @@
 #define SHADOW_MAP_SET 5
 #include "ShadowMaps.hlsli"
 
-[[vk::binding(0, 2)]] Texture2D<uint2> VisBuffer;
+[[vk::binding(0, 2)]] Texture2D<uint> VisBuffer;
 [[vk::binding(1, 2)]] Texture2D<float> GBufferDepth;
 [[vk::binding(2, 2)]] Texture2D        GBufferReflections; // incoming radiance of the reflection lobe
 [[vk::binding(3, 2)]] Texture2D        GBufferGI;
@@ -73,6 +73,8 @@
 #define SHADING_DEBUG_LIGHTMAP_DIFFUSE 4
 #define SHADING_DEBUG_MATERIAL_AO      5
 #define SHADING_DEBUG_SHADING_TILES    6
+#define SHADING_DEBUG_MESH_LODS        7
+#define SHADING_DEBUG_MESH_CLUSTERS    8
 
 [[vk::push_constant]]
 struct _Params
@@ -487,8 +489,8 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint3 Grou
 		return;
 
 	// the sky is drawn over empty pixels later
-	const uint2 Ids = VisBuffer[Pixel];
-	if (Ids.x == VISBUFFER_EMPTY)
+	const uint Id = VisBuffer[Pixel];
+	if (Id == VISBUFFER_EMPTY)
 	{
 		LightingOutput[Pixel] = float4(0, 0, 0, 1);
 		if (Parameters.DebugMode != SHADING_DEBUG_NONE)
@@ -498,7 +500,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint3 Grou
 		return;
 	}
 
-	VisBufferSurface       Surface  = LoadVisBufferSurface(Ids, Pixel, float2(RenderSize));
+	VisBufferSurface       Surface  = LoadVisBufferSurface(Id, Pixel, float2(RenderSize));
 	GPUMaterialSampledData Material = GPUScene::SampleMaterial(Surface.MaterialId, Surface.Uv1);
 
 	// the depth buffer's position, so lighting matches the passes that reconstruct it
@@ -546,6 +548,8 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint3 Grou
 		case SHADING_DEBUG_LIGHTMAP_DENSITY: Debug = VisBufferLightmapDensity(Surface); break;
 		case SHADING_DEBUG_LIGHTMAP_DIFFUSE: Debug = LightmapIrradiance; break;
 		case SHADING_DEBUG_MATERIAL_AO:      Debug = Material.Occlusion.xxx; break;
+		case SHADING_DEBUG_MESH_LODS:        Debug = ShadeDebugColour(VisBufferLODColour(Id), Surface.FaceNormal, BRDF.V); break;
+		case SHADING_DEBUG_MESH_CLUSTERS:    Debug = ShadeDebugColour(VisBufferClusterColour(Id), Surface.FaceNormal, BRDF.V); break;
 		case SHADING_DEBUG_SHADING_TILES:
 		{
 			// tier 0 green, 1 yellow, 2 red, magenta when not classified; heavy light tiles hatched,

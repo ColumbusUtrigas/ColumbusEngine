@@ -1,6 +1,9 @@
 #include "Core/Core.h"
 #include "Core/CVar.h"
 #include "Core/Serialisation.h"
+#include "Animation/AnimationAsset.h"
+#include "Animation/AnimationRuntime.h"
+#include "Animation/Skeleton.h"
 #include "Graphics/World.h"
 #include "Graphics/RenderPasses/RenderPasses.h"
 #include "Graphics/Vulkan/BufferVulkan.h"
@@ -619,7 +622,7 @@ namespace
 			{"--dump-buffer", { {"type", "BufferName=path"}, {"repeatable", true} }},
 			{"--size", { {"type", "WIDTHxHEIGHT"}, {"default", "1280x720"} }},
 			{"--position", { {"type", "X,Y,Z"}, {"default", "5,1,0"} }},
-			{"--frame-events", {{"type", "path"}, {"description", "JSON array of frame, camera pose, guid transform, spawn_level/delete, emissive, reload_level or cvars events"}}},
+			{"--frame-events", {{"type", "path"}, {"description", "JSON array of frame, camera pose, guid transform, spawn_level/delete, emissive, pose (clip, time, joints), reload_level or cvars events"}}},
 			{"--camera-step", { {"type", "X,Y,Z per measured frame"}, {"default", "0,0,0"} }},
 			{"--rotation", { {"type", "X,Y,Z degrees"}, {"default", "0,0,0"} }},
 			{"--look-at", { {"type", "X,Y,Z"}, {"exclusive_with", "--rotation"} }},
@@ -728,6 +731,12 @@ namespace
 		std::optional<Vector3> Rotation;
 		std::optional<Vector3> Scale;
 		std::optional<Vector3> Emissive;
+
+		// Pose of a skinned mesh: its rest pose, or a clip's at a time, then joints turned by degrees
+		bool        bPose = false;
+		std::string PoseClip;
+		float       PoseTime = 0.0f;
+		std::vector<std::pair<std::string, Vector3>> PoseJoints;
 	};
 
 	CLI::Result<> ReadEventVector(const Json& Object, const char* Key, std::optional<Vector3>& Out)
@@ -843,6 +852,35 @@ namespace
 				CLI_CHECK(ReadEventVector(Event, "rotation", E.Rotation));
 				CLI_CHECK(ReadEventVector(Event, "scale", E.Scale));
 				CLI_CHECK(ReadEventVector(Event, "emissive", E.Emissive));
+
+				if (const auto It = Event.find("pose"); It != Event.end())
+				{
+					if (!It->is_object())
+					{
+						return CLI::Invalid("Frame event pose must be an object: clip (.canim path), time, joints (name to X,Y,Z degrees).");
+					}
+					E.bPose = true;
+					if (const auto Clip = It->find("clip"); Clip != It->end())
+					{
+						if (!Clip->is_string())
+						{
+							return CLI::Invalid("Frame event pose clip must be an animation path.");
+						}
+						E.PoseClip = Clip->get<std::string>();
+					}
+					CLI_TRY(Time, JFloat(It->value("time", Json(0))));
+					E.PoseTime = Time;
+					const Json Joints = It->value("joints", Json::object());
+					if (!Joints.is_object())
+					{
+						return CLI::Invalid("Frame event pose joints must be an object of joint name to X,Y,Z degrees.");
+					}
+					for (const auto& [Name, Value] : Joints.items())
+					{
+						CLI_TRY(Degrees, JVector(Value));
+						E.PoseJoints.push_back({ Name, Degrees });
+					}
+				}
 			}
 
 			Parsed.push_back(std::move(E));
@@ -868,6 +906,51 @@ namespace
 		}
 
 		Thing.bRenderStateDirty = true;
+	}
+
+	void ApplyEventPose(AThing& Thing, const HFrameEvent& Event)
+	{
+		if (!Event.bPose)
+		{
+			return;
+		}
+
+		AMeshInstance*  MeshThing     = dynamic_cast<AMeshInstance*>(&Thing);
+		const Skeleton* SkeletonAsset = MeshThing != nullptr && MeshThing->Mesh.IsValid() ? MeshThing->Mesh->Skeleton.Get() : nullptr;
+		if (SkeletonAsset == nullptr)
+		{
+			Log::Error("Frame event poses a thing without a skeleton");
+			return;
+		}
+
+		SkeletonPose Pose;
+		Anim::BuildRestPose(*SkeletonAsset, Pose);
+		if (!Event.PoseClip.empty())
+		{
+			AssetRef<AnimClip> Clip(Event.PoseClip);
+			Clip.Resolve();
+			if (Clip.IsValid())
+			{
+				Anim::SampleAnimClip(*SkeletonAsset, Clip.Get(), Event.PoseTime, Pose);
+			}
+			else
+			{
+				Log::Error("Frame event could not load clip %s", Event.PoseClip.c_str());
+			}
+		}
+
+		for (const auto& [Name, Degrees] : Event.PoseJoints)
+		{
+			const int Joint = SkeletonAsset->FindJointIndexByName(Name);
+			if (Joint < 0)
+			{
+				Log::Error("Frame event could not find joint %s", Name.c_str());
+				continue;
+			}
+			Pose.Local[Joint].Rotation = Pose.Local[Joint].Rotation * Quaternion(Degrees);
+		}
+		Anim::BuildModelPose(*SkeletonAsset, Pose);
+		MeshThing->SetPose(Pose);
 	}
 
 	AThing* ResolveEventThing(EngineWorld& World, const HFrameEvent& Event, std::unordered_map<u64, HStableThingId>& Spawned)
@@ -1028,6 +1111,7 @@ namespace
 
 			ApplyEventTransform(*Thing, Event);
 			ApplyEventMaterial(World, *Thing, Event);
+			ApplyEventPose(*Thing, Event);
 		}
 		return {};
 	}
@@ -1150,7 +1234,7 @@ namespace
 				{
 					return CLI::Failed("Cannot load debug mesh.");
 				}
-				for (const auto& Prim : M->Primitives) D.AddMesh(T.GetMatrix(), Prim.GPU.Vertices, Prim.GPU.Indices, Prim.GPU.IndicesCount, Colour, Wire, Z);
+				for (const auto& Prim : M->Primitives) D.AddMesh(T.GetMatrix(), Prim.GPU, Colour, Wire, Z);
 			}
 			else return CLI::Invalid("Unknown debug primitive: " + Type);
 		}
@@ -1678,8 +1762,15 @@ namespace
 		{
 			return CLI::Failed("This renderer currently requires Vulkan ray tracing; r.RayTracing must be true.");
 		}
-		EngineProject Project{};
-		Project.BasePath = O.Project.string(); Project.DataPath = (O.Project / "Data").string();
+		// The project as the editor and the game load it: rendering, collision, decal layers. Checked
+		// first, as LoadProject ends the process on a file it can't use.
+		CLI_TRY(ProjectJson, ReadJson(O.Project / "Project.json"));
+		if (!ProjectJson.is_object() || ProjectJson.value("Version", 0) != EngineProject::DataVersion)
+		{
+			return CLI::Invalid("Project.json is not a project of this engine version.");
+		}
+		const std::unique_ptr<EngineProject> ProjectOwner(EngineProject::LoadProject(O.Project.string()));
+		EngineProject& Project = *ProjectOwner;
 		struct ProjectScope { EngineProject* Previous; ~ProjectScope() { GCurrentProject = Previous; } } ProjectGuard{GCurrentProject};
 		GCurrentProject = &Project;
 		AssetSystem::Get().DataPath = Project.DataPath; AssetSystem::Get().SourceDataPath = (O.Project / "DataSrc").string();
@@ -1865,7 +1956,7 @@ namespace
 					if (!World.MainView.DebugRender.Objects.empty() || LightingDebug)
 					{
 						auto Textures = CreateSceneTextures(Graph, World.MainView, Context.History);
-						RenderGBufferPass(Graph, World.MainView, Textures); DebugOverlayPass(Graph, World.MainView, Textures, Final);
+						RenderGBufferPass(Graph, World.MainView, Textures, CullClusters(Graph)); DebugOverlayPass(Graph, World.MainView, Textures, Final);
 					}
 				}
 				Readbacks.clear();

@@ -9,6 +9,8 @@
 #include <Graphics/Lightmaps.h>
 #include <Graphics/RenderGraph.h>
 #include <Graphics/Camera.h>
+#include <Graphics/GPUScene.h>
+#include <functional>
 #include <vector>
 
 namespace Columbus
@@ -22,16 +24,41 @@ namespace Columbus
 	void UploadGPUSceneRG(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext = nullptr);
 
 	// Procedural foliage, see Graphics/Foliage.h. PrepareFoliageFrame runs in UploadGPUSceneRG: it picks
-	// this frame's layers, reserves their instance slices and uploads the volumes and prototypes into
-	// Graph.Scene->FoliageFrame. RenderFoliage adds the generate and finalize passes; the visibility
-	// buffer pass then draws Graph.Scene->FoliageFrame.Draws from Args.
+	// this frame's layers, reserves instance slots and uploads the volumes and prototypes into
+	// Graph.Scene->FoliageFrame. PlaceFoliage, from CullClusters, places the instances.
 	struct FoliageFrameRG
 	{
-		RenderGraphBufferRef Args      = -1; // VkDrawIndexedIndirectCommand per draw; -1 without foliage
+		RenderGraphBufferRef Args      = -1; // VkDispatchIndirectCommand, a thread per instance; -1 without foliage
+		RenderGraphBufferRef Count     = -1; // u32: instances placed, may exceed the capacity
 		RenderGraphBufferRef Instances = -1;
 	};
 	void PrepareFoliageFrame(RenderGraph& Graph, const RenderView& View);
-	FoliageFrameRG RenderFoliage(RenderGraph& Graph, const RenderView& View);
+	FoliageFrameRG PlaceFoliage(RenderGraph& Graph);
+
+	// GPU-driven mesh rendering, see GeometryRG.cpp. PrepareClusterFrame runs in UploadGPUSceneRG:
+	// it lays out this frame's culled views in Graph.Scene->ClusterFrame: view 0 is the main view,
+	// with occlusion its phase two view, then the shadow views being redrawn (ShadowDrawView::CullView).
+	// After the main view's phase 1 depth, CullClustersPhaseTwo builds the HZB and culls what
+	// phase 1 deferred into the phase two view.
+	// CullClusters culls them all; a raster pass declares AddClusterDrawDependencies and draws a
+	// view's bins with DrawClusterBins, binding each bin's pipeline in BindBin.
+	struct ClusterCullingRG
+	{
+		RenderGraphBufferRef Counters = -1; // per view: batch count, bin counts, statistics; -1 without views
+		RenderGraphBufferRef Args     = -1;
+		RenderGraphBufferRef DrawArgs = -1;
+		RenderGraphBufferRef Records  = -1;
+		RenderGraphBufferRef Views     = -1;
+		RenderGraphBufferRef Batches   = -1;
+		RenderGraphBufferRef Instances = -1;
+		RenderGraphBufferRef Foliage   = -1; // its placed instances; -1 without
+	};
+	void PrepareClusterFrame(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext);
+	ClusterCullingRG CullClusters(RenderGraph& Graph);
+	void CullClustersPhaseTwo(RenderGraph& Graph, const ClusterCullingRG& Culling, RenderGraphTextureRef Depth);
+	void ReadbackClusterCounters(RenderGraph& Graph, const ClusterCullingRG& Culling); // the Geometry statistics
+	void AddClusterDrawDependencies(RenderPassDependencies& Dependencies, const ClusterCullingRG& Culling);
+	void DrawClusterBins(RenderGraphContext& Context, const ClusterCullingRG& Culling, u32 ViewIndex, const std::function<void(EClusterBin)>& BindBin);
 	void PrepareDeferredView(RenderView& View);
 
 	RenderGraphTextureRef TonemapPass(RenderGraph& Graph, const RenderView& View, RenderGraphTextureRef SceneTexture);
@@ -126,6 +153,13 @@ namespace Columbus
 
 		RTGIDenoiserHistory RTGI_History;
 
+		// Occlusion culling, see PrepareClusterFrame: a frame builds one HZB, the next one reads it
+		Buffer*  HZB[2] = {};
+		u32      HZBLast = 0; // the one last frame built
+		iVector2 HZBRenderSize = iVector2(0, 0);
+		Matrix   HZBViewProjection;
+		bool     HZBValid = false;
+
 		void Destroy(SPtr<DeviceVulkan> Device);
 	};
 
@@ -191,7 +225,7 @@ namespace Columbus
 	struct SceneTextures
 	{
 		// Visibility buffer and depth: the geometry pass's only outputs, see VisibilityBuffer.hlsli
-		RenderGraphTextureRef VisBuffer; // RG32UInt (instance + 1, triangle), 0 where empty
+		RenderGraphTextureRef VisBuffer; // R32UInt 1 + (visible cluster slot, triangle), 0 where empty
 		RenderGraphTextureRef GBufferDS; // Depth Stencil
 
 		// Thin GBuffer, resolved from the visibility buffer for the passes before shading, see ThinGBuffer.hlsl
@@ -271,7 +305,7 @@ namespace Columbus
 	// lights that don't get them; the sun pass returns -1 when no directional light keeps it.
 	void ResolveContactShadowLights(std::vector<GPULightCompact>& Lights);
 	RenderGraphTextureRef RenderContactShadowsSun(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, const DeferredRenderContext& DeferredContext);
-	void RenderGBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures);
+	void RenderGBufferPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, const ClusterCullingRG& Culling);
 	void RenderThinGBuffer(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, const DeferredRenderContext& DeferredContext);
 	RenderGraphTextureRef RenderShadingPass(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext);
 	void DebugOverlayPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, RenderGraphTextureRef OverlayTexture); // only for DebugRender objects

@@ -18,7 +18,7 @@
 #define DECAL_TILES_BINDING 2
 #include "Decals.hlsli"
 
-[[vk::binding(0, 2)]] Texture2D<uint2> VisBuffer;
+[[vk::binding(0, 2)]] Texture2D<uint> VisBuffer;
 
 void ReportTexture(int TextureId, GPUScene::MaterialCoords UV)
 {
@@ -40,11 +40,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
 	if (!GPUScene::TextureFeedbackActive())
 		return;
 
-	const uint2 Ids = VisBuffer[Pixel];
-	if (Ids.x == VISBUFFER_EMPTY)
+	const uint Id = VisBuffer[Pixel];
+	if (Id == VISBUFFER_EMPTY)
 		return;
 
-	const VisBufferSurface Surface = LoadVisBufferSurface(Ids, Pixel, float2(RenderSize));
+	const VisBufferSurface Surface = LoadVisBufferSurface(Id, Pixel, float2(RenderSize));
 	if (Surface.MaterialId == ~0u)
 		return;
 

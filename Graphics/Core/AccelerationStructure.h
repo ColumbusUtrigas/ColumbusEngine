@@ -19,6 +19,12 @@ namespace Columbus
 		Update,
 	};
 
+	enum class AccelerationStructureVertexFormat
+	{
+		Float3,
+		Snorm16x4, // w ignored
+	};
+
 	class AccelerationStructure;
 
 	struct AccelerationStructureInstance
@@ -31,21 +37,31 @@ namespace Columbus
 		bool AlphaTested = false;
 
 		// Ray masks select instances whose mask shares a bit with them; shadow rays use
-		// RT_INSTANCE_MASK_SHADOW_CASTER (GPUScene.hlsli), which instances that cast no shadow lack.
+		// RT_INSTANCE_MASK_SHADOW_CASTER (GPUScene.hlsli), which instances that cast no shadow lack,
+		// all others RT_INSTANCE_MASK_VISIBLE, which shadow only instances lack.
 		u8 Mask = 0xFF;
 	};
 
 	static constexpr u8 RTInstanceMaskShadowCaster = 0x01; // mirrored in GPUScene.hlsli
+	static constexpr u8 RTInstanceMaskVisible      = 0xFE;
 
 	struct AccelerationStructureDesc
 	{
 		AccelerationStructureType Type;
 
-		// BLAS-only
-		Buffer* Vertices;
-		Buffer* Indices;
-		int VerticesCount;
-		int IndicesCount;
+		// BLAS-only: device addresses. Read by builds and updates only, so geometry that isn't
+		// updated (AllowUpdate) can go once built.
+		u64 VerticesAddress = 0;
+		u64 IndicesAddress  = 0; // u32 triangle list
+		const u32* Indices  = nullptr; // or here: copied, for the first build only
+		int VerticesCount = 0;
+		int IndicesCount  = 0;
+		AccelerationStructureVertexFormat VertexFormat = AccelerationStructureVertexFormat::Float3;
+		u32 VertexStride = sizeof(Vector3);
+		// applied to the vertices by the build: Translation + Vertex * Scale. Scale can't have zeros.
+		bool    HasTransform = false;
+		Vector3 Translation = Vector3(0.0f);
+		Vector3 Scale       = Vector3(1.0f);
 		bool AllowUpdate = false;
 		bool PreferFastBuild = false;
 

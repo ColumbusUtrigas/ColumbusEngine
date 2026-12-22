@@ -12,11 +12,8 @@ namespace Columbus
 		VkAccelerationStructureKHR _Handle = 0;
 		Buffer* _Buffer = nullptr;
 		Buffer* _ScratchBuffer = nullptr;
-		Buffer* _TransformOrInstancesBuffer = nullptr;
-
-		// TODO: better uploading system
-		Buffer* _InstancesUploadBuffers[3]{ nullptr };
-		int CurrentUploadId = 0;
+		Buffer* _InstancesBuffer = nullptr; // TLAS only
+		u64 _CompactedSize = 0; // what a static BLAS needs, known some time after its build
 
 		uint64_t _DeviceAddress = 0;
 

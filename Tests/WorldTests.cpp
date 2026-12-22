@@ -1694,6 +1694,114 @@ TEST_CASE(World, CollisionProfilesResolve)
 	CHECK(Bits.Layers == L::Sound && Bits.CollidesWith == 0);
 }
 
+// Collision cooked with a mesh is shared by the objects using it, each with its own scale, and is
+// the same whether it was saved or is made on first use.
+TEST_CASE(World, MeshCollisionIsCookedAndShared)
+{
+	EngineWorld& World = GetTestWorld();
+	World.ClearWorld();
+
+	// 32x32 slope: z = x, in two primitives (halves in y)
+	Mesh2 Mesh;
+	Mesh.Primitives.resize(2);
+	for (int Half = 0; Half < 2; Half++)
+	{
+		CPUMeshResource& CPU = Mesh.Primitives[Half].CPU;
+		for (int Y = 0; Y <= 16; Y++)
+			for (int X = 0; X <= 32; X++)
+				CPU.Vertices.push_back(Vector3(X / 16.0f - 1.0f, (Y + Half * 16) / 16.0f - 1.0f, X / 16.0f - 1.0f));
+		for (u32 Y = 0; Y < 16; Y++)
+			for (u32 X = 0; X < 32; X++)
+			{
+				const u32 I = Y * 33 + X;
+				CPU.Indices.insert(CPU.Indices.end(), { I, I + 1, I + 34, I, I + 34, I + 33 });
+			}
+	}
+
+	HCollisionShapeDesc Desc;
+	Desc.Type = ECollisionShape::TriMesh;
+	Mesh.DefaultCollisionSettings.Shape.Type = ECollisionShape::ConvexHull;
+	CHECK(Physics::CookMeshCollision(Mesh));
+	CHECK_MSG(!Physics::CookMeshCollision(Mesh), "nothing to do the second time");
+	CHECK(!Mesh.Collision.HullPoints.empty());
+	const std::vector<u8> Tree = Mesh.Collision.TriMeshTree.Bytes;
+	Mesh.Collision = {};
+	Physics::CookMeshCollision(Mesh);
+	CHECK_MSG(Tree == Mesh.Collision.TriMeshTree.Bytes, "the same bytes every time");
+
+	auto Add = [&](Vector3 Position, Vector3 Scale)
+	{
+		Rigidbody* Body = new Rigidbody(Physics::CreatePhysicsShapeFromDesc(Desc, &Mesh));
+		Transform Trans;
+		Trans.Position = Position;
+		Trans.Scale    = Scale;
+		Body->SetTransform(Trans);
+		Body->SetMotionType(ECollisionMotionType::Static);
+		World.Physics.AddRigidbody(Body);
+		return Body;
+	};
+	auto Remove = [&](Rigidbody* Body)
+	{
+		btCollisionShape* Shape = Body->mRigidbody->getCollisionShape();
+		World.Physics.RemoveRigidbody(Body);
+		delete Body;
+		Physics::DestroyPhysicsShape(Shape);
+	};
+
+	Rigidbody* Plain  = Add(Vector3(0, 0, 0), Vector3(1, 1, 1));
+	const HCollisionTriMesh* Shared = Mesh.CollisionTriMesh.get();
+	Rigidbody* Scaled = Add(Vector3(20, 0, 0), Vector3(4, 1, 1));  // slope z = x / 4
+	Rigidbody* Mirror = Add(Vector3(40, 0, 0), Vector3(-1, 1, 1)); // slope z = -x
+	Rigidbody* Flat   = Add(Vector3(60, 0, 0), Vector3(1, 1, 0));
+	CHECK(Shared != nullptr && Mesh.CollisionTriMesh.get() == Shared);
+
+	auto CheckHit = [&](Rigidbody* Body, float X, float Y, float Z, Vector3 Normal)
+	{
+		const HWorldIntersectionResult Hit = World.CastRayClosestHit(Vector3(X, Y, 5), Vector3(X, Y, -5), ~0);
+		CHECK(Hit.HitBody == Body->mRigidbody);
+		CHECK(fabsf(Hit.IntersectionPoint.Z - Z) < 0.001f);
+		CHECK_MSG((Hit.IntersectionNormal - Normal.Normalized()).Length() < 0.001f, "the scaled triangle's normal");
+	};
+	for (float Y : { -0.51f, 0.52f }) // each primitive
+	{
+		CheckHit(Plain,  0.3f, Y, 0.3f, Vector3(-1, 0, 1));
+		CheckHit(Scaled, 22.0f, Y, 0.5f, Vector3(-0.25f, 0, 1));
+		CheckHit(Mirror, 40.3f, Y, -0.3f, Vector3(1, 0, 1));
+		CheckHit(Flat,   60.3f, Y, 0.0f, Vector3(0, 0, 1));
+	}
+	CHECK_MSG(!World.CastRayClosestHit(Vector3(2, 0, 5), Vector3(2, 0, -5), ~0).bHasIntersection, "past the edge");
+
+	// a ball rests on the scaled one
+	btSphereShape Ball(0.25f);
+	struct HContacts : public btCollisionWorld::ContactResultCallback
+	{
+		int Count = 0;
+		btScalar addSingleResult(btManifoldPoint&, const btCollisionObjectWrapper*, int, int, const btCollisionObjectWrapper*, int, int) override { Count++; return 0; }
+	};
+	auto Contacts = [&](float X, float Z)
+	{
+		btCollisionObject Object;
+		Object.setCollisionShape(&Ball);
+		Object.setWorldTransform(btTransform(btQuaternion::getIdentity(), btVector3(X, 0.03f, Z)));
+		HContacts Result;
+		World.Physics.mWorld->contactTest(&Object, Result);
+		return Result.Count;
+	};
+	CHECK(Contacts(22.0f, 0.7f) > 0);
+	CHECK(Contacts(22.0f, 1.2f) == 0);
+
+	for (Rigidbody* Body : { Plain, Scaled, Mirror, Flat })
+		Remove(Body);
+	CHECK_MSG(Mesh.CollisionTriMesh.use_count() == 1, "only the mesh keeps it");
+
+	// edited geometry gets its own
+	Mesh.Primitives.pop_back();
+	Rigidbody* Edited = Add(Vector3(0, 0, 0), Vector3(1, 1, 1));
+	CheckHit(Edited, 0.3f, -0.51f, 0.3f, Vector3(-1, 0, 1));
+	CHECK(!World.CastRayClosestHit(Vector3(0.3f, 0.52f, 5), Vector3(0.3f, 0.52f, -5), ~0).bHasIntersection);
+	Remove(Edited);
+}
+
 TEST_CASE(World, RaysFindBodiesByTheirLayers)
 {
 	EngineWorld& World = GetTestWorld();

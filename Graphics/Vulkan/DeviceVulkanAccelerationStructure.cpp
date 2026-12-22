@@ -22,43 +22,22 @@ namespace Columbus
 
 		if (Desc.AllowUpdate)
 			Flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+		else if (Desc.Type == AccelerationStructureType::BLAS)
+			Flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR; // see CompactAccelerationStructure
 
 		return Flags;
 	}
 
-	static VkAccelerationStructureGeometryTrianglesDataKHR PrepareTrianglesBLAS(const AccelerationStructureDesc& Desc, DeviceVulkan* Device, Buffer*& TransformBuffer)
+	static VkAccelerationStructureGeometryTrianglesDataKHR GetTrianglesBLAS(const AccelerationStructureDesc& Desc)
 	{
-		// TODO: move somewhere else
-		// Setup identity transform matrix
-		VkTransformMatrixKHR transformMatrix = {
-			1.0f, 0.0f, 0.0f, 0.0f,
-			0.0f, 1.0f, 0.0f, 0.0f,
-			0.0f, 0.0f, 1.0f, 0.0f
-		};
-		BufferDesc TransformDesc(sizeof(transformMatrix), BufferType::AccelerationStructureInput);
-		TransformDesc.Alignment = TransformAlignment;
-		TransformBuffer = Device->CreateBuffer(TransformDesc, &transformMatrix);
-		Device->SetDebugName(TransformBuffer, "BLAS Transform Buf");
-
-		VkDeviceOrHostAddressConstKHR vertexBufferDeviceAddress{};
-		VkDeviceOrHostAddressConstKHR indexBufferDeviceAddress{};
-		VkDeviceOrHostAddressConstKHR transformBufferDeviceAddress{};
-
-		vertexBufferDeviceAddress.deviceAddress = Device->GetBufferDeviceAddress(Desc.Vertices);
-		transformBufferDeviceAddress.deviceAddress = Device->GetBufferDeviceAddress(TransformBuffer);
-		indexBufferDeviceAddress.deviceAddress = Device->GetBufferDeviceAddress(Desc.Indices);
-
-		VkAccelerationStructureGeometryTrianglesDataKHR result;
+		VkAccelerationStructureGeometryTrianglesDataKHR result{};
 		result.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-		result.pNext = nullptr;
-		result.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-		result.vertexData = vertexBufferDeviceAddress;
-		result.vertexStride = sizeof(Columbus::Vector3);
-		result.maxVertex = Desc.VerticesCount;
+		result.vertexFormat = Desc.VertexFormat == AccelerationStructureVertexFormat::Snorm16x4 ? VK_FORMAT_R16G16B16A16_SNORM : VK_FORMAT_R32G32B32_SFLOAT;
+		result.vertexData.deviceAddress = Desc.VerticesAddress;
+		result.vertexStride = Desc.VertexStride;
+		result.maxVertex = (uint32_t)std::max(Desc.VerticesCount - 1, 0);
 		result.indexType = VK_INDEX_TYPE_UINT32;
-		result.indexData = indexBufferDeviceAddress;
-		result.transformData = transformBufferDeviceAddress;
-
+		result.indexData.deviceAddress = Desc.IndicesAddress;
 		return result;
 	}
 
@@ -105,6 +84,23 @@ namespace Columbus
 		return result;
 	}
 
+	// The structure itself, empty: its memory, handle and address
+	static void CreateStorage(DeviceVulkan* Device, AccelerationStructureVulkan* Structure, VkAccelerationStructureTypeKHR Type, u64 Size)
+	{
+		Structure->_Buffer = Device->CreateBuffer({ Size, BufferType::AccelerationStructureStorage }, nullptr);
+		Structure->SetSize(Structure->_Buffer->GetSize());
+
+		VkAccelerationStructureCreateInfoKHR CreateInfo{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR };
+		CreateInfo.buffer = static_cast<BufferVulkan*>(Structure->_Buffer)->_Buffer;
+		CreateInfo.size   = Size;
+		CreateInfo.type   = Type;
+		VK_CHECK(Device->VkFunctions.vkCreateAccelerationStructure(Device->_Device, &CreateInfo, nullptr, &Structure->_Handle));
+
+		VkAccelerationStructureDeviceAddressInfoKHR AddressInfo{ VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR };
+		AddressInfo.accelerationStructure = Structure->_Handle;
+		Structure->_DeviceAddress = Device->VkFunctions.vkGetAccelerationStructureDeviceAddress(Device->_Device, &AddressInfo);
+	}
+
 	AccelerationStructure* DeviceVulkan::CreateAccelerationStructure(const AccelerationStructureDesc& Desc)
 	{
 		if (!SupportsRayTracing())
@@ -120,13 +116,15 @@ namespace Columbus
 		accelerationStructureGeometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
 		accelerationStructureGeometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
 
-		// BLAS/TLAS build buffer
-		Buffer*& TransformOrInstancesBuffer = result->_TransformOrInstancesBuffer;
-
 		if (Desc.Type == AccelerationStructureType::BLAS)
 		{
 			accelerationStructureGeometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-			accelerationStructureGeometry.geometry.triangles = PrepareTrianglesBLAS(Desc, this, TransformOrInstancesBuffer);
+			accelerationStructureGeometry.geometry.triangles = GetTrianglesBLAS(Desc);
+			if (Desc.HasTransform)
+			{
+				COLUMBUS_ASSERT_MESSAGE(!Desc.AllowUpdate, "The transform is only kept for the first build");
+				accelerationStructureGeometry.geometry.triangles.transformData.deviceAddress = 1; // sizes depend on having one; set below
+			}
 			type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 			numPrimitives = Desc.IndicesCount / 3;
 
@@ -134,19 +132,11 @@ namespace Columbus
 		} else
 		{
 			accelerationStructureGeometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
-			accelerationStructureGeometry.geometry.instances = PrepareInstancesTLAS(Desc, this, TransformOrInstancesBuffer);
+			accelerationStructureGeometry.geometry.instances = PrepareInstancesTLAS(Desc, this, result->_InstancesBuffer);
 			type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
 			numPrimitives = Desc.Instances.size();
 
 			AddProfilingCount(CountingCounter_Vulkan_TLASes, 1);
-
-			BufferDesc UploadDesc = TransformOrInstancesBuffer->GetDesc();
-			UploadDesc.HostVisible = true;
-
-			for (Buffer*& UploadBuf : result->_InstancesUploadBuffers)
-			{
-				UploadBuf = CreateBuffer(UploadDesc, nullptr);
-			}
 		}
 
 		VkAccelerationStructureBuildGeometryInfoKHR accelerationStructureBuildGeometryInfo{};
@@ -162,54 +152,81 @@ namespace Columbus
 		accelerationStructureBuildSizesInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
 		VkFunctions.vkGetAccelerationStructureBuildSizes(_Device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &accelerationStructureBuildGeometryInfo, &numPrimitives, &accelerationStructureBuildSizesInfo);
 
-		// Allocate AS storage buffer
-		result->_Buffer = CreateBuffer({accelerationStructureBuildSizesInfo.accelerationStructureSize, BufferType::AccelerationStructureStorage}, nullptr);
-
-		// AS create info
-		VkAccelerationStructureCreateInfoKHR accelerationStructureCreateInfo{};
-		accelerationStructureCreateInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
-		accelerationStructureCreateInfo.buffer = static_cast<BufferVulkan*>(result->_Buffer)->_Buffer;
-		accelerationStructureCreateInfo.size = accelerationStructureBuildSizesInfo.accelerationStructureSize;
-		accelerationStructureCreateInfo.type = type;
-		VkFunctions.vkCreateAccelerationStructure(_Device, &accelerationStructureCreateInfo, nullptr, &result->_Handle);
-
-		// Get AS device memory address
-		VkAccelerationStructureDeviceAddressInfoKHR accelerationDeviceAddressInfo{};
-		accelerationDeviceAddressInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
-		accelerationDeviceAddressInfo.accelerationStructure = result->_Handle;
-		result->_DeviceAddress = VkFunctions.vkGetAccelerationStructureDeviceAddress(_Device, &accelerationDeviceAddressInfo);
-
-		// Create a small scratch buffer used during build of the acceleration structure
-		u64 scratchSize = accelerationStructureBuildSizesInfo.buildScratchSize;
-		if (Desc.AllowUpdate)
-			scratchSize = std::max<u64>(scratchSize, accelerationStructureBuildSizesInfo.updateScratchSize);
-		BufferDesc ScratchDesc(scratchSize, BufferType::UAV, true);
-		ScratchDesc.Alignment = ScratchAlignment;
-		result->_ScratchBuffer = CreateBuffer(ScratchDesc, nullptr);
-		u64 scratchBufferDeviceAddress = GetBufferDeviceAddress(result->_ScratchBuffer);
+		CreateStorage(this, result, type, accelerationStructureBuildSizesInfo.accelerationStructureSize);
 
 		accelerationStructureBuildGeometryInfo.dstAccelerationStructure = result->_Handle;
-		accelerationStructureBuildGeometryInfo.scratchData.deviceAddress = scratchBufferDeviceAddress;
 
-		// Build ranges
-		VkAccelerationStructureBuildRangeInfoKHR accelerationStructureBuildRangeInfo{};
-		accelerationStructureBuildRangeInfo.primitiveCount = numPrimitives;
-		accelerationStructureBuildRangeInfo.primitiveOffset = 0;
-		accelerationStructureBuildRangeInfo.firstVertex = 0;
-		accelerationStructureBuildRangeInfo.transformOffset = 0;
-		std::vector<VkAccelerationStructureBuildRangeInfoKHR*> accelerationBuildStructureRangeInfos = { &accelerationStructureBuildRangeInfo };
+		// BLASes are built by the upload queue, with its scratch memory
+		if (Desc.Type == AccelerationStructureType::BLAS)
+		{
+			const VkTransformMatrixKHR Transform = {
+				Desc.Scale.X, 0.0f, 0.0f, Desc.Translation.X,
+				0.0f, Desc.Scale.Y, 0.0f, Desc.Translation.Y,
+				0.0f, 0.0f, Desc.Scale.Z, Desc.Translation.Z
+			};
+			const u64 IndicesSize = Desc.Indices != nullptr ? Desc.IndicesCount * sizeof(u32) : 0;
+			if (IndicesSize > 0 || Desc.HasTransform)
+			{
+				const HUploadQueue::HStaging Staging = Uploads.Stage(sizeof(Transform) + IndicesSize, TransformAlignment);
+				memcpy(Staging.Mapped, &Transform, sizeof(Transform));
+				if (Desc.HasTransform)
+					accelerationStructureGeometry.geometry.triangles.transformData.deviceAddress = Staging.Address;
+				if (IndicesSize > 0)
+				{
+					memcpy(Staging.Mapped + sizeof(Transform), Desc.Indices, IndicesSize);
+					accelerationStructureGeometry.geometry.triangles.indexData.deviceAddress = Staging.Address + sizeof(Transform);
+				}
+			}
+			result->GetDescMut().Indices = nullptr;
+			Uploads.BuildBLAS(result, accelerationStructureBuildGeometryInfo, accelerationStructureGeometry, numPrimitives, accelerationStructureBuildSizesInfo.buildScratchSize);
+		}
 
-		// Execute build
-		auto commandBuffer = CreateCommandBufferShared();
-		commandBuffer->Begin();
-		VkFunctions.vkCmdBuildAccelerationStructures(commandBuffer->_CmdBuf, 1, &accelerationStructureBuildGeometryInfo, accelerationBuildStructureRangeInfos.data());
-		commandBuffer->End();
-		Submit(commandBuffer.get());
-		QueueWaitIdle();
+		// Scratch memory of its own, for the builds and updates of every frame
+		if (Desc.Type == AccelerationStructureType::TLAS || Desc.AllowUpdate)
+		{
+			const u64 scratchSize = std::max<u64>(accelerationStructureBuildSizesInfo.buildScratchSize, Desc.AllowUpdate ? accelerationStructureBuildSizesInfo.updateScratchSize : 0);
+			BufferDesc ScratchDesc(scratchSize, BufferType::UAV, true);
+			ScratchDesc.Alignment = ScratchAlignment;
+			result->_ScratchBuffer = CreateBuffer(ScratchDesc, nullptr);
+		}
 
-		result->SetSize(result->_Buffer->GetSize());
+		if (Desc.Type == AccelerationStructureType::TLAS)
+		{
+			accelerationStructureBuildGeometryInfo.scratchData.deviceAddress = GetBufferDeviceAddress(result->_ScratchBuffer);
+
+			VkAccelerationStructureBuildRangeInfoKHR Range{};
+			Range.primitiveCount = numPrimitives;
+			VkAccelerationStructureBuildRangeInfoKHR* Ranges = &Range;
+
+			auto commandBuffer = CreateCommandBufferShared();
+			commandBuffer->Begin();
+			VkFunctions.vkCmdBuildAccelerationStructures(commandBuffer->_CmdBuf, 1, &accelerationStructureBuildGeometryInfo, &Ranges);
+			commandBuffer->End();
+			Submit(commandBuffer.get());
+			QueueWaitIdle();
+		}
 
 		return result;
+	}
+
+	AccelerationStructure* DeviceVulkan::CompactAccelerationStructure(AccelerationStructure* AS)
+	{
+		auto Source = static_cast<AccelerationStructureVulkan*>(AS);
+		if (Source->_CompactedSize == 0 || Source->_CompactedSize >= Source->_Buffer->GetDesc().Size)
+			return nullptr;
+
+		auto Result = new AccelerationStructureVulkan(AS->GetDesc());
+		CreateStorage(this, Result, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, Source->_CompactedSize);
+		AddProfilingCount(CountingCounter_Vulkan_BLASes, 1);
+
+		VkCopyAccelerationStructureInfoKHR Copy{ VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR };
+		Copy.src  = Source->_Handle;
+		Copy.dst  = Result->_Handle;
+		Copy.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+		VkFunctions.vkCmdCopyAccelerationStructure(Uploads.GetCommandBuffer()->_CmdBuf, &Copy);
+		Uploads.Use(Source->_Handle);
+		Uploads.Use(Result->_Handle);
+		return Result;
 	}
 
 	void DeviceVulkan::DestroyAccelerationStructureDeferred(AccelerationStructure* AS)
@@ -230,6 +247,7 @@ namespace Columbus
 
 		auto vkas = static_cast<AccelerationStructureVulkan*>(AS);
 		COLUMBUS_ASSERT(vkas);
+		Uploads.WaitFor(vkas->_Handle);
 
 		if (AS->GetDesc().Type == AccelerationStructureType::BLAS)
 		{
@@ -241,20 +259,14 @@ namespace Columbus
 
 		VkFunctions.vkDestroyAccelerationStructure(_Device, vkas->_Handle, nullptr);
 
-		for (Buffer*& UploadBuf : vkas->_InstancesUploadBuffers)
-		{
-			DestroyBuffer(UploadBuf);
-			UploadBuf = nullptr;
-		}
-
 		DestroyBuffer(vkas->_Buffer);
-		DestroyBuffer(vkas->_TransformOrInstancesBuffer);
+		DestroyBuffer(vkas->_InstancesBuffer);
 		DestroyBuffer(vkas->_ScratchBuffer);
 
 		delete AS;
 	}
 
-	void DeviceVulkan::UpdateAccelerationStructureBuffer(AccelerationStructure* AS, CommandBufferVulkan* CmdBuf, u32 NumPrimitives)
+	void DeviceVulkan::UpdateAccelerationStructureBuffer(AccelerationStructure* AS, u32 NumPrimitives)
 	{
 		auto vkas = static_cast<AccelerationStructureVulkan*>(AS);
 
@@ -262,19 +274,8 @@ namespace Columbus
 
 		std::vector<VkAccelerationStructureInstanceKHR> instances = FillInstancesTLAS(AS->GetDesc());
 
-		// upload
-		if (NumPrimitives > 0)
-		{
-			Buffer* UploadBuffer = vkas->_InstancesUploadBuffers[vkas->CurrentUploadId];
-			vkas->CurrentUploadId++;
-			vkas->CurrentUploadId = vkas->CurrentUploadId % 3;
-
-			void* Ptr = MapBuffer(UploadBuffer);
-			memcpy(Ptr, instances.data(), sizeof(VkAccelerationStructureInstanceKHR) * NumPrimitives);
-			UnmapBuffer(UploadBuffer);
-
-			CmdBuf->CopyBuffer(UploadBuffer, vkas->_TransformOrInstancesBuffer, 0, 0, sizeof(VkAccelerationStructureInstanceKHR) * NumPrimitives);
-		}
+		COLUMBUS_ASSERT(NumPrimitives <= instances.size());
+		Uploads.UploadBuffer(vkas->_InstancesBuffer, 0, instances.data(), sizeof(VkAccelerationStructureInstanceKHR) * NumPrimitives);
 	}
 
 	void CommandBufferVulkan::BuildAccelerationStructure(AccelerationStructure* AS, u32 NumPrimitives, AccelerationStructureBuildMode Mode)
@@ -292,34 +293,14 @@ namespace Columbus
 		VkAccelerationStructureTypeKHR Type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
 		if (Desc.Type == AccelerationStructureType::BLAS)
 		{
-			VkDeviceOrHostAddressConstKHR vertexBufferDeviceAddress{};
-			vertexBufferDeviceAddress.deviceAddress = Desc.Vertices->GetDeviceAddress();
-
-			VkDeviceOrHostAddressConstKHR indexBufferDeviceAddress{};
-			indexBufferDeviceAddress.deviceAddress = Desc.Indices->GetDeviceAddress();
-
-			VkDeviceOrHostAddressConstKHR transformBufferDeviceAddress{};
-			transformBufferDeviceAddress.deviceAddress = vkas->_TransformOrInstancesBuffer->GetDeviceAddress();
-
-			VkAccelerationStructureGeometryTrianglesDataKHR triangles;
-			triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-			triangles.pNext = nullptr;
-			triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-			triangles.vertexData = vertexBufferDeviceAddress;
-			triangles.vertexStride = sizeof(Columbus::Vector3);
-			triangles.maxVertex = Desc.VerticesCount;
-			triangles.indexType = VK_INDEX_TYPE_UINT32;
-			triangles.indexData = indexBufferDeviceAddress;
-			triangles.transformData = transformBufferDeviceAddress;
-
 			accelerationStructureGeometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-			accelerationStructureGeometry.geometry.triangles = triangles;
+			accelerationStructureGeometry.geometry.triangles = GetTrianglesBLAS(Desc);
 			Type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 		}
 		else
 		{
 			VkDeviceOrHostAddressConstKHR instanceDataDeviceAddress{};
-			instanceDataDeviceAddress.deviceAddress = vkas->_TransformOrInstancesBuffer->GetDeviceAddress();
+			instanceDataDeviceAddress.deviceAddress = vkas->_InstancesBuffer->GetDeviceAddress();
 
 			VkAccelerationStructureGeometryInstancesDataKHR instances;
 			instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;

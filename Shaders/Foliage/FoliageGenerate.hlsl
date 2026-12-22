@@ -6,45 +6,30 @@
 // camera (cell size 1 / sqrt(density)). Each cell holds one candidate, jittered inside it and seeded
 // from the cell's world coordinates, so the same spot always grows the same clump. A candidate lives
 // when it lies on captured ground inside the volume, the slope allows it, it is within its own fade
-// distance and in the view frustum; it is appended to its layer's slice of the instance buffer.
+// distance and in the view frustum; it appends an instance per primitive of the layer's mesh. From
+// there on they are culled, drawn and shaded as any mesh (MESH_INDEX_FOLIAGE_BIT, ClusterCulling.hlsl).
 //
-// Finalize (FINALIZE 1): one thread per prototype (a primitive of a layer's mesh) writes its indexed
-// indirect draw: all of its layer's instances.
+// Finalize (FINALIZE 1): one thread turns the instance count into the culling dispatch.
 
 #include "../GPUScene.hlsli"
 
-[[vk::binding(0, 2)]] RWByteAddressBuffer Counters; // u32 per layer: candidates that lived
+[[vk::binding(0, 2)]] RWByteAddressBuffer Counters; // u32: instances placed, may exceed the capacity
 
 #if FINALIZE
 
-[[vk::binding(1, 2)]] RWByteAddressBuffer Args; // VkDrawIndexedIndirectCommand per prototype
+[[vk::binding(1, 2)]] RWByteAddressBuffer Args; // VkDispatchIndirectCommand
 
 [[vk::push_constant]]
 struct _Params
 {
-	uint     DrawCount;
-	uint     _Pad;
-	uint64_t Prototypes;
+	uint InstanceCapacity; // at most 65535 groups
 } Parameters;
 
-[numthreads(64, 1, 1)]
-void main(uint3 dtid : SV_DispatchThreadID)
+[numthreads(1, 1, 1)]
+void main()
 {
-	const uint Draw = dtid.x;
-	if (Draw >= Parameters.DrawCount)
-		return;
-
-	const uint64_t Prototype = Parameters.Prototypes + uint64_t(Draw) * 64;
-	const uint IndexCount = vk::RawBufferLoad<uint>(Prototype + 44);
-	const uint Layer      = vk::RawBufferLoad<uint>(Prototype + 48);
-	const uint Capacity   = vk::RawBufferLoad<uint>(Prototype + 52);
-
-	const uint Lived = Counters.Load(Layer * 4);
-	Args.Store(Draw * 20 + 0,  IndexCount);
-	Args.Store(Draw * 20 + 4,  min(Lived, Capacity));
-	Args.Store(Draw * 20 + 8,  0); // first index
-	Args.Store(Draw * 20 + 12, 0); // vertex offset
-	Args.Store(Draw * 20 + 16, 0); // first instance: the vertex shader adds the slice's base
+	const uint Count = min(Counters.Load(0), Parameters.InstanceCapacity);
+	Args.Store3(0, uint3((Count + 63) / 64, 1, 1));
 }
 
 #else
@@ -57,14 +42,14 @@ struct _Params
 	float    CellSize;
 	uint     Seed;
 	uint     Volume;
-	uint     Layer;
+	uint     _Pad;
 	float    ScaleMin, ScaleMax, CosMaxSlope, AlignToGround;
 	float    FadeStart, FadeEnd, ShrinkDistance, Keep;
 	float4   Bounds; // mesh bounding sphere at scale 1: xyz centre, w radius
-	uint     InstanceBase;
-	uint     InstanceCapacity;
+	uint     FirstPrototype; // the primitives of the layer's mesh
+	uint     PrototypeCount;
 	uint     GroupsX;
-	uint     _Pad;
+	uint     InstanceCapacity; // of all layers together
 	uint64_t Instances;
 	uint64_t Volumes;
 } Parameters;
@@ -210,13 +195,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 	}
 
 	uint Slot;
-	Counters.InterlockedAdd(Parameters.Layer * 4, 1u, Slot);
-	if (Slot >= Parameters.InstanceCapacity)
-		return;
-
-	const uint64_t Address = Parameters.Instances + uint64_t(Parameters.InstanceBase + Slot) * 32;
-	vk::RawBufferStore<float4>(Address, float4(Position, Scale), 16);
-	vk::RawBufferStore<uint4>(Address + 16, uint4(PackSnorm16x2(Q.xy), PackSnorm16x2(Q.zw), 0, 0), 16);
+	Counters.InterlockedAdd(0, Parameters.PrototypeCount, Slot);
+	for (uint i = 0; i < Parameters.PrototypeCount && Slot + i < Parameters.InstanceCapacity; i++)
+	{
+		const uint64_t Address = Parameters.Instances + uint64_t(Slot + i) * 32;
+		vk::RawBufferStore<float4>(Address, float4(Position, Scale), 16);
+		vk::RawBufferStore<uint4>(Address + 16, uint4(PackSnorm16x2(Q.xy), PackSnorm16x2(Q.zw), Parameters.FirstPrototype + i, 0), 16);
+	}
 }
 
 #endif

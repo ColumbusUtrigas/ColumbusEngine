@@ -26,7 +26,7 @@ struct _Params
     uint2 Size;
 } Parameters;
 
-[[vk::binding(0, 2)]] Texture2D<uint2> VisBuffer;
+[[vk::binding(0, 2)]] Texture2D<uint> VisBuffer;
 [[vk::binding(1, 2)]] [[vk::image_format("rg16f")]]   RWTexture2D<float2> OutNormal;
 [[vk::binding(2, 2)]] [[vk::image_format("r8")]]      RWTexture2D<float>  OutRoughness;
 [[vk::binding(3, 2)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> OutVelocity;
@@ -43,8 +43,8 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
         return;
     }
 
-    const uint2 Ids = VisBuffer[Pixel];
-    if (Ids.x == VISBUFFER_EMPTY)
+    const uint Id = VisBuffer[Pixel];
+    if (Id == VISBUFFER_EMPTY)
     {
         OutNormal[Pixel]    = 0;
         OutRoughness[Pixel] = 1; // not glossy: the FFX reflection denoiser passes test roughness, not depth
@@ -56,7 +56,7 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
         return;
     }
 
-    VisBufferSurface             Surface  = LoadVisBufferSurface(Ids, Pixel, float2(Parameters.Size));
+    VisBufferSurface             Surface  = LoadVisBufferSurface(Id, Pixel, float2(Parameters.Size));
     const GPUMaterialSampledData Material = GPUScene::SampleMaterial(Surface.MaterialId, Surface.Uv1);
 
     BRDFData BRDF  = (BRDFData)0;

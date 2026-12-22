@@ -36,6 +36,7 @@ namespace Columbus
 		float SlopeBias = 0;
 		Matrix RasterWorldToClip;
 		std::vector<u32> Casters; // Dense object IDs resolved only for views being redrawn.
+		u32 CullView = ~0u;       // its view in GPUScene::ClusterFrame, see PrepareClusterFrame
 		u64 Revision = 0;
 		u64* RenderedRevision = nullptr;
 		bool Render = true;
@@ -93,5 +94,6 @@ namespace Columbus
 	u32 ShadowCasterViewMask(const GPULight& Light, const Box& Bounds);
 	u64 ShadowLightKey(const GPUScene& scene, u32 denseIndex);
 	void PrepareShadows(RenderGraph& graph, const RenderView& view, ShadowRenderState& state);
-	void RenderShadowMaps(RenderGraph& graph, const ShadowFrameData& frame);
+	struct ClusterCullingRG;
+	void RenderShadowMaps(RenderGraph& graph, const ShadowFrameData& frame, const ClusterCullingRG& Culling);
 }
