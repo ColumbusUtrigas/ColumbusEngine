@@ -36,6 +36,7 @@ add_dependencies(@NAME@Editor @NAME@)
 
 foreach(Target @NAME@ @NAME@Editor)
     target_include_engine_directories(${Target})
+    target_no_console(${Target})
     target_include_directories(${Target} PRIVATE Source)
     # The project folder when there is no -project: running from the build needs no arguments
     target_compile_definitions(${Target} PRIVATE GAME_PROJECT_DIR="${PROJECT_SOURCE_DIR}")
