@@ -7,6 +7,7 @@
 //   Roughness R8     roughness of the reflection lobe, see GetReflectionLobe
 //   Velocity  RGBA16F, see VisBufferVelocity
 //   GeometricNormal RG16F face normal, for RTGI (GEOMETRIC_NORMALS)
+// With water in view (FRONT_SURFACE) the first three once more, for the water to be drawn over, see Water.cpp
 
 #define MATERIAL_SAMPLE_EXPLICIT_ONLY 1
 
@@ -33,6 +34,23 @@ struct _Params
 #if GEOMETRIC_NORMALS
 [[vk::binding(4, 2)]] [[vk::image_format("rg16f")]]   RWTexture2D<float2> OutGeometricNormal;
 #endif
+#if FRONT_SURFACE
+[[vk::binding(7, 2)]] [[vk::image_format("rg16f")]]   RWTexture2D<float2> OutFrontNormal;
+[[vk::binding(8, 2)]] [[vk::image_format("r8")]]      RWTexture2D<float>  OutFrontRoughness;
+[[vk::binding(9, 2)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> OutFrontVelocity;
+#endif
+
+void Write(uint2 Pixel, float2 Normal, float Roughness, float4 Velocity)
+{
+    OutNormal[Pixel]    = Normal;
+    OutRoughness[Pixel] = Roughness;
+    OutVelocity[Pixel]  = Velocity;
+#if FRONT_SURFACE
+    OutFrontNormal[Pixel]    = Normal;
+    OutFrontRoughness[Pixel] = Roughness;
+    OutFrontVelocity[Pixel]  = Velocity;
+#endif
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 DispatchId : SV_DispatchThreadID)
@@ -46,10 +64,9 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
     const uint Id = VisBuffer[Pixel];
     if (Id == VISBUFFER_EMPTY)
     {
-        OutNormal[Pixel]    = 0;
-        OutRoughness[Pixel] = 1; // not glossy: the FFX reflection denoiser passes test roughness, not depth
-                                 // (sky pixels read as mirrors used stale reproject outputs and fed NaNs into the history)
-        OutVelocity[Pixel]  = 0;
+        // not glossy: the FFX reflection denoiser passes test roughness, not depth
+        // (sky pixels read as mirrors used stale reproject outputs and fed NaNs into the history)
+        Write(Pixel, 0, 1, 0);
 #if GEOMETRIC_NORMALS
         OutGeometricNormal[Pixel] = 0;
 #endif
@@ -72,9 +89,7 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
 
     // the reflection lobe's normal: the coat's, or bent by anisotropy, see GetReflectionLobe
     const BRDFData Lobe = GetReflectionLobe(BRDF);
-    OutNormal[Pixel]    = NormalEncode(Lobe.N);
-    OutRoughness[Pixel] = Lobe.Roughness;
-    OutVelocity[Pixel]  = VisBufferVelocity(Surface);
+    Write(Pixel, NormalEncode(Lobe.N), Lobe.Roughness, VisBufferVelocity(Surface));
 #if GEOMETRIC_NORMALS
     OutGeometricNormal[Pixel] = NormalEncode(Surface.FaceNormal);
 #endif

@@ -145,11 +145,13 @@ namespace Columbus
 		struct Permutation
 		{
 			int GeometricNormals = 0;
+			int FrontSurface     = 0; // there is water in view: the same for the front surface, for it to be drawn over
 		};
 
 		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
 		{
 			Builder.Axis("GEOMETRIC_NORMALS", &Permutation::GeometricNormals);
+			Builder.Axis("FRONT_SURFACE", &Permutation::FrontSurface);
 		}
 
 		struct Parameters
@@ -160,6 +162,9 @@ namespace Columbus
 			ShaderStorageTexture Roughness;
 			ShaderStorageTexture Velocity;
 			ShaderStorageTexture GeometricNormal; // bound with GEOMETRIC_NORMALS
+			ShaderStorageTexture FrontNormal;     // these with FRONT_SURFACE
+			ShaderStorageTexture FrontRoughness;
+			ShaderStorageTexture FrontVelocity;
 			ShaderReadBuffer     Decals;
 			ShaderReadBuffer     DecalTiles;
 			ShaderPushConstants<ThinGBufferConstants> Constants { {}, ShaderType::Compute };
@@ -178,6 +183,12 @@ namespace Columbus
 			}
 			Binder.Bind(Params.Decals, 2, 5);
 			Binder.Bind(Params.DecalTiles, 2, 6);
+			if (Params.FrontNormal.Ref != -1)
+			{
+				Binder.Bind(Params.FrontNormal, 2, 7);
+				Binder.Bind(Params.FrontRoughness, 2, 8);
+				Binder.Bind(Params.FrontVelocity, 2, 9);
+			}
 			Binder.Bind(Params.Constants);
 		}
 	}; // ThinGBufferShader
@@ -218,6 +229,7 @@ namespace Columbus
 		u32 DebugMode; // EShadingPassDebug
 		u32 TileListOffset = ~0u; // in ShadingTiles; ~0u: the dispatch covers the screen
 		u32 Bin = ~0u;            // for the ShadingTiles view
+		u32 HasWater = 0;
 	};
 
 	// Tile classification, mirrored in ShadingTiles.hlsli
@@ -330,6 +342,7 @@ namespace Columbus
 			ShaderSampledTexture GlintNoise;
 			ShaderReadBuffer     ShadingTiles;
 			ShaderSampledTexture ContactShadowsSun;
+			ShaderSampledTexture FrontWater;
 
 			ReflectionCaptures::ShaderResources ReflectionCaptures;
 
@@ -363,6 +376,7 @@ namespace Columbus
 			Binder.Bind(Params.GlintNoise, 2, 11);
 			Binder.Bind(Params.ShadingTiles, 2, 12);
 			Binder.Bind(Params.ContactShadowsSun, 2, 13);
+			Binder.Bind(Params.FrontWater, 2, 15);
 
 			Binder.Bind(Params.ShadowTextures, 3, 0);
 			ReflectionCaptures::BindReflectionCaptureResources(Binder, Params.ReflectionCaptures, 4);
@@ -426,8 +440,27 @@ namespace Columbus
 	void ExtractHistorySceneTextures(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, HistorySceneTextures& HistoryTextures)
 	{
 		Graph.ExtractTexture(Textures.GBufferDS, &HistoryTextures.Depth);
-		Graph.ExtractTexture(Textures.GBufferRoughness, &HistoryTextures.Roughness);
-		Graph.ExtractTexture(Textures.GBufferNormal, &HistoryTextures.Normals);
+
+		// Only reflections want the last normals and roughness: those of the front surface
+		if (Textures.Front.HasWater())
+		{
+			Graph.ExtractTexture(Textures.Front.Depth, &HistoryTextures.FrontDepth);
+			Graph.ExtractTexture(Textures.Front.Roughness, &HistoryTextures.FrontRoughness);
+			Graph.ExtractTexture(Textures.Front.Normal, &HistoryTextures.FrontNormals);
+			HistoryTextures.FrontSize = View.RenderSize;
+		}
+		else
+		{
+			// the front surface is the scene's: next frame reads that
+			Graph.ExtractTexture(Textures.GBufferRoughness, &HistoryTextures.Roughness);
+			Graph.ExtractTexture(Textures.GBufferNormal, &HistoryTextures.Normals);
+			for (Texture2** Front : { &HistoryTextures.FrontDepth, &HistoryTextures.FrontRoughness, &HistoryTextures.FrontNormals })
+			{
+				if (*Front != nullptr)
+					Graph.Device->DestroyTextureDeferred(*Front);
+				*Front = nullptr;
+			}
+		}
 	}
 
 	void HistorySceneTextures::Destroy(SPtr<DeviceVulkan> Device)
@@ -444,6 +477,9 @@ namespace Columbus
 		Device->DestroyTexture(Depth);
 		Device->DestroyTexture(Roughness);
 		Device->DestroyTexture(Normals);
+		Device->DestroyTexture(FrontDepth);
+		Device->DestroyTexture(FrontRoughness);
+		Device->DestroyTexture(FrontNormals);
 		Device->DestroyTexture(VolumetricFogFroxels);
 		Device->DestroyTexture(TAAHistory);
 		Device->DestroyTexture(RTReflectionsRadiance);
@@ -454,6 +490,9 @@ namespace Columbus
 		Depth = nullptr;
 		Roughness = nullptr;
 		Normals = nullptr;
+		FrontDepth = nullptr;
+		FrontRoughness = nullptr;
+		FrontNormals = nullptr;
 		VolumetricFogFroxels = nullptr;
 		TAAHistory = nullptr;
 		RTReflectionsRadiance = nullptr;
@@ -525,6 +564,12 @@ namespace Columbus
 		{
 			Params.GeometricNormal = Textures.GBufferGeometricNormal;
 		}
+		if (Textures.Front.HasWater())
+		{
+			Params.FrontNormal    = Textures.Front.Normal;
+			Params.FrontRoughness = Textures.Front.Roughness;
+			Params.FrontVelocity  = Textures.Front.Velocity;
+		}
 		Params.Constants.Value.Size[0] = (u32)View.RenderSize.X;
 		Params.Constants.Value.Size[1] = (u32)View.RenderSize.Y;
 
@@ -535,7 +580,7 @@ namespace Columbus
 		{
 			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterThinGBuffer, Context);
 
-			ComputePipeline* Pipeline = GetComputePipeline<ThinGBufferShader>(Context, { Params.GeometricNormal.Ref != -1 ? 1 : 0 });
+			ComputePipeline* Pipeline = GetComputePipeline<ThinGBufferShader>(Context, { Params.GeometricNormal.Ref != -1 ? 1 : 0, Params.FrontNormal.Ref != -1 ? 1 : 0 });
 			Context.CommandBuffer->BindComputePipeline(Pipeline);
 			Context.BindComputeParameters<ThinGBufferShader>(Pipeline, Params);
 
@@ -767,7 +812,12 @@ namespace Columbus
 		PassData.Params.LightTiles               = DeferredContext.LightTiles;
 		PassData.Params.Constants.Value          = {
 			.DebugMode  = (u32)GetShadingPassDebug(View.DeferredSettings.VisualisationMode),
+			.HasWater   = Textures.Front.HasWater() ? 1u : 0u,
 		};
+		if (Textures.Front.HasWater())
+			PassData.Params.FrontWater           = Textures.Front.Water;
+		else
+			PassData.Params.FrontWater           = Textures.VisBuffer; // not read
 		PassData.Params.LTC1                     = Graph.Scene->LTC_1;
 		PassData.Params.LTC2                     = Graph.Scene->LTC_2;
 		PassData.Params.GlintNoise               = Graph.Scene->GlintNoise;
@@ -985,7 +1035,10 @@ namespace Columbus
 		RenderShadowMaps(Graph, DeferredContext.Shadows.Frame, Culling);
 		RenderGBufferPass(Graph, View, Textures, Culling);
 		PrepareTiledLights(Graph, View, Textures, DeferredContext);
+		PrepareFrontSurface(Graph, View, Textures);
 		RenderThinGBuffer(Graph, View, Textures, DeferredContext);
+		RenderFrontSurface(Graph, View, Textures);
+		AddWaterToTiledLights(Graph, View, Textures, DeferredContext);
 		Textures.ContactShadowsSun = RenderContactShadowsSun(Graph, View, Textures, DeferredContext);
 
 		RadianceCache::Prepare(Graph, View, Textures, DeferredContext);
@@ -1043,6 +1096,7 @@ namespace Columbus
 
 		Textures.FinalBeforeTonemap = RenderShadingPass(Graph, View, Textures, DeferredContext);
 		RenderDeferredSky(Graph, View, Textures, DeferredContext, Textures.FinalBeforeTonemap);
+		RenderWater(Graph, View, Textures, DeferredContext);
 		Textures.FinalBeforeTonemap = RenderVolumetricFog(Graph, View, Textures, Textures.FinalBeforeTonemap);
 		RenderDeferredTransparency(Graph, View, Textures, DeferredContext);
 

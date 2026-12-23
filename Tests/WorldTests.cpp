@@ -5,6 +5,7 @@
 
 #include "Core/Reflection.h"
 #include "Core/Serialisation.h"
+#include "Common/Float/Float.h"
 #include "Common/Image/Image.h"
 #include "Graphics/GPUResources.h"
 #include "Graphics/Material.h"
@@ -1882,6 +1883,256 @@ TEST_CASE(World, RaysFindBodiesByTheirLayers)
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
+// Water and wind
+
+TEST_CASE(World, WaterColour)
+{
+	// the way back in Shaders/Water.hlsli (LoadWaterMaterial, WaterScattering) finds what went in
+	const auto Check = [](float Colour, float Tint, float Clarity, float Absorption, float Scattering)
+	{
+		const float Lost = -std::log(Tint) / Clarity;
+		const float R    = Colour / (0.528f + 0.48f * Colour);
+		const float B    = 1.139f + 1.17f * R;
+		const float S    = (B - std::sqrt(B * B - 0.556f * (1 - R))) / 0.278f;
+		CHECK(std::abs(Lost - (Absorption + Scattering)) < 0.01f * Lost);
+		CHECK(std::abs((1 - S * S) * Lost - Scattering) < 0.02f * Scattering);
+	};
+	for (const WaterPreset& Preset : GetWaterPresets())
+	{
+		MaterialWaterSettings Water;
+		Water.Ripples = 0.3f;
+		Water.SetColour(Preset.Absorption, Preset.Scattering);
+		CHECK(Water.Ripples == 0.3f);
+		CHECK(Water.Tint.X > 0.001f && Water.Tint.Y > 0.001f && Water.Tint.Z > 0.001f); // the shader's least
+		Check(Water.Colour.X, Water.Tint.X, Water.Clarity, Preset.Absorption.X, Preset.Scattering.X);
+		Check(Water.Colour.Y, Water.Tint.Y, Water.Clarity, Preset.Absorption.Y, Preset.Scattering.Y);
+		Check(Water.Colour.Z, Water.Tint.Z, Water.Clarity, Preset.Absorption.Z, Preset.Scattering.Z);
+	}
+}
+
+TEST_CASE(World, WaterAndWind)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+	const std::filesystem::path Path = GetPrefabTestDirectory() / "water.clvl";
+
+	AWater* Water = new AWater();
+	Water->Trans.Position = Vector3(0, -5, 0);
+	Water->FlowSpeed      = 1.5f;
+	Water->OpenDistance   = 250000;
+	Water->Depth          = 2;
+	Water->Ocean          = true;
+	AWind* Wind = new AWind();
+	Wind->Trans.Rotation = Quaternion(Vector3(0, 90, 0));
+	Wind->Speed          = 7.0f;
+	Wind->Swell          = 1.25f;
+	for (AThing* Thing : std::initializer_list<AThing*>{ Water, Wind })
+	{
+		Thing->World = &World;
+		Thing->OnLoad();
+		World.AddThing(Thing);
+	}
+	World.UpdateRenderStates();
+	const u64 WaterGuid = Water->Guid, WindGuid = Wind->Guid;
+
+	const auto Check = [&](const char* When)
+	{
+		AWater* Thing = World.FindThingByGuid<AWater>(WaterGuid);
+		REQUIRE(Thing != nullptr && World.FindThingByGuid<AWind>(WindGuid) != nullptr);
+		CHECK_MSG(Thing->Mesh.IsValid() && Thing->FlowSpeed == 1.5f, When);
+		REQUIRE(World.SceneGPU->Meshes.Size() == 1);
+		const GPUSceneMesh& Mesh = World.SceneGPU->Meshes[0];
+		CHECK_MSG(World.SceneGPU->GetShadingMode(Mesh) == MaterialShadingMode::Water, When);
+		CHECK_MSG(Mesh.WaterFlow == 1.5f, When);
+		CHECK_MSG(Thing->Ocean && Mesh.Ocean, When);
+		CHECK_MSG(Float16to32(Float16{ (u16)(Mesh.WaterExtent & 0xFFFF) }).f == 250 && Float16to32(Float16{ (u16)(Mesh.WaterExtent >> 16) }).f == 2, When); // kilometres, metres
+		CHECK_MSG(World.SceneGPU->Wind.Swell == 1.25f, When);
+		const HWind& Blowing = World.SceneGPU->Wind;
+		CHECK_MSG(Blowing.Speed == 7.0f && fabsf(Blowing.Direction.X) < 0.01f && fabsf(fabsf(Blowing.Direction.Y) - 1) < 0.01f, When);
+	};
+	Check("made without a mesh or a material: the default water");
+
+	// a mesh without a shape collides as its triangles; water doesn't
+	CHECK(!World.CastRayClosestHit(Vector3(0, 0, 0), Vector3(0, -10, 0), (int)(L::World | L::Dynamic)).bHasIntersection);
+
+	World.SaveWorldLevel(Path.string().c_str());
+	World.ClearWorld();
+	CHECK_MSG(World.SceneGPU->Wind.Speed == HWind{}.Speed, "the wind goes with its thing");
+
+	HLevel* Level = World.LoadLevelCLVL(Path.string().c_str());
+	REQUIRE(Level != nullptr && Level->Things.size() == 2);
+	World.AddLevel(Level);
+	World.UpdateRenderStates();
+	Check("saved and loaded");
+	World.ClearWorld();
+	DeleteLoadedLevelShellAfterWorldClear(Level);
+}
+
+// A pool of 40 m, 2 m deep, with a pillar in it and a bridge over it
+TEST_CASE(World, WaterMapFindsShores)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+	if (!World.Device->SupportsRayTracing())
+		return;
+	const std::filesystem::path Path = GetPrefabTestDirectory() / "water_map.clvl";
+
+	CPUMeshResource Cube; // of 1 m, facing out
+	for (int Side = 0; Side < 6; Side++)
+	{
+		const float   Way = Side % 2 ? 0.5f : -0.5f;
+		const Vector3 N = Side / 2 == 0 ? Vector3(Way, 0, 0) : Side / 2 == 1 ? Vector3(0, Way, 0) : Vector3(0, 0, Way);
+		const Vector3 U = Side / 2 == 0 ? Vector3(0, 0.5f, 0) : Side / 2 == 1 ? Vector3(0, 0, 0.5f) : Vector3(0.5f, 0, 0);
+		const Vector3 V = Vector3::Cross(N, U) * 2.0f;
+		const u32     First = (u32)Cube.Vertices.size();
+		for (const Vector3& Corner : { N - U - V, N + U - V, N + U + V, N - U + V })
+		{
+			Cube.Vertices.push_back(Corner);
+			Cube.Normals.push_back(N * 2.0f);
+			Cube.UV1.push_back(Vector2(0, 0));
+		}
+		Cube.Indices.insert(Cube.Indices.end(), { First, First + 1, First + 2, First, First + 2, First + 3 });
+	}
+	AssetRef<Mesh2> CubeMesh = World.LoadMesh(std::span<CPUMeshResource>(&Cube, 1), "Mesh.__WaterMapCube");
+	Material* Stone = new Material();
+	Stone->GPU = World.Device->Resources->AddMaterial(*Stone);
+	const AssetRef<Material> StoneRef = AssetSystem::Get().RegisterAssetRef<Material>(Stone, "Material.__WaterMapStone");
+
+	const Vector3 Middle(100, -5, 50);
+	const auto Add = [&](AMeshInstance* Thing, const Vector3& Position, const Vector3& Scale)
+	{
+		Thing->Trans.Position = Middle + Position;
+		Thing->Trans.Scale    = Scale;
+		Thing->World = &World;
+		Thing->OnLoad();
+		World.AddThing(Thing);
+		return Thing;
+	};
+	const auto AddCube = [&](const Vector3& Position, const Vector3& Size)
+	{
+		AMeshInstance* Thing = new AMeshInstance();
+		Thing->Mesh      = CubeMesh;
+		Thing->Materials = { StoneRef };
+		return Add(Thing, Position, Size);
+	};
+	AWater* Water = new AWater();
+	Water->Depth = 3;
+	Add(Water, Vector3(0, 0, 0), Vector3(4, 1, 4));
+	AddCube(Vector3(0, -3, 0), Vector3(60, 2, 60));
+	AMeshInstance* Pillar = AddCube(Vector3(10, 0, 0), Vector3(4, 10, 4));
+	AddCube(Vector3(-12, 3, 0), Vector3(4, 0.5f, 60));
+	World.UpdateRenderStates();
+	CHECK(World.SceneGPU->Meshes[0].WaterMap == 0);
+
+	std::string Error;
+	REQUIRE_MSG(World.BakeWaterMap(*Water, Path.string(), &Error), Error);
+	World.UpdateRenderStates();
+	CHECK(World.WaterBake.GetLastResult().Tiles == 1 && fabsf(World.WaterBake.GetLastResult().Deepest - 2) < 0.01f);
+
+	std::unique_ptr<HWaterMap> Map(LoadWaterMapFromFile((std::filesystem::path(GCurrentProject->DataPath) / Water->Map.Path).string().c_str()));
+	REQUIRE(Map != nullptr && Map->TilesX == 1 && Map->TilesZ == 1 && Map->TexelSize == 0.5f);
+	const auto At = [&](float X, float Z, int Channel) // from the middle
+	{
+		const int TexelX = (int)((X + 20) / Map->TexelSize) + 1, TexelZ = (int)((Z + 20) / Map->TexelSize) + 1;
+		return Float16to32(Float16{ reinterpret_cast<const u16*>(Map->Tiles.Bytes.data())[(TexelZ * WaterMapTileStored + TexelX) * 4 + Channel] }).f;
+	};
+	CHECK_MSG(fabsf(At(0, 0, 0) - 2) < 0.01f && At(10, 0, 0) < 0, "depth");
+	CHECK_MSG(fabsf(At(-12, 5, 0) - 2) < 0.01f && At(-12, 5, 1) > 15, "a bridge is no shore");
+	CHECK_MSG(At(10, 0, 1) < 0 && fabsf(At(0, 0, 1) - 8) < 0.6f && fabsf(At(10, 12, 1) - 10) < 0.6f, "a pillar is");
+	CHECK_MSG(At(9, 5, 3) < At(-19, 19, 3), "less wind next to the pillar");
+
+	const HWaterMap* Loaded = Water->Map.Get();
+	REQUIRE(Loaded != nullptr);
+	CHECK(Water->IsMapInPlace() && World.SceneGPU->Meshes[0].WaterMap != 0);
+	CHECK(GetWaterSurroundings(World, *Water, *Loaded) == Loaded->Surroundings);
+	Pillar->Trans.Position.X += 1;
+	Pillar->MarkTransformDirty();
+	World.UpdateTransforms();
+	CHECK_MSG(GetWaterSurroundings(World, *Water, *Loaded) != Loaded->Surroundings, "out of date");
+
+	// Again, over the one in use
+	const std::string MapPath = Water->Map.Path;
+	REQUIRE_MSG(World.BakeWaterMap(*Water, Path.string(), &Error), Error);
+	World.UpdateRenderStates();
+	CHECK(Water->Map.Path == MapPath && World.SceneGPU->Meshes[0].WaterMap == Water->Map.Get()->GetAddress());
+	CHECK(GetWaterSurroundings(World, *Water, *Water->Map.Get()) == Water->Map.Get()->Surroundings);
+
+	// One that flows goes around the pillar
+	CHECK(Water->Map.Get()->FlowSpeed == 0 && World.WaterBake.GetLastResult().Fastest == 0);
+	Water->FlowSpeed = 1;
+	Water->bRenderStateDirty = true;
+	World.UpdateRenderStates();
+	REQUIRE_MSG(World.BakeWaterMap(*Water, Path.string(), &Error), Error);
+	World.UpdateRenderStates();
+	std::unique_ptr<HWaterMap> River(LoadWaterMapFromFile((std::filesystem::path(GCurrentProject->DataPath) / Water->Map.Path).string().c_str()));
+	REQUIRE(River != nullptr && River->FlowSpeed == 1 && !River->Flow.Bytes.empty());
+	const auto TexelAt = [&](float X, float Z) // from the pillar's first place
+	{
+		const int TexelX = (int)((Middle.X + X - Water->Trans.Position.X - River->Origin.X) / River->TexelSize), TexelZ = (int)((Middle.Z + Z - Water->Trans.Position.Z - River->Origin.Z) / River->TexelSize);
+		const int Tile = reinterpret_cast<const u16*>(River->Index.Bytes.data())[TexelZ / WaterMapTile * River->TilesX + TexelX / WaterMapTile] - 2;
+		return Tile < 0 ? size_t(0) : ((size_t)Tile * WaterMapTileStored + TexelZ % WaterMapTile + 1) * WaterMapTileStored + TexelX % WaterMapTile + 1;
+	};
+	const auto SpeedAt = [&](float X, float Z)
+	{
+		const u16* Flow = reinterpret_cast<const u16*>(River->Flow.Bytes.data()) + TexelAt(X, Z) * 4;
+		return Vector2(Float16to32(Float16{ Flow[0] }).f, Float16to32(Float16{ Flow[1] }).f).Length();
+	};
+	const float Beside = std::max(SpeedAt(11, 6), SpeedAt(5, 0)), Before = std::min(SpeedAt(11, 3), SpeedAt(8, 0));
+	CHECK_MSG(Beside > 0.4f && Beside < 3 && Before < Beside && SpeedAt(11, 0) == 0, "flow " + std::to_string(Beside) + " " + std::to_string(Before) + ", most " + std::to_string(World.WaterBake.GetLastResult().Fastest) + ", of " + std::to_string(World.SceneGPU->Meshes[0].WaterFlow));
+
+	// It is drawn as the mesh that was made for it, which goes as far as the authored one
+	const Mesh2* Shaped = Water->ShapedMesh.Get();
+	REQUIRE(Shaped != nullptr && Water->GetDrawnMesh() == Shaped);
+	const HWaterBakeResult& Baked = World.WaterBake.GetLastResult();
+	CHECK_MSG(Baked.SourceTriangles == 2 && Baked.Triangles > 2 && Baked.Triangles < 12800 && Baked.Length > 30 && Baked.Length < 80, std::to_string(Baked.SourceTriangles) + " " + std::to_string(Baked.Triangles) + " " + std::to_string(Baked.Length));
+	CHECK(fabsf(Shaped->BoundingBox.Min.X - Water->Mesh->BoundingBox.Min.X) < 0.01f && fabsf(Shaped->BoundingBox.Max.Z - Water->Mesh->BoundingBox.Max.Z) < 0.01f);
+	float Highest = 0, AtEdge = 0;
+	for (const Vector3& Vertex : Shaped->Primitives[0].CPU.Vertices)
+	{
+		Highest = std::max(Highest, Vertex.Y);
+		if (std::max(fabsf(Vertex.X), fabsf(Vertex.Z)) > 4.99f)
+			AtEdge = std::max(AtEdge, fabsf(Vertex.Y));
+	}
+	CHECK_MSG(Highest > 0.02f && Highest < 2, std::to_string(Highest));
+	CHECK_MSG(AtEdge < 0.01f, "the ends stay where the next piece starts");
+	Water->FlowSpeed = 0;
+
+	// Moved it still fits, turned it doesn't
+	Water->Trans.Position.Y += 1;
+	Water->MarkTransformDirty();
+	World.UpdateTransforms();
+	CHECK(Water->IsMapInPlace());
+	Water->Trans.Rotation = Quaternion(Vector3(0, 30, 0));
+	Water->MarkTransformDirty();
+	Water->bRenderStateDirty = true;
+	World.UpdateTransforms();
+	World.UpdateRenderStates();
+	CHECK(!Water->IsMapInPlace() && World.SceneGPU->Meshes[0].WaterMap == 0);
+
+	// One without a shore can't be baked, and has no map after that
+	AWater* Sea = new AWater();
+	Sea->Ocean     = true;
+	Sea->FlowSpeed = 2;
+	Sea->MapTexelSize = 0.5f; // looks for land every 4 m then
+	Add(Sea, Vector3(24, 0, 20), Vector3(1, 1, 1));
+	World.UpdateRenderStates();
+	CHECK(!World.BakeWaterMap(*Sea, Path.string(), &Error) && !Error.empty());
+	CHECK_MSG(Sea->Map.Path.empty() && Sea->ShapedMesh.Path.empty() && !World.SceneGPU->Ocean.StaysFlat, "as it was before");
+
+	// An ocean doesn't flow: its map ends where it does
+	Sea->Trans.Position = Pillar->Trans.Position;
+	Sea->MarkTransformDirty();
+	World.UpdateTransforms();
+	World.UpdateRenderStates();
+	REQUIRE_MSG(World.BakeWaterMap(*Sea, Path.string(), &Error), Error);
+	REQUIRE(Sea->Map.Get() != nullptr);
+	CHECK(fabsf(Sea->Map.Get()->Origin.X + 5) < 0.01f && Sea->Map.Get()->FlowSpeed == 0);
+	World.ClearWorld();
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
 // Levels loading in the background
 
 TEST_CASE(World, LevelsLoadInTheBackground)
@@ -2236,6 +2487,40 @@ TEST_CASE(World, TileFilesKeepThings)
 	CHECK_MSG(Report["success"] == true, Report.dump());
 	REQUIRE(Files.Retile("Small", 100.0f, false, Report));
 	CHECK_MSG(ReadAll() == Before, "to the letter");
+
+	// A water's map goes with it, and away with it
+	const std::filesystem::path DataPath = GCurrentProject->DataPath, MapPath = GetPrefabTestDirectory() / "tile_files_Water_0000000000000033.cwater";
+	const std::string           MapFile  = "_Water_0000000000000033.cwater";
+	std::ofstream(MapPath, std::ios::binary) << "map";
+	nlohmann::json Lake = MakeTileTestThing(Reflection::FindStruct<AWater>()->Guid, 0x33, "Lake", Vector3(510, 0, 10));
+	Lake["Map"] = std::string(Reflection::FindStruct<HWaterMap>()->Guid) + "===" + MapPath.lexically_relative(DataPath).generic_string();
+	Edits = {};
+	Edits.Things = { Lake };
+	Edits.Layers = { { 0x33, 0 } };
+	REQUIRE(Files.ApplyEdits(Edits, Report));
+	CHECK(std::filesystem::exists(Folder / ("Small/5_0" + MapFile)) && Find("Lake")["tile"] == "Small/5_0");
+	REQUIRE(LoadSavedLevelJson(Folder / "Small/5_0.clvl", Tile));
+	CHECK((DataPath / Tile["things"][0]["Map"].get<std::string>().substr(39)).lexically_normal() == (Folder / ("Small/5_0" + MapFile)).lexically_normal());
+	Edits.Things = {};
+	Edits.Layers = {};
+	Edits.Removed = { 0x33 };
+	Edits.Files  = { { 0, 5, 0, "", Folder / "Small/5_0.clvl" } };
+	REQUIRE(Files.ApplyEdits(Edits, Report));
+	CHECK(!std::filesystem::exists(Folder / ("Small/5_0" + MapFile)));
+
+	// Without the file, as while it is being baked, it is saved all the same
+	const std::string Missing = std::string(Reflection::FindStruct<HWaterMap>()->Guid) + "===missing_Water_0000000000000033.cwater";
+	Lake["Map"]   = Missing;
+	Edits         = {};
+	Edits.Things  = { Lake };
+	Edits.Layers  = { { 0x33, 0 } };
+	REQUIRE(Files.ApplyEdits(Edits, Report));
+	REQUIRE(LoadSavedLevelJson(Folder / "Small/5_0.clvl", Tile));
+	CHECK(Tile["things"][0]["Map"] == Missing);
+	Edits         = {};
+	Edits.Removed = { 0x33 };
+	Edits.Files   = { { 0, 5, 0, "", Folder / "Small/5_0.clvl" } };
+	REQUIRE(Files.ApplyEdits(Edits, Report));
 
 	// What check finds
 	std::filesystem::copy_file(GetWorldTilesFolder(Level) / "Small/2_0.clvl", GetWorldTilesFolder(Level) / "Small/7_0.clvl");

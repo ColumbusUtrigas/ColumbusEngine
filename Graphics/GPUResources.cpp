@@ -544,8 +544,63 @@ namespace Columbus
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Materials
 
+	void MaterialWaterSettings::SetColour(const Vector3& Absorption, const Vector3& Scattering)
+	{
+		const float Absorbed[3]  = { Absorption.X, Absorption.Y, Absorption.Z };
+		const float Scattered[3] = { Scattering.X, Scattering.Y, Scattering.Z };
+
+		// What deep water sends back, through the surface. Water.hlsli WaterScattering is the way back from it
+		float Back[3], Lost[3];
+		for (int i = 0; i < 3; i++)
+		{
+			Lost[i] = Math::Max(Absorbed[i] + Scattered[i], 0.001f);
+			const float S = std::sqrt(Math::Clamp(1 - Scattered[i] / Lost[i], 0.0f, 1.0f));
+			const float R = (1 - S) * (1 - 0.139f * S) / (1 + 1.17f * S);
+			Back[i] = 0.528f * R / (1 - 0.48f * R);
+		}
+
+		// The distance is only how the tint is written down: where it is neither white nor, in any part, black
+		const float Least = Math::Min(Lost[0], Math::Min(Lost[1], Lost[2]));
+		const float Most  = Math::Max(Lost[0], Math::Max(Lost[1], Lost[2]));
+		Clarity = Math::Min(1.2f / Least, 6.5f / Most);
+		Colour  = Vector3(Back[0], Back[1], Back[2]);
+		Tint    = Vector3(std::exp(-Lost[0] * Clarity), std::exp(-Lost[1] * Clarity), std::exp(-Lost[2] * Clarity));
+	}
+
+	std::span<const WaterPreset> GetWaterPresets()
+	{
+		// Pure water absorbs 0.34, 0.0565 and 0.0092 of 650, 550 and 450 nm (Pope and Fry 1997). The rest is chosen by eye.
+		static const WaterPreset Presets[] =
+		{
+			{ "Mountain river", Vector3(0.370f, 0.0915f, 0.1192f), Vector3(0.0060f, 0.0090f, 0.0100f) },
+			{ "Green lake",     Vector3(0.500f, 0.1565f, 0.5292f), Vector3(0.0220f, 0.0340f, 0.0220f) },
+			{ "Muddy flood",    Vector3(0.690f, 1.1565f, 3.2092f), Vector3(0.9500f, 0.8500f, 0.5500f) },
+			{ "Deep sea",       Vector3(0.350f, 0.0745f, 0.0312f), Vector3(0.0016f, 0.0028f, 0.0052f) },
+		};
+		return Presets;
+	}
+
 	GPUMaterialCompact GPUResources::PackMaterial(const Material& Mat) const
 	{
+		if (Mat.ShadingMode == MaterialShadingMode::Water)
+		{
+			// The colour and roughness are also what rays that hit the water see
+			const MaterialWaterSettings& Water = Mat.Water;
+			const auto Colour = [](float Value) { return Math::Clamp(Value, 0.0f, 1.0f); };
+
+			GPUMaterialCompact Packed{};
+			Packed.AlbedoFactor = Vector4(Colour(Water.Colour.X), Colour(Water.Colour.Y), Colour(Water.Colour.Z), 1);
+			Packed.AlbedoId = Packed.NormalId = Packed.OrmID = Packed.EmissiveId = InvalidSlot;
+			Packed.AnisotropyId = Packed.TransmissionColourId = Packed.ThinFilmId = Packed.CoatNormalId = InvalidSlot;
+			Packed.Roughness            = 0.05f;
+			Packed.ShadingMode          = (int)Mat.ShadingMode;
+			Packed.TransmissionColour   = Vector3(Colour(Water.Tint.X), Colour(Water.Tint.Y), Colour(Water.Tint.Z));
+			Packed.ThinFilmThicknessMin = Math::Max(Water.Clarity, 0.01f);
+			Packed.ThinFilmThicknessMax = Math::Clamp(Water.Ripples, 0.0f, 4.0f);
+			Packed.GlintDensity         = Math::Max(Water.ShoreFade, 0.0f);
+			return Packed;
+		}
+
 		const auto TextureSlot = [this](const AssetRef<Texture2>& Ref) -> int
 		{
 			const Texture2* Texture = Ref.Get();

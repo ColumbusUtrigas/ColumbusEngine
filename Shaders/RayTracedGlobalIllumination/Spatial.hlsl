@@ -8,6 +8,13 @@
 [[vk::binding(4, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> OutputSH;
 [[vk::binding(5, 0)]] Texture2D<float> SampleCount;
 
+#if WATER_LIGHT
+// The light on level water over the probes: the bed of it sees the same banks and trees, but every rock of the bed has its own
+// normal. RGB is weighted by A, how much the probe knows of it.
+[[vk::binding(6, 0)]] Texture2D<uint> FrontWater;
+[[vk::binding(7, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> OutputWaterLight;
+#endif
+
 [[vk::push_constant]]
 struct _Params
 {
@@ -65,6 +72,9 @@ void main(int2 Pixel : SV_DispatchThreadID)
     if (IsSkyDepth(Depth[Pixel]))
     {
         RTGIWriteProbe(OutputSH, Pixel, Geometry.Sizes.w, (RTGIProbeSH)0);
+#if WATER_LIGHT
+        OutputWaterLight[Pixel] = 0;
+#endif
         return;
     }
 
@@ -124,4 +134,14 @@ void main(int2 Pixel : SV_DispatchThreadID)
     Result = RTGIScaleProbe(Result, 1 / WeightSum);
     Result.Last.w = Center.Last.w;
     RTGIWriteProbe(OutputSH, Pixel, Geometry.Sizes.w, Result);
+
+#if WATER_LIGHT
+    float4 WaterLight = 0;
+    if (FrontWater[int2(Surface.Pixel)] != 0)
+    {
+        WaterLight.a   = 0.02 + saturate(Surface.GeometricNormal.y); // on a steep side of a rock it knows half of the sky
+        WaterLight.rgb = min(RTGIFiniteRadiance(RTGIEvaluateProbe(Result, float3(0, 1, 0))), 1000) * WaterLight.a;
+    }
+    OutputWaterLight[Pixel] = WaterLight;
+#endif
 }

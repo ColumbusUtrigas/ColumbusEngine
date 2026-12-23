@@ -18,6 +18,7 @@
 #include <Graphics/RenderPasses/RenderPasses.h>
 
 #include <limits.h>
+#include "Common/Float/Float.h"
 #include <float.h>
 #include <algorithm>
 #include <cmath>
@@ -114,6 +115,7 @@ namespace Columbus
 
 			RegisterAudioAssetLoaders(Assets, Audio);
 			RegisterFoliageAssetLoaders(Assets);
+			RegisterWaterAssetLoaders(Assets, Device.get());
 
 			// A texture made for its asset: counted, in the bindless table, and streaming when only its tail is there
 			const auto AddTexture = [this](Texture2* tex, const char* Path, void* Previous) -> void*
@@ -282,6 +284,29 @@ namespace Columbus
 		{
 			AddProfilingMemory(MemoryCounter_SceneTLAS, SceneGPU->TLAS->GetSize());
 		}
+
+		// What an AWater without a mesh or a material uses. Here and not with the first one, so that a
+		// level that saved their names finds them however it is loaded.
+		const auto MakeDefault = [this]<typename T>(AssetRef<T>& Ref, const char* Name, auto&& Make)
+		{
+			Ref = Assets.HasPath(Name) ? Assets.GetRefByPath<T>(Name) : Make(Name);
+		};
+		MakeDefault(DefaultWaterMesh, "Mesh.__DefaultWater", [this](const char* Name)
+		{
+			CPUMeshResource Square;
+			Square.Vertices = { Vector3(-5, 0, -5), Vector3(5, 0, -5), Vector3(5, 0, 5), Vector3(-5, 0, 5) };
+			Square.Normals  = { Vector3(0, 1, 0), Vector3(0, 1, 0), Vector3(0, 1, 0), Vector3(0, 1, 0) };
+			Square.UV1      = { Vector2(0, 1), Vector2(1, 1), Vector2(1, 0), Vector2(0, 0) };
+			Square.Indices  = { 0, 2, 1, 0, 3, 2 };
+			return LoadMesh(std::span<CPUMeshResource>(&Square, 1), Name);
+		});
+		MakeDefault(DefaultWaterMaterial, "Material.__DefaultWater", [this](const char* Name)
+		{
+			Material* Water = new Material();
+			Water->ShadingMode = MaterialShadingMode::Water;
+			Water->GPU         = Device->Resources->AddMaterial(*Water);
+			return Assets.RegisterAssetRef<Material>(Water, Name);
+		});
 	}
 
 	static ALevelThing* CreateLevelInstanceRootFromTemplate(EngineWorld* World, AssetRef<HLevel> LevelAsset, bool bFallbackToGeneric)
@@ -1010,7 +1035,7 @@ namespace Columbus
 
 		LightingBake.Reset(*this);
 		FoliageCapture.Reset(*this);
-
+		WaterBake.Reset(*this);
 	}
 
 	static nlohmann::json MakeLevelJson(const HLevel& Metadata, const std::vector<AThing*>& Things)
@@ -1860,6 +1885,8 @@ namespace Columbus
 		PROFILE_SCOPE("World update", World);
 		GlobalTime += DeltaTime;
 		FrameDeltaTime = DeltaTime;
+		if (SceneGPU)
+			SceneGPU->Time = GlobalTime;
 
 		for (size_t i = 0; i < AllThings.Size(); i++)
 		{
@@ -2715,7 +2742,8 @@ namespace Columbus
 		const bool bGame = World->WorldType == EWorldType::Game;
 		Prepared.Value = std::make_shared<HPreparedBodies>();
 		Prepared.Value->Mesh = Mesh.Get();
-		if (bGame)
+		const bool bCollides = bGame && IsSolid();
+		if (bCollides)
 			Prepared.Value->Body = MakePhysicsBody();
 
 		// editor mouse click collision proxy setup
@@ -2734,7 +2762,7 @@ namespace Columbus
 				// In a game world a mesh without a collision shape collides as this trimesh, by its
 				// profile; in the editor it is only for picking
 				HCollisionFilterBits Filter;
-				if (bGame)
+				if (bCollides)
 					Filter = ResolveCollisionFilter(Mesh->DefaultCollisionSettings.Collision, ECollisionMotionType::Static);
 				Filter.Layers |= ECollisionLayer::EditorPicking;
 				Body->SetCollisionFilter(Filter);
@@ -2754,14 +2782,6 @@ namespace Columbus
 			Bodies = Prepared.Take();
 		}
 
-		MaterialIds.clear();
-		MaterialIds.reserve(Materials.size());
-		for (AssetRef<Material>& MaterialRef : Materials)
-		{
-			assert(MaterialRef.IsValid());
-			MaterialIds.push_back(MaterialRef->GPU);
-		}
-
 		// a reloaded mesh has new geometry, so the instance is rebuilt. Materials need nothing:
 		// a reloaded material (or texture) keeps its GPUResources slot.
 		Mesh.Subscribe(this, [this](Mesh2*)
@@ -2771,7 +2791,28 @@ namespace Columbus
 			OnUpdateRenderState();
 		});
 
-		MeshInstance = World->SceneGPU->AddMeshInstance(*Mesh.Get(), GPUSceneMeshInstanceState{
+		AddToScene();
+
+		if (bPhysicsEnabled)
+			AddBodies(std::move(Bodies));
+		else
+			Prepared.Value = std::move(Bodies);
+	}
+
+	void AMeshInstance::AddToScene()
+	{
+		MaterialIds.clear();
+		MaterialIds.reserve(Materials.size());
+		for (AssetRef<Material>& MaterialRef : Materials)
+		{
+			assert(MaterialRef.IsValid());
+			MaterialIds.push_back(MaterialRef->GPU);
+		}
+
+		if (World->SceneGPU->IsMeshInstanceValid(MeshInstance))
+			World->SceneGPU->RemoveMeshInstance(MeshInstance);
+		DrawnMesh    = GetDrawnMesh();
+		MeshInstance = World->SceneGPU->AddMeshInstance(*DrawnMesh, GPUSceneMeshInstanceState{
 			.Transform = GetWorldTransform().GetMatrix(),
 			.Materials = MaterialIds,
 			.SkinMatrices = SkinMatrices,
@@ -2779,16 +2820,15 @@ namespace Columbus
 			.CastShadows = ResolveCastShadows(),
 			.VisibleInMainView = VisibleInMainView,
 			.DecalLayers = ReceiveDecals.Mask & 0xFFu,
+			.WaterFlow = GetWaterFlow(),
+			.WaterExtent = GetWaterExtent(),
+			.Ocean = IsOcean(),
+			.WaterMap = GetWaterMap(),
 		});
 		if (LightmapAtlas >= 0)
 		{
 			World->SceneGPU->SetMeshInstanceLightmap(MeshInstance, LightmapAtlas, LightmapAtlasSize, LightmapScaleOffset);
 		}
-
-		if (bPhysicsEnabled)
-			AddBodies(std::move(Bodies));
-		else
-			Prepared.Value = std::move(Bodies);
 	}
 
 	void AMeshInstance::SetPhysicsEnabled(bool bEnabled)
@@ -2861,6 +2901,10 @@ namespace Columbus
 			.CastShadows = ResolveCastShadows(),
 			.VisibleInMainView = VisibleInMainView,
 			.DecalLayers = ReceiveDecals.Mask & 0xFFu,
+			.WaterFlow = GetWaterFlow(),
+			.WaterExtent = GetWaterExtent(),
+			.Ocean = IsOcean(),
+			.WaterMap = GetWaterMap(),
 		});
 
 		if (EditorRigidbody)
@@ -2872,6 +2916,110 @@ namespace Columbus
 		{
 			PhysicsBody->SetTransform(GetWorldTransform());
 		}
+	}
+
+	void AWater::OnLoad()
+	{
+		if (Mesh.Path.empty())
+			Mesh = World->DefaultWaterMesh;
+		Super::OnLoad();
+	}
+
+	void AWater::PickMaterials()
+	{
+		Materials.clear();
+		for (const MeshPrimitive& Primitive : Mesh->Primitives)
+			Materials.push_back(WaterMaterial.IsValid() ? WaterMaterial : Primitive.DefaultMaterial.IsValid() ? Primitive.DefaultMaterial : World->DefaultWaterMaterial);
+	}
+
+	void AWater::OnPrepareAsync()
+	{
+		PickMaterials();
+		Super::OnPrepareAsync();
+	}
+
+	void AWater::OnUpdateRenderState()
+	{
+		PickMaterials();
+		if (Map.Get() != nullptr)
+		{
+			Map.Unsubscribe(this);
+			Map.Subscribe(this, [this](HWaterMap*) { bRenderStateDirty = true; }); // baked again
+		}
+		if (ShapedMesh.Get() != nullptr)
+		{
+			ShapedMesh.Unsubscribe(this);
+			ShapedMesh.Subscribe(this, [this](Mesh2*) { DrawnMesh = nullptr; bRenderStateDirty = true; });
+		}
+		if (DrawnMesh != GetDrawnMesh())
+			AddToScene();
+		Super::OnUpdateRenderState();
+	}
+
+	float AWater::GetMapTexelSize() const
+	{
+		return Math::Clamp(MapTexelSize > 0 ? MapTexelSize : Ocean ? 2.0f : 0.5f, 0.1f, 20.0f);
+	}
+
+	float AWater::GetShapeDetail() const
+	{
+		return Math::Clamp(ShapeDetail, 0.001f, 1.0f);
+	}
+
+	Mesh2* AWater::GetDrawnMesh()
+	{
+		Mesh2* Shaped = ShapedMesh.Get();
+		const bool bShaped = Shaped != nullptr && FlowSpeed != 0 && !Ocean && Shaped->Primitives.size() == Mesh->Primitives.size() &&
+			IsMapInPlace() && Map->FlowSpeed != 0 && Map->Source == GetWaterSource(*Mesh.Get()) &&
+			!World->WaterBake.IsPending(); // it traces the authored meshes
+		return bShaped ? Shaped : Mesh.Get();
+	}
+
+	bool AWater::IsMapInPlace() const
+	{
+		const HWaterMap* Baked = Map.Get();
+		if (Baked == nullptr)
+			return false;
+		const Matrix Now = TransGlobal.GetMatrix(), Then = Baked->Captured.GetMatrix();
+		for (const Vector4& Axis : { Vector4(1, 0, 0, 0), Vector4(0, 1, 0, 0), Vector4(0, 0, 1, 0) })
+		{
+			const Vector3 Change = (Now * Axis).XYZ() - (Then * Axis).XYZ();
+			if (Change.Length() > 0.001f * Math::Max((Then * Axis).XYZ().Length(), 0.01f))
+				return false;
+		}
+		return true;
+	}
+
+	u64 AWater::GetWaterMap() const
+	{
+		return IsMapInPlace() ? Map.Get()->GetAddress() : 0;
+	}
+
+	u32 AWater::GetWaterExtent() const
+	{
+		const float Kilometres = Math::Clamp(OpenDistance * 0.001f, 0.001f, 60000.0f);
+		const Float32 Open{ .f = Kilometres }, Deep{ .f = Math::Clamp(Depth, 0.05f, 10000.0f) };
+		return (u32)Float32to16(Open).u | (u32)Float32to16(Deep).u << 16;
+	}
+
+	Vector3 AWind::GetDirection() const
+	{
+		Vector3 Direction = (Vector4(1, 0, 0, 0) * TransGlobal.Rotation.ToMatrix()).XYZ();
+		Direction.Y = 0;
+		return Direction.Length() > 0.001f ? Direction.Normalized() : Vector3(1, 0, 0);
+	}
+
+	void AWind::OnUpdateRenderState()
+	{
+		Super::OnUpdateRenderState();
+		const Vector3 Direction = GetDirection();
+		World->SceneGPU->Wind = HWind{ Vector2(Direction.X, Direction.Z), Math::Max(Speed, 0.0f), Math::Clamp(Gusts, 0.0f, 1.0f), Math::Max(Swell, 0.0f) };
+	}
+
+	void AWind::OnDestroy()
+	{
+		World->SceneGPU->Wind = HWind{};
+		Super::OnDestroy();
 	}
 
 	void AMeshInstance::SetLightmapPlacement(int Atlas, int AtlasSize, const Vector4& ScaleOffset)
@@ -3384,6 +3532,15 @@ CREFLECT_STRUCT_BEGIN(Material, "")
 	CREFLECT_STRUCT_FIELD(float, GlintRoughness, "SliderMin(0.001) SliderMax(0.2) Tooltip(Spread of one flake's reflection: lower is sparser and brighter)")
 
 	CREFLECT_STRUCT_FIELD(MaterialDecalSettings, Decal, "Tooltip(When a decal projects this material: how much of each channel replaces the surface's)")
+	CREFLECT_STRUCT_FIELD(MaterialWaterSettings, Water, "ShowIf(ShadingMode=Water)")
+CREFLECT_STRUCT_END()
+
+CREFLECT_STRUCT_BEGIN(MaterialWaterSettings, "")
+	CREFLECT_STRUCT_FIELD(Vector3, Colour,     "Colour Tooltip(Of deep water: the light it scatters back)")
+	CREFLECT_STRUCT_FIELD(Vector3, Tint,       "Colour Tooltip(What is left of white light after Clarity metres of water)")
+	CREFLECT_STRUCT_FIELD(float,   Clarity,    "Min(0.01) SliderMin(0.1) SliderMax(30.0) Units(m) Tooltip(How far light goes until it has the Tint: lower is murkier)")
+	CREFLECT_STRUCT_FIELD(float,   Ripples,    "SliderMin(0.0) SliderMax(2.0) Tooltip(Scales the waves the wind and the flow make; 1 is open water)")
+	CREFLECT_STRUCT_FIELD(float,   ShoreFade,  "Min(0.0) SliderMin(0.0) SliderMax(1.0) Units(m) Tooltip(How deep the water is where it has fully come in at the shore: more is softer, 0 is a hard edge)")
 CREFLECT_STRUCT_END()
 
 CREFLECT_STRUCT_BEGIN(MaterialDecalSettings, "")
@@ -3401,6 +3558,7 @@ CREFLECT_ENUM_BEGIN(MaterialShadingMode, "")
 	CREFLECT_ENUM_FIELD(MaterialShadingMode::Transparent, 1)
 	CREFLECT_ENUM_FIELD(MaterialShadingMode::Refractive, 2)
 	CREFLECT_ENUM_FIELD(MaterialShadingMode::Masked, 3)
+	CREFLECT_ENUM_FIELD(MaterialShadingMode::Water, 4)
 CREFLECT_ENUM_END()
 
 CREFLECT_STRUCT_BEGIN(HWorldTileLayer, "")
@@ -3558,6 +3716,28 @@ CREFLECT_STRUCT_BEGIN(AMeshInstance, "")
 	CREFLECT_STRUCT_FIELD(EShadowCastingOverride, ShadowCasting, "")
 	CREFLECT_STRUCT_FIELD(bool, VisibleInMainView, "Tooltip(Off: only the shadow it casts is seen, not the mesh; reflections and bounced light skip it too)")
 	CREFLECT_STRUCT_FIELD(HDecalLayers, ReceiveDecals, "Tooltip(The decal layers it receives; none for no decals)")
+CREFLECT_STRUCT_END()
+
+CREFLECT_DEFINE_VIRTUAL(AWater);
+CREFLECT_STRUCT_BEGIN(AWater, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD_ASSETREF(Material, WaterMaterial, "Tooltip(A material in the Water mode; none for the mesh's own, or the default water)")
+	CREFLECT_STRUCT_FIELD(float, FlowSpeed, "SliderMin(0.0) SliderMax(5.0) Units(m/s) Tooltip(Along the mesh's U, which runs downstream; 0 for still water. Bake Water finds how it runs around rocks and where it foams)")
+	CREFLECT_STRUCT_FIELD(bool,  Ocean,        "Tooltip(For open sea: the surface really moves, with waves metres high and whitecaps. The mesh, which has to be flat and level, only says how high the water is and how far it goes: all of the rectangle around it. The 4 nearest oceans get this)")
+	CREFLECT_STRUCT_FIELD(float, OpenDistance, "Min(1.0) SliderMin(10.0) SliderMax(5000.0) Units(m) Tooltip(How far the wind blows over open water: a pond 20, a lake 500, the sea 300000. Longer makes longer, higher waves)")
+	CREFLECT_STRUCT_FIELD(float, Depth,        "Min(0.05) SliderMin(0.1) SliderMax(50.0) Units(m) Tooltip(Usual depth: shallow water keeps the long waves out)")
+	CREFLECT_STRUCT_FIELD(float, MapTexelSize, "Min(0) SliderMin(0.0) SliderMax(4.0) Units(m) Tooltip(Of the shore map that Bake Water makes; it reaches 200 of these out from the shore. 0: 2 for an ocean, else 0.5)")
+	CREFLECT_STRUCT_FIELD(float, ShapeDetail, "Min(0.001) SliderMin(0.01) SliderMax(0.3) Units(m) Tooltip(For water with a Flow Speed: how far the mesh that Bake Water makes may be off its real shape. Larger makes fewer triangles: 0.03 for a river seen from its bank, 0.1 for one that is only seen from afar)")
+	CREFLECT_STRUCT_FIELD_ASSETREF(HWaterMap, Map, "Noedit Tooltip(Written by Bake Water)")
+	CREFLECT_STRUCT_FIELD_ASSETREF(Mesh2, ShapedMesh, "Noedit Tooltip(Written by Bake Water)")
+CREFLECT_STRUCT_END()
+
+CREFLECT_DEFINE_VIRTUAL(AWind);
+CREFLECT_STRUCT_BEGIN(AWind, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD(float, Speed, "Min(0) SliderMin(0.0) SliderMax(20.0) Units(m/s) Tooltip(2 a light breeze, 5 gentle, 10 fresh, 20 a gale)")
+	CREFLECT_STRUCT_FIELD(float, Gusts, "SliderMin(0.0) SliderMax(1.0) Tooltip(How far gusts take the speed up and down)")
+	CREFLECT_STRUCT_FIELD(float, Swell, "Min(0) SliderMin(0.0) SliderMax(4.0) Units(m) Tooltip(Height of the long waves from far away, only on open sea: water with an OpenDistance over 20 km)")
 CREFLECT_STRUCT_END()
 
 CREFLECT_DEFINE_VIRTUAL(ALevelThing);

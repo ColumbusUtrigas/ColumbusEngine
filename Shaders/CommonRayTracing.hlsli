@@ -257,6 +257,11 @@ BRDFSample SamplePathBRDF(BRDFData BRDF, inout uint RngState)
 	return Sample;
 }
 
+// What paths see. Bakes for surfaces leave water out, or it would be a lid on what is below it
+#ifndef PATH_INSTANCE_MASK
+#define PATH_INSTANCE_MASK RT_INSTANCE_MASK_VISIBLE
+#endif
+
 // performs multi-bounce raytracing and path accumulation
 float3 RayTraceAccumulateWithFlags(const in RaytracingAccelerationStructure AS,
 	float3 Origin, float3 Direction, int MaxBounces, inout uint RngState, uint PathRayFlags, uint ShadowRayFlags
@@ -276,7 +281,7 @@ float3 RayTraceAccumulateWithFlags(const in RaytracingAccelerationStructure AS,
 		Ray.TMin = 0;
 		Ray.Direction = Direction;
 		Ray.TMax = 5000;
-		TraceRay(AS, PathRayFlags, RT_INSTANCE_MASK_VISIBLE, 0, 0, 0, Ray, payload);
+		TraceRay(AS, PathRayFlags, PATH_INSTANCE_MASK, 0, 0, 0, Ray, payload);
 
 		if (payload.HitDistance > 0)
 		{
@@ -322,61 +327,6 @@ float3 RayTraceAccumulateWithFlags(const in RaytracingAccelerationStructure AS,
 	
 	return SanitizeRadiance(PathRadiance);
 }
-
-#ifdef PAYLOAD_HAS_ALPHA_MASK
-float3 RayTraceAccumulateWithAlphaMask(const in RaytracingAccelerationStructure AS,
-	float3 Origin, float3 Direction, int MaxBounces, inout uint RngState, bool UseAlphaMask
-)
-{
-	float3 PathRadiance = float3(0, 0, 0);
-	float3 PathAttenuation = float3(1, 1, 1);
-	BRDFData BRDF = (BRDFData)0;
-	PAYLOAD_TYPE payload;
-
-	for (int i = 0; i <= MaxBounces; i++)
-	{
-		TraceClosestHitSkippingAlphaMask(AS, payload, Origin, Direction, 5000.0f, RAY_FLAG_FORCE_OPAQUE, UseAlphaMask);
-
-		if (payload.HitDistance > 0)
-		{
-			BRDF = GetPayloadBRDF(payload, Direction);
-
-			float3 HitPoint = payload.HitDistance * Direction + Origin;
-#ifdef PAYLOAD_HAS_GEOMETRIC_NORMAL
-			Origin = HitPoint + payload.GeometricNormal * 0.001;
-#else
-			Origin = HitPoint + BRDF.N * 0.001;
-#endif
-
-			PathRadiance += SanitizeRadiance(payload.Emissive * PathAttenuation);
-			PathRadiance += SanitizeRadiance(RayTraceEvaluateDirectLightingWithAlphaMask(AS, Origin, RngState, BRDF, UseAlphaMask) * PathAttenuation);
-
-			BRDFSample Sample = SamplePathBRDF(BRDF, RngState);
-
-			BRDF.L = Sample.Dir;
-			Direction = Sample.Dir;
-
-			// below the surface only through thin transmission, continuing from the back
-			float NdotL = dot(BRDF.N, BRDF.L);
-			if ((NdotL <= 0.0 && BRDF.Transmission <= 0.0) || !isfinite(Sample.Pdf) || Sample.Pdf <= 1e-5 || any(isnan(Direction)) || any(isinf(Direction)))
-				break;
-			if (NdotL < 0.0)
-				Origin = PathOriginBehind(HitPoint, Origin, Direction);
-
-			float3 Weight = EvaluateBRDFCos(BRDF) / Sample.Pdf;
-			PathAttenuation *= ClampPathWeight(Weight, 8.0);
-			PathAttenuation = ClampPathWeight(PathAttenuation, 16.0);
-		}
-		else
-		{
-			PathRadiance += SanitizeRadiance(payload.Colour.rgb * PathAttenuation);
-			break;
-		}
-	}
-
-	return SanitizeRadiance(PathRadiance);
-}
-#endif
 
 float3 RayTraceAccumulate(const in RaytracingAccelerationStructure AS,
 	float3 Origin, float3 Direction, int MaxBounces, inout uint RngState

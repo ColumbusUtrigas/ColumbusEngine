@@ -125,7 +125,9 @@ namespace
 		bool BakeLighting = false;
 		std::string BakeContent; // volumes,captures,lightmaps; empty: from the bake flags
 		bool CaptureFoliage = false;
+		bool BakeWater = false;
 		bool ListThings = false;
+		bool Advance = false; // the simulation goes on, a step a measured frame
 	};
 
 	using Diagnostics = CLI::ScopedDiagnostics;
@@ -163,6 +165,7 @@ namespace
 			"    --camera-step X,Y,Z                    Translate camera per measured frame, after stationary warmup\n"
 			"    --warmup N --frames N                  Render N warmup frames plus N frames; capture the last\n"
 			"    --steps N --dt SECONDS                  Advance simulation before rendering (default no steps)\n"
+			"    --advance                               Advance it by another --dt before each measured frame too\n"
 			"    --lightmap-layout                       Pack lightmapped instances with the level's settings and report\n"
 			"                                            the layout as lightmap_layout; --view LightmapDensity shows it\n"
 			"    --bake-lightmaps                        Bake the level's lightmaps before rendering, save them into its .clight\n"
@@ -170,6 +173,8 @@ namespace
 			"                                            and report lightmap_bake; --set Lightmaps.Field=Value overrides the\n"
 			"                                            level's settings (SamplesPerTexel, Bounces, AtlasSize, TexelsPerMetre, ...)\n"
 			"    --bake-content LIST                     Bake only these, comma separated: lightmaps, volumes, captures\n"
+			"    --bake-water                            Bake the shore map of every water (WaterMap.h) before rendering, save it next\n"
+			"                                            to the level and report water_bake; saves the level when a map's path changed\n"
 			"    --capture-foliage                       Capture every foliage volume's ground before rendering (meshes marked\n"
 			"                                            FoliageGround), save the height maps next to the level, and report\n"
 			"                                            foliage_capture; saves the level when a volume's height map path changed\n"
@@ -256,7 +261,9 @@ namespace
 			if (Command == "render" && Arg == "--lightmap-layout") { O.LightmapLayout = true; continue; }
 			if (Command == "render" && Arg == "--bake-lightmaps") { O.BakeLightmaps = true; continue; }
 			if (Command == "render" && Arg == "--bake-lighting") { O.BakeLighting = true; continue; }
+			if (Command == "render" && Arg == "--bake-water") { O.BakeWater = true; continue; }
 			if (Command == "render" && Arg == "--capture-foliage") { O.CaptureFoliage = true; continue; }
+			if (Command == "render" && Arg == "--advance") { O.Advance = true; continue; }
 			if (Command == "render" && Arg == "--list-things") { O.ListThings = true; continue; }
 			if (!Arg.starts_with('-'))
 			{
@@ -635,6 +642,7 @@ namespace
 			{"--warmup", { {"type", "int"}, {"default", 8} }},
 			{"--frames", { {"type", "int"}, {"default", 1} }},
 			{"--steps", { {"type", "int"}, {"default", 0} }},
+			{"--advance", { {"type", "flag"}, {"description", "Advance the simulation by --dt before each measured frame"} }},
 			{"--dt", { {"type", "float seconds"}, {"default", 1.0/60} }},
 			{"--seed", { {"type", "uint32"}, {"default", 123} }},
 			{"--view", { {"type", "EDeferredRenderVisualisationMode"}, {"description", "Deferred.VisualisationMode shorthand"} }},
@@ -1828,6 +1836,8 @@ namespace
 		{
 			if (O.BakeLighting || O.BakeLightmaps || O.LightmapLayout)
 				return CLI::Failed("Baking a level made of tiles isn't supported yet.");
+			if (O.BakeWater)
+				return CLI::Failed("Bake water in the level its things are put from, or in the editor: a level made of tiles isn't written here.");
 			if (O.CaptureFoliage)
 				return CLI::Failed("Capture the ground in the level its things are put from, or in the editor: a level made of tiles isn't written here.");
 			Tiles = MakeWorldTiles(World, O.Level.string(), *Level);
@@ -1892,10 +1902,30 @@ namespace
 				{"irradiance_volumes", BakedData.IrradianceVolumes.size()}, {"reflection_captures", BakedData.ReflectionCaptures.size()},
 				{"saved", Bake.LastBakeSaved()}, {"lighting_data", Level->LightingData.Path}, {"warnings", Bake.GetLayout().Warnings}};
 		}
-		Json FoliageReport = Json::array();
+		Json FoliageReport = Json::array(), WaterReport = Json::array();
+		bool bLevelChanged = false; // a thing points at another map
+		if (O.BakeWater)
+		{
+			for (AThing* Thing : World.AllThings)
+			{
+				AWater* Water = Reflection::Cast<AWater>(Thing);
+				if (Water == nullptr)
+					continue;
+				const std::string PathBefore = Water->Map.Path, ShapedBefore = Water->ShapedMesh.Path;
+				std::string Error;
+				if (!World.BakeWaterMap(*Water, O.Level.generic_string(), &Error))
+				{
+					return CLI::Failed("Baking the water " + Water->Name + " failed: " + Error);
+				}
+				bLevelChanged |= Water->Map.Path != PathBefore || Water->ShapedMesh.Path != ShapedBefore;
+				const HWaterBakeResult& R = World.WaterBake.GetLastResult();
+				WaterReport.push_back(Json{{"name", Water->Name}, {"guid", std::to_string(R.WaterGuid)}, {"texel_size", R.TexelSize}, {"tiles", R.Tiles}, {"bytes", R.Bytes},
+					{"wet_area", R.WetArea}, {"deepest", R.Deepest}, {"fastest", R.Fastest}, {"highest_wave", R.Highest}, {"level_mismatch", R.Mismatch}, {"source_triangles", R.SourceTriangles}, {"triangles", R.Triangles}, {"river_length", R.Length}, {"triangles_per_km", R.Triangles / std::max(R.Length, 1.0f) * 1000}, {"simulation_seconds", R.SimulationSeconds}, {"seconds", R.Seconds}, {"path", R.Path}});
+			}
+			World.UpdateRenderStates();
+		}
 		if (O.CaptureFoliage)
 		{
-			bool bLevelChanged = false;
 			for (AThing* Thing : World.AllThings)
 			{
 				AFoliageVolume* Volume = Reflection::Cast<AFoliageVolume>(Thing);
@@ -1912,13 +1942,13 @@ namespace
 				FoliageReport.push_back(Json{{"name", Volume->Name}, {"guid", std::to_string(R.VolumeGuid)}, {"size", {R.Width, R.Height}}, {"coverage", R.Coverage},
 					{"min_height", R.MinHeight}, {"max_height", R.MaxHeight}, {"ground_primitives", R.GroundPrimitives}, {"path", R.Path}});
 			}
-			if (bLevelChanged)
-			{
-				std::filesystem::path LevelFile = O.Level;
-				if (!LevelFile.is_absolute())
-					LevelFile = std::filesystem::path(AssetSystem::Get().DataPath) / LevelFile;
-				World.SaveWorldLevel(LevelFile.string().c_str(), Level->LightingData, Level.get());
-			}
+		}
+		if (bLevelChanged)
+		{
+			std::filesystem::path LevelFile = O.Level;
+			if (!LevelFile.is_absolute())
+				LevelFile = std::filesystem::path(AssetSystem::Get().DataPath) / LevelFile;
+			World.SaveWorldLevel(LevelFile.string().c_str(), Level->LightingData, Level.get());
 		}
 		Json Result{{"success", true}, {"renderer", O.Renderer}, {"level", O.Level.generic_string()}, {"project", O.Project.generic_string()}, {"runtime", O.Runtime.generic_string()}, {"seed", O.Seed}, {"simulation_steps", O.Steps}, {"dt", O.Delta}, {"warmup_frames", O.Warmup}, {"render_frames", O.Frames}, {"captures", Json::array()}};
 		if (O.ListThings)
@@ -1947,6 +1977,7 @@ namespace
 		if (O.LightmapLayout) Result["lightmap_layout"] = std::move(LightmapReport);
 		if (O.BakeLighting || O.BakeLightmaps) Result["lightmap_bake"] = std::move(BakeReport);
 		if (O.CaptureFoliage) Result["foliage_capture"] = std::move(FoliageReport);
+		if (O.BakeWater) Result["water_bake"] = std::move(WaterReport);
 		Result["camera"]["step"] = {O.CameraStep.X, O.CameraStep.Y, O.CameraStep.Z};
 
 		if (!O.FrameEvents.empty())
@@ -1961,6 +1992,7 @@ namespace
 			++GFrameNumber; Device->BeginFrame();
 			CLI_CHECK(ApplyFrameEvents(World, Events, Frame - O.Warmup, SpawnedThings, LoadingLevel, true));
 			World.BeginFrame();
+			if (O.Advance && Frame >= O.Warmup) { World.Update(O.Delta); World.PostUpdate(); }
 			int Final;
 			{
 				ProfileMarkerScopedCPU TotalFrame(CpuCounter_Scene_Total);
@@ -1995,7 +2027,7 @@ namespace
 				else
 				{
 					World.MainView.CameraCurUnjittered = World.MainView.CameraPrevUnjittered = Camera;
-					World.MainView.RenderSize = O.Size; UploadGPUSceneRG(Graph, World.MainView); Final = RenderPathTraced(Graph, World.MainView, PathContext);
+					World.MainView.RenderSize = O.Size; UploadGPUSceneRG(Graph, World.MainView, nullptr, true); Final = RenderPathTraced(Graph, World.MainView, PathContext);
 					const bool LightingDebug = ConsoleVariableSystem::GetConsoleVariable("r.DebugOverlay.Irradiance")->GetValue<bool>() || ConsoleVariableSystem::GetConsoleVariable("r.DebugOverlay.ReflectionCaptures")->GetValue<bool>();
 					if (!World.MainView.DebugRender.Objects.empty() || LightingDebug)
 					{

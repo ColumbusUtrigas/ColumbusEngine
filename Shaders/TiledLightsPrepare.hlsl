@@ -14,6 +14,11 @@
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint> Touched;
 [[vk::binding(5, 0)]] StructuredBuffer<GPUSceneDecal> Decals;
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint> DecalTiles;
+#if WATER
+// Once more for the tiles with water: what the lights reach from the bed up to the surface, no decals
+[[vk::binding(7, 0)]] Texture2D<float> FrontDepth;
+groupshared uint HasWater;
+#endif
 
 [[vk::push_constant]]
 struct _Params
@@ -21,6 +26,8 @@ struct _Params
 	uint TouchedWordOffset;
 	uint RectWordOffset;
 	uint BuildLightTiles; // 0 when r.TiledLights is off: decal tiles only
+	uint _Pad0;
+	uint2 FirstTile;
 } Params;
 
 // Grows the light's box to include this tile. Every field only grows, so a stale plain load
@@ -204,8 +211,10 @@ bool DecalIntersectsTile(GPUSceneDecal Decal)
 }
 
 [numthreads(LightTileSize, LightTileSize, 1)]
-void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint GroupIndex : SV_GroupIndex)
+void main(uint3 Group : SV_GroupID, uint3 Thread : SV_DispatchThreadID, uint GroupIndex : SV_GroupIndex)
 {
+	const uint2 GroupId  = Group.xy + Params.FirstTile;
+	const uint2 ThreadId = Thread.xy + Params.FirstTile * LightTileSize;
 	const uint WordsPerTile = GetLightTileWordCount(Scene[0].LightsCount);
 	const uint TileIndex    = GroupId.x + GroupId.y * GetLightTileCount(Scene[0].RenderSize).x;
 	const uint TileOffset   = TileIndex * WordsPerTile;
@@ -214,19 +223,44 @@ void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint
 	{
 		MinDepth = asuint(1.0);
 		MaxDepth = 0;
+#if WATER
+		HasWater = 0;
+#endif
 	}
 
 	GroupMemoryBarrierWithGroupSync();
 
-	if (all(ThreadId.xy < uint2(Scene[0].RenderSize)))
+	const bool  Inside     = all(ThreadId < uint2(Scene[0].RenderSize));
+	const float DepthValue = Inside ? Depth[ThreadId] : 0;
+#if WATER
+	const float Front = Inside ? FrontDepth[ThreadId] : 0;
+	if (Front != DepthValue)
 	{
-		const float DepthValue = Depth[ThreadId.xy];
+		InterlockedOr(HasWater, 1);
+	}
 
+	GroupMemoryBarrierWithGroupSync();
+
+	if (HasWater == 0)
+	{
+		return;
+	}
+#endif
+
+	if (Inside)
+	{
 		if (IsSceneDepth(DepthValue))
 		{
 			InterlockedMin(MinDepth, asuint(DepthValue));
 			InterlockedMax(MaxDepth, asuint(DepthValue));
 		}
+#if WATER
+		if (Front != DepthValue)
+		{
+			InterlockedMin(MinDepth, asuint(Front));
+			InterlockedMax(MaxDepth, asuint(Front));
+		}
+#endif
 	}
 
 	GroupMemoryBarrierWithGroupSync();
@@ -243,6 +277,7 @@ void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint
 			Tiles[TileOffset + i] = 0;
 		}
 	}
+#if !WATER
 	if (EmptyTile || Scene[0].DecalsCount == 0)
 	{
 		for (uint i = GroupIndex; i < DecalWords; i += LightsPerGroup)
@@ -250,6 +285,7 @@ void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint
 			DecalTiles[DecalTileOffset + i] = 0;
 		}
 	}
+#endif
 	if (EmptyTile)
 	{
 		return;
@@ -257,7 +293,7 @@ void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint
 
 	if (GroupIndex == 0)
 	{
-		PrepareTileBounds(GroupId.xy);
+		PrepareTileBounds(GroupId);
 	}
 
 	GroupMemoryBarrierWithGroupSync();
@@ -300,6 +336,7 @@ void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint
 		GroupMemoryBarrierWithGroupSync();
 	}
 
+#if !WATER
 	// Decals, the same way; the bit order is the blend order
 	const uint DecalsCount = Scene[0].DecalsCount;
 	for (uint FirstWord = 0; FirstWord < (DecalsCount != 0 ? DecalWords : 0); FirstWord += WordsPerGroup)
@@ -326,4 +363,5 @@ void main(uint3 GroupId : SV_GroupID, uint3 ThreadId : SV_DispatchThreadID, uint
 
 		GroupMemoryBarrierWithGroupSync();
 	}
+#endif
 }

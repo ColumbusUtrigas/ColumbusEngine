@@ -90,7 +90,7 @@ namespace Columbus
 	{
 		const GPUMaterialCompact* Material = Resources.GetMaterial(MaterialId);
 		const MaterialShadingMode Mode = Material != nullptr ? (MaterialShadingMode)Material->ShadingMode : MaterialShadingMode::Opaque;
-		bDrawn = bShadow || (Mode != MaterialShadingMode::Transparent && Mode != MaterialShadingMode::Refractive);
+		bDrawn = bShadow || !IsDrawnOverScene(Mode);
 
 		const bool bTwoSided = Material != nullptr && (Material->Flags & GPUMATERIAL_FLAG_TWO_SIDED) != 0;
 		return EClusterBin((Mode == MaterialShadingMode::Masked ? ClusterBinMasked : 0) | (bTwoSided ? ClusterBinTwoSided : 0));

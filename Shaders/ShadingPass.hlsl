@@ -63,6 +63,8 @@
 [[vk::binding(12, 2)]] StructuredBuffer<uint> ShadingTiles; // this version's tile list, see ShadingTiles.hlsli
 [[vk::binding(13, 2)]] Texture2D<float> ContactShadowsSun;   // see ContactShadowsSun.hlsl, read for the directional light with GPULIGHT_FLAG_CONTACT_SHADOW
 
+[[vk::binding(15, 2)]] Texture2D<uint> FrontWater;          // not 0 where water covers the pixel, see Water.cpp
+
 [[vk::binding(0, 3)]] RWTexture2D<float> ShadowTextures[1000];
 
 // Values match EShadingPassDebug in GBuffer.cpp
@@ -82,6 +84,7 @@ struct _Params
 	uint DebugMode;
 	uint TileListOffset; // first entry of this version's list in ShadingTiles, ~0u: whole screen
 	uint Bin;            // of this version, for the tiles view; ~0u when not classified
+	uint HasWater;       // FrontWater is the frame's
 } Parameters;
 
 static const float LTC_LUT_SIZE = 64.0;
@@ -474,7 +477,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint3 Grou
 	// from the C++ Bind description) instead of per permutation, then remove this.
 	if (Parameters.DebugMode == ~0u)
 	{
-		LightingOutput[dtid.xy] = LTC_1.Load(0) + LTC_2.SampleLevel(LTC_Sampler, 0, 0) + GlintNoiseMap.Load(0) + ContactShadowsSun.Load(0);
+		LightingOutput[dtid.xy] = LTC_1.Load(0) + LTC_2.SampleLevel(LTC_Sampler, 0, 0) + GlintNoiseMap.Load(0) + ContactShadowsSun.Load(0) + FrontWater.Load(0);
 	}
 
 	// Classified: a group per tile of this version's list. Otherwise the groups cover the screen.
@@ -529,6 +532,16 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint3 Grou
 	BRDF.Roughness = Material.Roughness;
 	BRDF.Metallic  = Material.Metallic;
 	SetBRDFLayers(BRDF, Material.Layers, VisBufferTBN(Surface));
+
+	// Under water almost nothing is mirrored (rock in water 0.2%, not 4%), and the pixel's traced
+	// reflection is the water's: only the broadest highlight is left
+	const bool UnderWater = Parameters.HasWater != 0 && FrontWater[Pixel] != 0;
+	const float WaterShare = UnderWater ? FrontWaterEdge(FrontWater[Pixel]) : 0; // less where it fades in
+	if (UnderWater)
+	{
+		BRDF.Roughness     = lerp(BRDF.Roughness, 1, WaterShare);
+		BRDF.CoatRoughness = lerp(BRDF.CoatRoughness, 1, WaterShare);
+	}
 	PrecomputeThinFilm(BRDF);
 	SetBRDFGlintFootprint(BRDF, Surface.Uv1.UV, Surface.Uv1.Ddx, Surface.Uv1.Ddy);
 	const bool Transmissive = BRDF.Transmission > 0.0f;
@@ -585,7 +598,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint3 Grou
 		// resolve at that scale, is occluded by it. Direct light has its shadows.
 		const float AO = Material.Occlusion;
 		float3 DiffuseScale;
-		LightingSum += ApplyReflectionCapturesToSurface(GBufferReflections[Pixel].rgb, WP, BRDF, ReflectionCapturesRuntimeRTAvailable(), DiffuseScale) * SpecularOcclusion(NdotV, AO, BRDF.Roughness);
+		LightingSum += ApplyReflectionCapturesToSurface((UnderWater ? GBufferGI[Pixel].rgb * (1 - WaterShare) : GBufferReflections[Pixel].rgb), WP, BRDF, ReflectionCapturesRuntimeRTAvailable(), DiffuseScale) * SpecularOcclusion(NdotV, AO, BRDF.Roughness);
 
 		const float3 Irradiance = Lightmapped ? LightmapIrradiance : GBufferGI[Pixel].rgb;
 		LightingSum += BRDF.Albedo * Irradiance * (MetalFactor * (1.0 - BRDF.Transmission)) * DiffuseScale * AO;

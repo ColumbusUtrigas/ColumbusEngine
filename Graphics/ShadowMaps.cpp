@@ -680,7 +680,7 @@ namespace Columbus
 		}
 
 		const MaterialShadingMode Mode = Scene.GetShadingMode(Mesh);
-		return Mode != MaterialShadingMode::Transparent && Mode != MaterialShadingMode::Refractive;
+		return !IsDrawnOverScene(Mode);
 	}
 
 	// Directional projections follow the camera, so their casters are found each frame: every mesh is

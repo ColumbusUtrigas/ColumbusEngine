@@ -45,6 +45,7 @@ namespace Columbus
 		u32 ShadowCount = 0;
 		u32 SkipUnlit   = 0;
 		u32 CheckerboardFrame = ~0u; // ~0u: trace every pixel
+		u32 HasWater    = 0;
 	};
 
 	// Matches the shader's two uint4[8] constant-buffer arrays; one bit per RT mask slot each.
@@ -141,6 +142,8 @@ namespace Columbus
 			ShaderSampledTexture InputDepth { TextureBindingFlags::AspectDepth };
 			ShaderSampledTexture InputNormal;
 			ShaderSampledTexture VisBuffer; // material lookup: transmissive pixels are lit from behind
+			ShaderSampledTexture FrontDepth { TextureBindingFlags::AspectDepth };
+			ShaderSampledTexture FrontWater;
 			ShaderArray<ShaderStorageTexture> OutputShadows;
 			ShaderReadBuffer LightTiles;
 			ShaderConstants<RTShadowOutputModes> OutputModes{};
@@ -172,7 +175,7 @@ namespace Columbus
 				else
 				{
 					// Variable-count array: must be the highest binding of set 2.
-					Binder.Bind(Output, 2, Params.LightTiles.Ref != -1 ? 5 : 4, i);
+					Binder.Bind(Output, 2, Params.LightTiles.Ref != -1 ? 7 : 6, i);
 				}
 			}
 
@@ -181,6 +184,8 @@ namespace Columbus
 				Binder.Bind(Params.LightTiles, 2, 3);
 			}
 			Binder.Bind(Params.VisBuffer, 2, Params.LightTiles.Ref != -1 ? 4 : 3);
+			Binder.Bind(Params.FrontDepth, 2, Params.LightTiles.Ref != -1 ? 5 : 4);
+			Binder.Bind(Params.FrontWater, 2, Params.LightTiles.Ref != -1 ? 6 : 5);
 
 			Binder.Bind(Params.Constants);
 		}
@@ -809,11 +814,16 @@ namespace Columbus
 		TraceParams.InputDepth = Textures.GBufferDS;
 		TraceParams.InputNormal = Textures.GBufferNormal;
 		TraceParams.VisBuffer   = Textures.VisBuffer;
+		TraceParams.FrontDepth  = Textures.Front.HasWater() ? Textures.Front.Depth : Textures.GBufferDS;
+		if (Textures.Front.HasWater())
+			TraceParams.FrontWater = Textures.Front.Water;
+		else
+			TraceParams.FrontWater = Textures.VisBuffer; // not read
 		TraceParams.LightTiles = LightTiles;
 		TraceParams.DirectPacked = DirectPacked;
 		TraceParams.OutputModes.Value = OutputModes;
 		TraceParams.OutputShadows.Set(Outputs.data(), (u32)Outputs.size());
-		TraceParams.Constants.Value = { .LightId = LightId, .ShadowCount = (u32)Outputs.size(), .SkipUnlit = CVar_SkipUnlitRTShadows.GetValue() ? 1u : 0u, .CheckerboardFrame = CheckerboardFrame };
+		TraceParams.Constants.Value = { .LightId = LightId, .ShadowCount = (u32)Outputs.size(), .SkipUnlit = CVar_SkipUnlitRTShadows.GetValue() ? 1u : 0u, .CheckerboardFrame = CheckerboardFrame, .HasWater = Textures.Front.HasWater() ? 1u : 0u };
 
 		RenderPassParameters Parameters;
 		RenderPassDependencies Dependencies(Graph.Allocator);

@@ -384,6 +384,9 @@ namespace Columbus
 	static GPUSceneMeshCompact MakeMeshRecord(const GPUScene& Scene, const GPUSceneMesh& Mesh)
 	{
 		const bool bUseDeform = UsesDeform(Scene, Mesh);
+		Vector4 LightmapScaleOffset = Mesh.LightmapScaleOffset;
+		if (Mesh.WaterMap != 0)
+			memcpy(&LightmapScaleOffset, &Mesh.WaterMap, sizeof(Mesh.WaterMap));
 		return GPUSceneMeshCompact{
 			.Transform = Mesh.Transform,
 			.PrevTransform = Mesh.PrevTransform,
@@ -391,9 +394,11 @@ namespace Columbus
 			.GeometryAddress = bUseDeform ? Mesh.Deform->Header : Mesh.MeshResource->Geometry, // a deformed instance: its own header
 			.MaterialId = Scene.Device->Resources->Slot(Mesh.MaterialId),
 			.LightmapId = Scene.GetLightmapTextureIndex(Mesh.LightmapId), // bindless atlas texture
-			.Flags = (Mesh.MotionHistoryValid ? 1u : 0u) | (bUseDeform ? 2u : 0u) | (Mesh.CastShadows ? 4u : 0u) | (Mesh.VisibleInMainView ? 0u : 8u) | ((Mesh.DecalLayers & 0xFFu) << 8),
+			.Flags = (Mesh.MotionHistoryValid ? 1u : 0u) | (bUseDeform ? 2u : 0u) | (Mesh.CastShadows ? 4u : 0u) | (Mesh.VisibleInMainView ? 0u : 8u) | ((Mesh.DecalLayers & 0xFFu) << 8) | (u32(Mesh.OceanSlot) << 16),
 			.LightmapAtlasSize = (u32)Mesh.LightmapAtlasSize,
-			.LightmapScaleOffset = Mesh.LightmapScaleOffset,
+			.WaterFlow = Mesh.WaterFlow,
+			.WaterExtent = Mesh.WaterExtent,
+			.LightmapScaleOffset = LightmapScaleOffset,
 		};
 	}
 
@@ -465,7 +470,7 @@ namespace Columbus
 			CheckMeshRecords(Scene, Ranges);
 	}
 
-	void UploadGPUSceneRG(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext)
+	void UploadGPUSceneRG(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext, bool PathTraced)
 	{
 		PROFILE_SCOPE("Upload scene", Geometry);
 		RENDER_GRAPH_SCOPED_COLOUR(Graph, Geometry);
@@ -482,6 +487,7 @@ namespace Columbus
 
 		PrepareFoliageFrame(Graph, View);
 		PrepareClusterFrame(Graph, View, DeferredContext);
+		PrepareOcean(Graph, View, PathTraced);
 
 		static std::vector<GPUDecalCompact> VisibleDecals;
 		GatherVisibleDecals(*Graph.Scene, Resources, View, VisibleDecals);
@@ -500,6 +506,7 @@ namespace Columbus
 			}
 			Compact.VisibleClusters = Graph.Scene->VisibleClustersBuffer->GetDeviceAddress();
 			Compact.GeometryPool = Resources.GetGeometryAddress();
+			Compact.OceanBuffer  = Graph.Scene->Ocean.Traced ? Graph.Scene->Ocean.Vertices->GetDeviceAddress() : 0;
 			Graph.Device->Uploads.UploadBuffer(Graph.Scene->SceneBuffer, 0, &Compact, sizeof(Compact));
 		}
 
@@ -650,6 +657,7 @@ namespace Columbus
 		Graph.Device->Uploads.Flush();
 
 		DeformMeshesRG(Graph);
+		MoveOcean(Graph);
 
 		RenderPassParameters Parameters;
 		RenderPassDependencies Dependencies(Graph.Allocator);
@@ -674,9 +682,18 @@ namespace Columbus
 						if (Instance.Blas == nullptr)
 							Instance.Blas = Context.Device->BLASes->Get(Mesh.MeshResource->BLAS);
 						Instance.Transform = Mesh.Transform;
+						if (Context.Scene->Ocean.Traced && Mesh.OceanSlot != 0)
+						{
+							Instance.Blas      = Context.Device->BLASes->Get(Context.Scene->Ocean.BLAS[Mesh.OceanSlot - 1]);
+							Instance.Transform = Matrix(1);
+						}
 
-						Instance.AlphaTested = Context.Scene->GetShadingMode(Mesh) == MaterialShadingMode::Masked;
-						Instance.Mask        = (Mesh.CastShadows ? RTInstanceMaskShadowCaster : u8(0)) | (Mesh.VisibleInMainView ? RTInstanceMaskVisible : u8(0));
+						const MaterialShadingMode Mode = Context.Scene->GetShadingMode(Mesh);
+						Instance.AlphaTested = Mode == MaterialShadingMode::Masked;
+						if (Mode == MaterialShadingMode::Water)
+							Instance.Mask = Mesh.VisibleInMainView ? RTInstanceMaskWater : u8(0);
+						else
+							Instance.Mask = (Mesh.CastShadows ? RTInstanceMaskShadowCaster : u8(0)) | (Mesh.VisibleInMainView ? RTInstanceMaskVisible : u8(0));
 					}
 				}, EProfileColour::Geometry);
 

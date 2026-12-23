@@ -73,6 +73,15 @@ struct GPUSceneStruct
 	// GPU-driven cluster draws of the view, see MeshClusters.hlsli
 	uint64_t VisibleClusters; // uint2 per slot: mesh, cluster id
 	uint64_t GeometryPool;    // GPUResources' geometry pool: every mesh, MeshClusters.hlsli
+
+	float2 WindDirection; // HWind: x and z, m/s
+	float  WindSpeed;
+	float  WindGusts;
+	float  Time; // seconds the world has run
+	float  WindSwell; // metres high
+	uint64_t OceanBuffer; // OceanBufferHeader (Water.hlsli) in the frames whose rays see the ocean's waves; 0: its flat mesh
+	int  WaterNoiseTexture; // see WaterNoise in Water.hlsli
+	uint _Pad0;
 };
 
 // A mesh index in cluster records and batches: of GPUSceneMeshes, or with this bit of the foliage
@@ -128,9 +137,10 @@ struct GPULight
 #define GPULIGHT_FLAG_CONTACT_SHADOW   32 // screen space contact shadows, see ContactShadows.cpp
 
 // Ray tracing instance masks, see AccelerationStructureInstance::Mask. Shadow rays trace only this
-// bit, which meshes with CastShadows off lack; every other ray traces all instances.
+// bit, which meshes with CastShadows off lack; every other ray leaves out what is only a shadow, and water unless it adds that.
 #define RT_INSTANCE_MASK_SHADOW_CASTER 0x01 // shadow rays
-#define RT_INSTANCE_MASK_VISIBLE       0xFE // every other ray: not the shadow only instances
+#define RT_INSTANCE_MASK_WATER         0x02 // water surfaces, opaque to the rays that add it: reflections, the path tracer, reflection capture and water bakes
+#define RT_INSTANCE_MASK_VISIBLE       0xFC // every other ray: not the shadow only instances
 
 float3x3 AreaLightBasis(GPULight Light)
 {
@@ -152,6 +162,7 @@ float3x3 AreaLightBasis(GPULight Light)
 #define GPUSCENE_MESH_FLAG_DEFORMED       2u // skinned or morphed this frame: its header, vertices and clusters are its own, see GPUMeshDeform
 #define GPUSCENE_MESH_FLAG_CAST_SHADOWS   4u
 #define GPUSCENE_MESH_FLAG_SHADOW_ONLY    8u // not in the main view
+#define GPUSCENE_MESH_OCEAN_SLOT_SHIFT    16u // 3 bits: OCEAN_SLOT in Water.hlsli
 #define GPUSCENE_MESH_DECAL_LAYERS_SHIFT  8u // 8 bits: HDecalLayers received
 
 struct GPUSceneMeshCompact
@@ -166,8 +177,9 @@ struct GPUSceneMeshCompact
 
 	uint Flags;             // 208, GPUSCENE_MESH_FLAG_*
 	uint LightmapAtlasSize; // 212, 0 without a lightmap
-	uint _Pad0, _Pad1;      // 216
-	float4 LightmapScaleOffset; // 224, atlas UV = UV2 * xy + zw
+	float WaterFlow;        // m/s along U, see AWater
+	uint WaterExtent;       // 220, halves: kilometres open to the wind, metres deep, see AWater
+	float4 LightmapScaleOffset; // 224, atlas UV = UV2 * xy + zw. Of water: WaterMapAddress in Water.hlsli
 };
 
 struct GPUSceneMaterialCompact
@@ -223,6 +235,7 @@ struct GPUSceneMaterialCompact
 #define MATERIAL_SHADING_TRANSPARENT 1
 #define MATERIAL_SHADING_REFRACTIVE 2
 #define MATERIAL_SHADING_MASKED 3
+#define MATERIAL_SHADING_WATER 4 // see Water.hlsli
 
 struct GPUMaterialSampledData
 {

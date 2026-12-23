@@ -1,5 +1,6 @@
 #pragma once
 
+#include <span>
 #include <cstddef>
 
 #include <Math/Vector3.h>
@@ -17,7 +18,14 @@ namespace Columbus
 		Transparent = 1,
 		Refractive = 2,
 		Masked = 3,
+		Water = 4, // drawn by its own pass over the lit scene, see RenderPasses/Water.cpp and Material::Water
 	};
+
+	// Not part of the opaque scene: drawn after it is lit, and casts no shadows
+	inline bool IsDrawnOverScene(MaterialShadingMode Mode)
+	{
+		return Mode == MaterialShadingMode::Transparent || Mode == MaterialShadingMode::Refractive || Mode == MaterialShadingMode::Water;
+	}
 
 	// Shader-visible packed material, see GPUScene.hlsli. Texture ids are bindless slots.
 	struct GPUMaterialCompact
@@ -61,6 +69,10 @@ namespace Columbus
 		int     CoatNormalId;       // 160
 		u32     DecalStrengths[2];  // MaterialDecalSettings as bytes: albedo, normal, roughness, metallic | occlusion, emissive, layers
 		int     _Pad;
+
+		// Water materials have no layers, their weights stay 0 and these fields hold MaterialWaterSettings
+		// instead: AlbedoFactor Colour, TransmissionColour Tint, ThinFilmThicknessMin Clarity,
+		// ThinFilmThicknessMax Ripples, GlintDensity ShoreFade. See LoadWaterMaterial in Water.hlsli.
 	};
 
 	static_assert(sizeof(GPUMaterialCompact) == 176, "GPUMaterialCompact must match GPUSceneMaterialCompact in GPUScene.hlsli");
@@ -94,6 +106,31 @@ namespace Columbus
 		float Emissive  = 0.0f;
 		float Layers    = 0.0f; // coat, thin film and retroreflection
 	};
+
+	// Water (MaterialShadingMode::Water). The textures and layers of the material are not used.
+	struct MaterialWaterSettings
+	{
+		Vector3 Colour  = Vector3(0.012f, 0.035f, 0.033f); // of deep water: the light it scatters back
+		Vector3 Tint    = Vector3(0.10f, 0.45f, 0.42f);    // what is left of white light after Clarity metres
+		float   Clarity = 3.0f;
+
+		// The waves themselves come from the wind (AWind) and the flow (AWater::FlowSpeed)
+		float Ripples    = 1.0f; // scales them, 1 is what the wind and flow make on open water
+
+		float ShoreFade  = 0.2f; // metres of depth over which it comes in at the shore
+
+		// The colours of water that absorbs and scatters this much of red, green and blue light per metre
+		void SetColour(const Vector3& Absorption, const Vector3& Scattering);
+	};
+
+	// Waters to start from, for SetColour: pure water and what is dissolved and afloat in it
+	struct WaterPreset
+	{
+		const char* Name;
+		Vector3     Absorption;
+		Vector3     Scattering;
+	};
+	std::span<const WaterPreset> GetWaterPresets();
 
 	struct Material
 	{
@@ -165,6 +202,9 @@ namespace Columbus
 		// Used when a decal projects the material
 		MaterialDecalSettings Decal;
 
+		// Used in the Water mode
+		MaterialWaterSettings Water;
+
 		// Slot in GPUResources, owned by whoever added it (the asset loader for assets).
 		// After changing the fields above, call GPUResources::UpdateMaterial.
 		HGPUMaterial GPU;
@@ -174,4 +214,5 @@ namespace Columbus
 
 CREFLECT_DECLARE_ENUM(Columbus::MaterialShadingMode, "7CD59391-C096-4B81-8282-A88D5A2E3C0B");
 CREFLECT_DECLARE_STRUCT(Columbus::MaterialDecalSettings, 1, "5D2B8E41-7C3A-4F96-A1E8-9B0C4D6F2A73");
+CREFLECT_DECLARE_STRUCT(Columbus::MaterialWaterSettings, 1, "0B5E7C1D-93A4-4E3F-8D26-5AF17C0E9B48");
 CREFLECT_DECLARE_STRUCT(Columbus::Material, 3, "F83F16E6-9E7E-4A8A-B2DC-C11216858BE7");

@@ -1420,16 +1420,16 @@ namespace Columbus
 
 			if (Pass.Type == RenderGraphPassType::Raster)
 			{
-				fixed_vector<VkClearValue, 16> ClearValues;
+				fixed_vector<VkClearValue, 16> ClearValues; // one per attachment: those that aren't cleared ignore theirs
 				for (const auto& Attachment : Pass.Parameters.ColorAttachments)
 				{
-					if (Attachment && Attachment->LoadOp == AttachmentLoadOp::Clear)
+					if (Attachment)
 					{
 						ClearValues.push_back(AttachmentClearValueToVk(Attachment->ClearValue, false));
 					}
 				}
 
-				if (Pass.Parameters.DepthStencilAttachment && Pass.Parameters.DepthStencilAttachment->LoadOp == AttachmentLoadOp::Clear)
+				if (Pass.Parameters.DepthStencilAttachment)
 				{
 					ClearValues.push_back(AttachmentClearValueToVk(Pass.Parameters.DepthStencilAttachment->ClearValue, true));
 				}

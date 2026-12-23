@@ -216,7 +216,7 @@ namespace Columbus
 		{
 			VolumetricFogCompositeShader::Parameters CompositeParams;
 			CompositeParams.SceneColor = SceneTexture;
-			CompositeParams.SceneDepth = Textures.GBufferDS;
+			CompositeParams.SceneDepth = Textures.Front.Depth;
 			CompositeParams.FroxelScattering = FroxelScattering;
 			CompositeParams.OutputColor = FoggedScene;
 			CompositeParams.OutputFog = Textures.VolumetricFog;

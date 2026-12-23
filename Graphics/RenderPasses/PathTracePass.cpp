@@ -20,6 +20,8 @@ namespace Columbus
 		int frameNumber;
 		int reset;
 		int bounces;
+		int firstRow; // of the strip
+		int rows;     // of the image
 	};
 
 	struct PathTraceDisplayParameters
@@ -58,6 +60,10 @@ namespace Columbus
 			ShaderAccelerationStructure AccelerationStructure;
 			ShaderStorageTexture Output;
 			ShaderStorageTexture History;
+			ShaderSampledTexture Waves; // of water
+			ShaderStaticSampler  WaveSampler { SamplerDesc::Create<TextureFilter2::Linear, TextureAddressMode::Repeat>() };
+			ShaderSampledTexture Shape; // of the ocean
+			ShaderSampledTexture BubblePattern;
 			ShaderPushConstants<PathTraceParameters> Constants { {}, ShaderType::Raygen };
 		};
 
@@ -67,6 +73,10 @@ namespace Columbus
 			Binder.Bind(Params.AccelerationStructure, 2, 0);
 			Binder.Bind(Params.Output, 2, 1);
 			Binder.Bind(Params.History, 2, 2);
+			Binder.Bind(Params.Waves, 2, 3);
+			Binder.Bind(Params.WaveSampler, 2, 4);
+			Binder.Bind(Params.Shape, 2, 5);
+			Binder.Bind(Params.BubblePattern, 2, 6);
 			Binder.Bind(Params.Constants);
 		}
 	};
@@ -108,6 +118,10 @@ namespace Columbus
 		PathTraceShader::Parameters TraceParams;
 		TraceParams.Output = RTImage;
 		TraceParams.History = HistoryTexture;
+		const HOceanGrid& Ocean = Graph.Scene->Ocean;
+		TraceParams.Waves = Ocean.Waves != -1 ? Ocean.Waves : SimulateWaterWaves(Graph);
+		TraceParams.Shape = Ocean.CurrentShape != -1 ? Ocean.CurrentShape : TraceParams.Waves.Ref; // not read without an ocean
+		TraceParams.BubblePattern = Graph.Scene->FoamPattern;
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
 		Dependencies.Bind<PathTraceShader>(TraceParams);
@@ -132,8 +146,17 @@ namespace Columbus
 
 			RayTracingPipeline* Pipeline = GetRayTracingPipeline<PathTraceShader>(Context, PathTraceShader::Permutation {}, PathTraceShader::PipelinePermutation {});
 			Context.CommandBuffer->BindRayTracingPipeline(Pipeline);
-			Context.BindRayTracingParameters<PathTraceShader>(Pipeline, Parameters);
-			Context.CommandBuffer->TraceRays(Pipeline, View.OutputSize.X, View.OutputSize.Y, 1);
+
+			// In strips: the driver resets the GPU when it can't interrupt it for two seconds
+			const int Rows  = (int)View.OutputSize.Y;
+			const int Strip = 64;
+			Parameters.Constants.Value.rows = Rows;
+			for (int Row = 0; Row < Rows; Row += Strip)
+			{
+				Parameters.Constants.Value.firstRow = Row;
+				Context.BindRayTracingParameters<PathTraceShader>(Pipeline, Parameters);
+				Context.CommandBuffer->TraceRays(Pipeline, View.OutputSize.X, Math::Min(Strip, Rows - Row), 1);
+			}
 		});
 		Graph.ExtractTexture(RTImage, &HistoryTexture);
 

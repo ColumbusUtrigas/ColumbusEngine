@@ -5,6 +5,7 @@
 #include "BLASSystem.h"
 #include "ShadowMaps.h"
 #include "Core/Hash.h"
+#include "Core/Tasks.h"
 #include <cstring>
 
 #include "BRDFLUT.h"
@@ -13,6 +14,7 @@
 
 #include <filesystem>
 #include <cmath>
+#include <numeric>
 #include <vector>
 #include <stdio.h>
 
@@ -144,6 +146,102 @@ namespace Columbus
 		}
 
 		return Result;
+	}
+
+	// The foam on water (Water.hlsli FoamPattern): cellular noise (Worley 1996) of three sizes of bubbles,
+	// brightest on the walls between them. Every value is as frequent as any other, so that the part
+	// brighter than 1 - x is x. Repeats.
+	static Texture2* CreateFoamPattern(DeviceVulkan* Device)
+	{
+		constexpr int Size = 256;
+		std::vector<float> Walls(Size * Size);
+
+		TaskSystem::Get().ParallelFor("Foam pattern", Size, 16, [&](u32 Begin, u32 End)
+		{
+			for (u32 y = Begin; y < End; y++)
+			{
+				for (int x = 0; x < Size; x++)
+				{
+					float Sum = 0;
+					for (int Cells : { 7, 17, 41 })
+					{
+						const float X = (x + 0.5f) * Cells / Size, Y = (y + 0.5f) * Cells / Size;
+						float Nearest = 9, Second = 9;
+						for (int j = -1; j <= 1; j++)
+						{
+							for (int i = -1; i <= 1; i++)
+							{
+								const int CellX = (int)X + i, CellY = (int)Y + j;
+								u32 State = GlintWangHash(u32((CellX + Cells) % Cells) + u32((CellY + Cells) % Cells) * 64u + u32(Cells) * 4096u);
+								const float Dx = CellX + GlintXorshiftFloat(State) - X;
+								const float Dy = CellY + GlintXorshiftFloat(State) - Y;
+								const float Distance = sqrtf(Dx * Dx + Dy * Dy);
+								if (Distance < Nearest)
+									Second = Nearest, Nearest = Distance;
+								else
+									Second = Math::Min(Second, Distance);
+							}
+						}
+						Sum += expf(-(Second - Nearest) * 6.0f) * (Cells == 7 ? 1.0f : Cells == 17 ? 0.7f : 0.4f);
+					}
+					Walls[y * Size + x] = Sum;
+				}
+			}
+		}, EProfileColour::Geometry);
+
+		std::vector<u32> Order(Walls.size());
+		std::iota(Order.begin(), Order.end(), 0u);
+		std::sort(Order.begin(), Order.end(), [&](u32 A, u32 B) { return Walls[A] < Walls[B]; });
+		std::vector<u8> Texels(Walls.size());
+		for (size_t i = 0; i < Order.size(); i++)
+			Texels[Order[i]] = (u8)(i * 256 / Order.size());
+
+		TextureDesc2 Desc;
+		Desc.Width = Desc.Height = Size;
+		Desc.Format = TextureFormat::R8;
+		Desc.Mips   = 9;
+		Texture2* Texture = Device->CreateTexture(Desc);
+		Device->SetDebugName(Texture, "Foam Pattern");
+		std::vector<u8> Mips = Texels; // one after the other
+		for (int Next = Size / 2; Next > 0; Next /= 2)
+		{
+			for (int y = 0; y < Next; y++)
+				for (int x = 0; x < Next; x++) // in place: a texel is read before it is written over
+					Texels[y * Next + x] = u8((Texels[4 * y * Next + 2 * x] + Texels[4 * y * Next + 2 * x + 1] +
+						Texels[(4 * y + 2) * Next + 2 * x] + Texels[(4 * y + 2) * Next + 2 * x + 1] + 2) / 4);
+			Mips.insert(Mips.end(), Texels.begin(), Texels.begin() + Next * Next);
+		}
+		Device->UploadTextureMipData(Texture, 0, 0, Mips.data());
+		return Texture;
+	}
+
+	// The random numbers at the corners of WaterNoise (Water.hlsli), which mixes them as the sampler filters. The second
+	// channel is the first one moved, by what the shader moves from a slice of time to the next: one sample has two slices
+	static Texture2* CreateWaterNoise(DeviceVulkan* Device)
+	{
+		constexpr int Size = 512, SliceX = 37, SliceY = 17; // in the shader too
+		std::vector<u8> Numbers(Size * Size);
+		u32 State = GlintWangHash(1);
+		for (u8& Number : Numbers)
+			Number = (u8)Math::Min((int)(GlintXorshiftFloat(State) * 256), 255);
+
+		std::vector<u8> Texels(Numbers.size() * 2);
+		for (int y = 0; y < Size; y++)
+		{
+			for (int x = 0; x < Size; x++)
+			{
+				Texels[(y * Size + x) * 2 + 0] = Numbers[y * Size + x];
+				Texels[(y * Size + x) * 2 + 1] = Numbers[(y + SliceY) % Size * Size + (x + SliceX) % Size];
+			}
+		}
+
+		TextureDesc2 Desc;
+		Desc.Width = Desc.Height = Size;
+		Desc.Format = TextureFormat::RG8;
+		Texture2* Texture = Device->CreateTexture(Desc);
+		Device->SetDebugName(Texture, "Water Noise");
+		Device->UploadTextureMipData(Texture, 0, 0, Texels.data());
+		return Texture;
 	}
 
 	static void CreateGPUSceneBuffers(SPtr<DeviceVulkan> Device, u64 Size, const char* Name, Buffer*& Buf)
@@ -542,7 +640,7 @@ namespace Columbus
 		}
 
 		const MaterialShadingMode Mode = Scene.GetShadingMode(*Mesh);
-		return Mesh->CastShadows && Mode != MaterialShadingMode::Transparent && Mode != MaterialShadingMode::Refractive;
+		return Mesh->CastShadows && !IsDrawnOverScene(Mode);
 	}
 
 	static bool HasLocalShadow(const GPULight& Light)
@@ -669,6 +767,10 @@ namespace Columbus
 			Mesh.CastShadows = State.CastShadows;
 			Mesh.VisibleInMainView = State.VisibleInMainView;
 			Mesh.DecalLayers = State.DecalLayers;
+			Mesh.WaterFlow = State.WaterFlow;
+			Mesh.WaterExtent = State.WaterExtent;
+			Mesh.Ocean = State.Ocean;
+			Mesh.WaterMap = State.WaterMap;
 
 			Mesh.Deform = CreateSceneMeshDeform(Device, &MeshAsset, Primitive);
 			StoredInstance->Primitives.push_back(Meshes.Add(Mesh));
@@ -814,13 +916,17 @@ namespace Columbus
 			const bool TransformChanged = memcmp(&Mesh->Transform, &State.Transform, sizeof(Matrix)) != 0;
 			const bool MaterialChanged  = Mesh->MaterialId.index != MaterialId.index || Mesh->MaterialId.generation != MaterialId.generation;
 			const bool ShadowsChanged   = Mesh->CastShadows != State.CastShadows;
-			const bool FlagsChanged     = Mesh->VisibleInMainView != State.VisibleInMainView || Mesh->DecalLayers != State.DecalLayers;
+			const bool FlagsChanged     = Mesh->VisibleInMainView != State.VisibleInMainView || Mesh->DecalLayers != State.DecalLayers || Mesh->WaterFlow != State.WaterFlow || Mesh->WaterExtent != State.WaterExtent || Mesh->WaterMap != State.WaterMap;
 
 			Mesh->Transform   = State.Transform;
 			Mesh->MaterialId  = MaterialId;
 			Mesh->CastShadows = State.CastShadows;
 			Mesh->VisibleInMainView = State.VisibleInMainView;
 			Mesh->DecalLayers = State.DecalLayers;
+			Mesh->WaterFlow = State.WaterFlow;
+			Mesh->WaterExtent = State.WaterExtent;
+			Mesh->Ocean = State.Ocean;
+			Mesh->WaterMap = State.WaterMap;
 
 			// not the pose: that isn't in the record
 			if (TransformChanged || MaterialChanged || ShadowsChanged || FlagsChanged)
@@ -1175,6 +1281,13 @@ namespace Columbus
 
 			.Sky = SkyConverted,
 			.VolumetricFog = FogGPU,
+
+			.WindDirection = Wind.Direction,
+			.WindSpeed     = Wind.Speed,
+			.WindGusts     = Wind.Gusts,
+			.Time          = Time,
+			.WindSwell     = Wind.Swell,
+			.WaterNoiseTexture = Device->Resources->Slot(WaterNoiseId),
 		};
 	}
 
@@ -1245,6 +1358,10 @@ namespace Columbus
 			Scene->GlintNoise = Device->CreateTexture(NoiseDesc);
 			Device->UploadTextureMipData(Scene->GlintNoise, 0, 0, Noise.data());
 		}
+
+		Scene->FoamPattern  = CreateFoamPattern(Device.get());
+		Scene->WaterNoise   = CreateWaterNoise(Device.get());
+		Scene->WaterNoiseId = Device->Resources->AddTexture(Scene->WaterNoise);
 
 		Scene->DebugFontAtlas = ShaderDebugText::CreateFontAtlas(Device);
 
@@ -1320,6 +1437,15 @@ namespace Columbus
 		Device->DestroyTexture(Scene->LTC_2);
 		Device->DestroyTexture(Scene->BRDF_LUT);
 		Device->DestroyTexture(Scene->GlintNoise);
+		Device->DestroyTexture(Scene->FoamPattern);
+		Device->Resources->RemoveTexture(Scene->WaterNoiseId);
+		Device->DestroyTexture(Scene->WaterNoise);
+		for (HGPUBLAS& BLAS : Scene->Ocean.BLAS)
+			Device->BLASes->Remove(BLAS);
+		if (Scene->Ocean.Vertices)
+			Device->DestroyBuffer(Scene->Ocean.Vertices);
+		if (Scene->Ocean.Shape)
+			Device->DestroyTexture(Scene->Ocean.Shape);
 		ShaderDebugText::DestroyFontAtlas(Device, Scene->DebugFontAtlas);
 
 		Device->DestroyAccelerationStructure(Scene->TLAS);

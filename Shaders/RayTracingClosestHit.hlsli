@@ -1,6 +1,7 @@
 #pragma pack_matrix(row_major)
 
 #include "RayTracingShadowVisibility.hlsli"
+#include "Water.hlsli"
 
 float2 BaryLerp(float2 a, float2 b, float2 c, float3 barycentrics)
 {
@@ -34,10 +35,23 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
 
     GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[NonUniformResourceIndex(InstanceID())];
 
-    const MeshTriangle Triangle = GPUScene::LoadHitTriangle(Mesh, PrimitiveIndex());
-    GPUScene::Vertex vert1 = GPUScene::FetchVertex(Triangle, 0);
-    GPUScene::Vertex vert2 = GPUScene::FetchVertex(Triangle, 1);
-    GPUScene::Vertex vert3 = GPUScene::FetchVertex(Triangle, 2);
+    GPUScene::Vertex vert1, vert2, vert3;
+    const uint64_t OceanBuffer = GPUScene::GPUSceneScene[0].OceanBuffer;
+    const bool IsOcean = OCEAN_SLOT(Mesh.Flags) != 0 && OceanBuffer != 0;
+    if (IsOcean)
+    {
+        // Its waves, in the world already
+        LoadOceanTriangle(OceanBuffer, OCEAN_SLOT(Mesh.Flags), PrimitiveIndex(), vert1, vert2, vert3);
+        Mesh.Transform    = float4x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+        Mesh.NormalMatrix = Mesh.Transform;
+    }
+    else
+    {
+        const MeshTriangle Triangle = GPUScene::LoadHitTriangle(Mesh, PrimitiveIndex());
+        vert1 = GPUScene::FetchVertex(Triangle, 0);
+        vert2 = GPUScene::FetchVertex(Triangle, 1);
+        vert3 = GPUScene::FetchVertex(Triangle, 2);
+    }
 
     float2 uv = BaryLerp(vert1.UV, vert2.UV, vert3.UV, barycentrics);
     float3 position1 = mul(Mesh.Transform, float4(vert1.Position, 1)).xyz;
@@ -56,6 +70,14 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
     float3 Lighting;
     QueryCachedDiffuseLighting(Position, Normal, Lighting);
     payload.Colour *= Lighting; // Missing lighting stays black; never invoke hit lighting.
+
+    // Water in a reflection. The cache has none on it, light goes through: it is lit by the sky and mirrors it
+    if (Mesh.MaterialId != -1 && GPUScene::GPUSceneMaterials[NonUniformResourceIndex(Mesh.MaterialId)].ShadingMode == MATERIAL_SHADING_WATER)
+    {
+        const float3 Mirrored = Sky::Atmosphere(Position, reflect(WorldRayDirection(), Normal), normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz), GPUScene::GPUSceneScene[0].Sky, false);
+        const float  Fresnel  = 0.02 + 0.98 * pow(1 - saturate(dot(Normal, -WorldRayDirection())), 5);
+        payload.Colour = Mirrored * lerp(Material.Albedo, 1.0.xxx, Fresnel);
+    }
 #endif
 
     payload.Emissive          = Material.Emissive;
@@ -95,7 +117,7 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
 #ifdef PAYLOAD_HAS_RAY_CONE
     // texture detail from the ray's footprint (GPUScene.hlsli MaterialCoordsRayCone); without a cone
     // (GI, probes) the finest resident mip, and no streaming feedback
-    GPUScene::TextureFeedbackSet(payload.Feedback != 0);
+    GPUScene::TextureFeedbackSet((payload.Feedback & 1u) != 0);
     const float3x4 ObjectToWorld = ObjectToWorld3x4();
     GPUScene::MaterialCoords Coords = GPUScene::MaterialCoordsRayCone(uv, payload.ConeWidth + payload.ConeSpread * RayTCurrent(), WorldRayDirection(),
         mul(ObjectToWorld, float4(vert1.Position, 1)), mul(ObjectToWorld, float4(vert2.Position, 1)), mul(ObjectToWorld, float4(vert3.Position, 1)),
@@ -137,7 +159,7 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
 #endif
 #ifdef PAYLOAD_HAS_LAYERS
     payload.Layers       = Material.Layers;
-    payload.Tangent      = tangent;
+    payload.Tangent      = IsOcean ? float3(uv.x, 0, uv.y) : tangent; // the ocean's place at rest
     payload.Bitangent    = bitangent;
     payload.VertexNormal = normal;
 #endif

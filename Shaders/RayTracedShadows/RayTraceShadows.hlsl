@@ -35,10 +35,14 @@ struct Payload
 // Capacity matches RTShadowMaskDescriptorCount and deferred lighting.
 [[vk::binding(3, SET)]] StructuredBuffer<uint> LightTiles;
 [[vk::binding(4, SET)]] Texture2D<uint> VisBuffer; // for the material: transmissive pixels see lights behind them
-[[vk::binding(5, SET)]] [[vk::image_format("r8")]] RWTexture2D<float> OutputShadows[1000];
+[[vk::binding(5, SET)]] Texture2D<float> FrontDepth; // the nearest water's, and the scene's elsewhere
+[[vk::binding(6, SET)]] Texture2D<uint> FrontWater;
+[[vk::binding(7, SET)]] [[vk::image_format("r8")]] RWTexture2D<float> OutputShadows[1000];
 #else
 [[vk::binding(3, SET)]] Texture2D<uint> VisBuffer;
-[[vk::binding(4, SET)]] [[vk::image_format("r8")]] RWTexture2D<float> OutputShadows[1];
+[[vk::binding(4, SET)]] Texture2D<float> FrontDepth;
+[[vk::binding(5, SET)]] Texture2D<uint> FrontWater;
+[[vk::binding(6, SET)]] [[vk::image_format("r8")]] RWTexture2D<float> OutputShadows[1];
 #endif
 
 [[vk::push_constant]]
@@ -49,6 +53,7 @@ struct _Params
 	uint ShadowCount;
 	uint SkipUnlit;
 	uint CheckerboardFrame; // ~0u: trace every pixel
+	uint HasWater; // FrontWater and FrontDepth are the frame's
 } Params;
 
 // One bit per output index in each array; mirrored by RTShadowOutputModes in RayTracedShadows.cpp.
@@ -193,11 +198,12 @@ ShadowPixel LoadShadowPixel(uint2 Pixel, uint2 RenderSize)
 	ShadowPixel P;
 	P.Pixel    = Pixel;
 	P.Valid    = all(Pixel < RenderSize);
-	P.Depth    = P.Valid ? InputDepth[Pixel] : 0.0;
+	const bool OnWater = P.Valid && Params.HasWater != 0 && FrontWaterCatchesSun(FrontWater[Pixel]);
+	P.Depth    = OnWater ? FrontDepth[Pixel] : P.Valid ? InputDepth[Pixel] : 0.0;
 	P.Origin   = ReconstructWorldPositionFromDepth(Pixel, P.Depth, RenderSize, GPUScene::GPUSceneScene[0].CameraCur.InverseViewProjectionMatrix);
 	P.RayBias  = max(0.02, 0.0002 * distance(P.Origin, GPUScene::GPUSceneScene[0].CameraCur.CameraPosition.xyz));
 	P.RngState = Random::Hash(Random::Hash(Pixel.x) + Random::Hash(Pixel.y) + Params.Random);
-	P.Normal   = P.Valid ? NormalDecode(InputNormal[Pixel].rg) : float3(0, 0, 1); // Same decode as deferred lighting.
+	P.Normal   = OnWater ? float3(0, 1, 0) : P.Valid ? NormalDecode(InputNormal[Pixel].rg) : float3(0, 0, 1); // Same decode as deferred lighting.
 	P.Transmissive = P.Valid && IsTransmissivePixel(Pixel);
 	return P;
 }

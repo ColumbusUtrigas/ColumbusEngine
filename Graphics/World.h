@@ -5,6 +5,7 @@
 #include "Foliage.h"
 #include "GPUScene.h"
 #include "Mesh.h"
+#include "WaterMap.h"
 #include "Lightmaps.h"
 #include "LightingBake.h"
 #include "Animation/AnimationRuntime.h"
@@ -455,6 +456,9 @@ namespace Columbus
 		void       MakeBodies(); // Prepared
 		void       AddBodies(std::shared_ptr<HPreparedBodies> Bodies);
 
+		Mesh2* DrawnMesh = nullptr; // that MeshInstance was made with
+		void AddToScene(); // MeshInstance, in place of the one before
+
 		// Runtime lightmap placement from a layout or baked data (not serialised); reapplied
 		// whenever the GPU instance is recreated.
 		int     LightmapAtlas = -1;
@@ -487,6 +491,13 @@ namespace Columbus
 	public:
 		HStableMeshInstanceId GetMeshInstanceHandle() const { return MeshInstance; }
 
+		virtual bool  IsSolid() const      { return true; } // off: nothing collides with it, it is only picked in the editor
+		virtual float GetWaterFlow() const { return 0; }
+		virtual Mesh2* GetDrawnMesh() { return Mesh.Get(); } // and traced; Mesh is what is picked and collides
+		virtual u32   GetWaterExtent() const { return 0; } // GPUSceneMesh::WaterExtent
+		virtual bool  IsOcean() const      { return false; }
+		virtual u64   GetWaterMap() const  { return 0; } // GPUSceneMesh::WaterMap
+
 		bool ResolveCastShadows() const
 		{
 			return ShadowCasting == EShadowCastingOverride::UseMesh ? Mesh.Get()->CastShadows : ShadowCasting == EShadowCastingOverride::On;
@@ -507,6 +518,75 @@ namespace Columbus
 
 		virtual void OnPrepareAsync() override;
 		virtual void OnCreate() override;
+		virtual void OnDestroy() override;
+		virtual void OnUpdateRenderState() override;
+	};
+
+	// Water: a river, lake, pool or sea drawn over its bed. The mesh is the surface at rest, about
+	// level; without one it is a square of 10 m, scaled by the thing. What it looks like is the
+	// material's (Material::Water), how it moves is the wind's (AWind) and FlowSpeed's.
+	struct AWater : public AMeshInstance
+	{
+		CREFLECT_BODY_STRUCT_VIRTUAL(AWater);
+		using Super = AMeshInstance;
+	public:
+		// Mesh is the authored surface; water that flows is drawn as the mesh that the bake shapes from it (WaterMap.h)
+
+		// A material in the Water mode; none for the mesh's own, or the default water
+		AssetRef<Material> WaterMaterial;
+
+		float FlowSpeed = 0; // m/s, along the mesh's U: lay the UVs so that U runs downstream
+
+		// Open sea: its surface really moves, with waves metres high and whitecaps. The mesh, flat and
+		// level, isn't drawn then: it only says how high the water is and how far it goes, all of the
+		// rectangle around it. See HOceanGrid. Lakes and ponds are drawn as their mesh, rivers as ShapedMesh.
+		bool Ocean = false;
+
+		// Which of the wind's waves it can have. Near the shores its map knows better, where it is baked
+		float OpenDistance = 500; // metres the wind blows over it
+		float Depth        = 5;   // metres
+
+		// The shores, see WaterMap.h
+		float MapTexelSize = 0; // metres of its map's texels; 0: 2 for an ocean, else 0.5
+		AssetRef<HWaterMap> Map; // written by Bake Water (WaterBakeSystem)
+
+		// How far the shaped mesh may be off, metres: a larger one has fewer triangles
+		float ShapeDetail = 0.03f;
+		AssetRef<Mesh2> ShapedMesh; // written by Bake Water too, for water with a FlowSpeed
+
+	private:
+		void PickMaterials();
+	public:
+		float GetMapTexelSize() const;
+		float GetShapeDetail() const;
+		// It hasn't been turned or scaled since its map was baked, which would be wrong then
+		bool  IsMapInPlace() const;
+
+		virtual bool  IsSolid() const override      { return false; }
+		virtual float GetWaterFlow() const override { return FlowSpeed; }
+		virtual Mesh2* GetDrawnMesh() override;
+		virtual u32   GetWaterExtent() const override;
+		virtual bool  IsOcean() const override      { return Ocean; }
+		virtual u64   GetWaterMap() const override;
+
+		virtual void OnLoad() override;
+		virtual void OnPrepareAsync() override;
+		virtual void OnUpdateRenderState() override;
+	};
+
+	// The world's wind (GPUScene::Wind), blowing along the thing's X axis, level. One per world: of
+	// several the last to change counts. Water makes its waves from it.
+	struct AWind : public AThing
+	{
+		CREFLECT_BODY_STRUCT_VIRTUAL(AWind);
+		using Super = AThing;
+	public:
+		float Speed = 4.0f; // m/s: 2 a light breeze, 5 a gentle one, 10 fresh, 20 a gale
+		float Gusts = 0.4f; // how far gusts take the speed up and down
+		float Swell = 0.7f; // metres: long waves from far away, on open sea only
+
+		Vector3 GetDirection() const; // level, normalised
+	public:
 		virtual void OnDestroy() override;
 		virtual void OnUpdateRenderState() override;
 	};
@@ -699,6 +779,7 @@ namespace Columbus
 		AssetSystem& Assets;
 		LightingBakeSystem LightingBake; // lightmap layout and the lighting bake in progress
 		FoliageCaptureSystem FoliageCapture; // foliage volume ground capture in progress
+		WaterBakeSystem WaterBake; // water map bake in progress
 		AudioSystem Audio;
 		AudioOcclusion AudioOcclusionPass; // muffles sounds behind what blocks sound, each frame (EndFrame)
 		PhysicsWorld Physics;
@@ -812,6 +893,9 @@ namespace Columbus
 		// FoliageCapture.Request instead). False with the reason on failure.
 		bool CaptureFoliageGround(AFoliageVolume& Volume, const std::string& LevelPath, std::string* OutError = nullptr);
 
+		// The same for the map of a water (the editor queues WaterBake.Request), as many frames as it takes
+		bool BakeWaterMap(AWater& Water, const std::string& LevelPath, std::string* OutError = nullptr);
+
 		AssetRef<Mesh2> LoadMesh(const Model& MeshModel, const std::string& AssetName);
 		AssetRef<Mesh2> LoadMesh(std::span<CPUMeshResource> MeshPrimitives, const std::string& AssetName);
 
@@ -858,6 +942,10 @@ namespace Columbus
 
 		void FreeResources();
 
+		// Used by an AWater without its own
+		AssetRef<Mesh2>    DefaultWaterMesh;
+		AssetRef<Material> DefaultWaterMaterial;
+
 		~EngineWorld()
 		{
 			CancelLevelLoads();
@@ -894,5 +982,7 @@ CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ALight, Columbus::AThing, 
 CREFLECT_DECLARE_STRUCT(Columbus::HDecalLayers, 1, "C3E1A7B9-2F64-4D0E-8B5A-71D9E6F0A2C4");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ADecal, Columbus::AThing, 2, "A809BEA6-6318-4C85-95EE-34414AB36EBB");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AMeshInstance, Columbus::AThing, 1, "ACE7499F-2693-4178-96EB-5D050B7BBD24");
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AWater, Columbus::AMeshInstance, 1, "7E2D9A64-1B3C-4F58-A0C7-6D94E1F3B825");
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AWind, Columbus::AThing, 1, "F41C6B08-52E9-4D7A-9B3E-08A7D5C2146F");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ALevelThing, Columbus::AThing, 1, "CBF88292-8650-4764-ACFE-3C84AA6B072C");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AParticleSystem, Columbus::AThing, 1, "FEBD331E-0CCE-47DA-B2F1-4A089EB60DE8");

@@ -1824,6 +1824,30 @@ namespace Columbus
 		}
 	}
 
+	// Colours to start from: they fill in the colour, tint and clarity, and leave the ripples
+	static bool DrawWaterPresets(MaterialWaterSettings& Water)
+	{
+		bool Changed = false;
+		ImGui::PushID("WaterPresets");
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		if (ImGui::BeginCombo("##Preset", "Water colour presets"))
+		{
+			for (const WaterPreset& Preset : GetWaterPresets())
+			{
+				ImGui::PushID(Preset.Name);
+				if (ImGui::Selectable(Preset.Name))
+				{
+					Water.SetColour(Preset.Absorption, Preset.Scattering);
+					Changed = true;
+				}
+				ImGui::PopID();
+			}
+			ImGui::EndCombo();
+		}
+		ImGui::PopID();
+		return Changed;
+	}
+
 	void DrawMaterialWorkspace(EngineWorld& World, HMaterialEditorState& MaterialState, const HDocumentHost<HMaterialEditorState>& Host)
 	{
 		std::filesystem::path DefaultPath = std::filesystem::path(GCurrentProject->BasePath + "/Data/Materials/");
@@ -1926,8 +1950,12 @@ namespace Columbus
 
 				if (ImGui::BeginChild("MaterialPropertiesPanel", ImVec2(0.0f, 0.0f), false))
 				{
-					if (GetEditedMaterial(MaterialState))
+					if (Material* Edited = GetEditedMaterial(MaterialState))
 					{
+						if (Edited->ShadingMode == MaterialShadingMode::Water && DrawWaterPresets(Edited->Water))
+						{
+							RefreshEditedMaterial(World, MaterialState);
+						}
 						if (Editor::Reflection_EditStruct((char*)GetEditedMaterial(MaterialState), Reflection::FindStruct<Material>()))
 						{
 							RefreshEditedMaterial(World, MaterialState);

@@ -264,7 +264,7 @@ namespace FFX
 	{
 		RENDER_GRAPH_SCOPED_COLOUR(Graph, PostProcess);
 		RenderGraphTextureRef Source = Textures.FinalBeforeTonemap;
-		RenderGraphTextureRef Depth = Textures.GBufferDS;
+		RenderGraphTextureRef Depth = Textures.Front.Depth;
 
 		if (!View.EffectsSettings.DepthOfField.EnableDoF)
 		{

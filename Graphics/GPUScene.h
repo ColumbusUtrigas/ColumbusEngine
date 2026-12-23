@@ -6,6 +6,7 @@
 #include "Graphics/Particles/ParticleEmitterCPU.h"
 #include "Mesh.h"
 #include "Camera.h"
+#include "Graphics/Core/ShaderBinding.h"
 #include "Graphics/Core/Texture.h"
 #include "Graphics/Light.h"
 #include "Graphics/Material.h"
@@ -84,6 +85,11 @@ namespace Columbus
 		bool CastShadows        = true; // into shadow maps and shadow rays, see AMeshInstance::CastShadows
 		bool VisibleInMainView  = true; // off: only its shadow is seen, see AMeshInstance::VisibleInMainView
 		u32  DecalLayers        = 1;    // HDecalLayers it receives
+		float WaterFlow         = 0;    // m/s along the mesh's U, see AWater
+		u32   WaterExtent       = 0;    // halves: kilometres open to the wind, metres deep, see AWater
+		bool  Ocean             = false; // AWater::Ocean
+		u64   WaterMap          = 0;    // the address of its baked shores (HWaterMap), 0 without
+		u8    OceanSlot         = 0;    // 1 + its place in HOceanGrid's buffer this frame, 0 while its flat mesh is drawn
 		bool MotionHistoryValid = false;
 
 		// Its record in MeshesBuffer, see GPUScene::MarkMeshChanged
@@ -102,6 +108,10 @@ namespace Columbus
 		bool CastShadows = true;
 		bool VisibleInMainView = true;
 		u32  DecalLayers = 1;
+		float WaterFlow = 0;
+		u32   WaterExtent = 0;
+		bool  Ocean = false;
+		u64   WaterMap = 0;
 	};
 
 	// Shader-visible packed primitive record uploaded into GPUScene.MeshesBuffer.
@@ -115,11 +125,11 @@ namespace Columbus
 		int MaterialId;
 		int LightmapId;
 
-		u32 Flags; // GPUSCENE_MESH_FLAG_*, GPUScene.hlsli: motion history valid, deformed, casts shadows, shadow only; bits 8-15 decal layers received
+		u32 Flags; // GPUSCENE_MESH_FLAG_*, GPUScene.hlsli: motion history valid, deformed, casts shadows, shadow only; bits 8-15 decal layers received, 16-18 OceanSlot
 		u32 LightmapAtlasSize;
-		u32 _Pad0;
-		u32 _Pad1;
-		Vector4 LightmapScaleOffset;
+		float WaterFlow;
+		u32 WaterExtent;
+		Vector4 LightmapScaleOffset; // of water, which has no lightmap: X and Y are the bits of WaterMap
 	};
 
 	static_assert(sizeof(GPUSceneMeshCompact) == 240, "GPUSceneMeshCompact must match shader layout");
@@ -326,6 +336,43 @@ namespace Columbus
 		int AtlasSize = 0;
 	};
 
+	// The world's wind, set by its AWind. Without one the air is still.
+	struct HWind
+	{
+		Vector2 Direction = Vector2(1, 0); // where it blows, x and z
+		float   Speed     = 0;             // m/s
+		float   Gusts     = 0;             // how far gusts take the speed up and down, 0 to 1
+		float   Swell     = 0;             // metres high: long waves from far away, on open sea only
+	};
+
+	// The moving surface of the oceans around the camera, made and drawn by RenderPasses/Water.cpp
+	struct HOceanGrid
+	{
+		static constexpr u32 MaxOceans = 4; // the nearest; others stay their flat mesh
+
+		Buffer*  Vertices = nullptr; // OceanBufferHeader (Water.hlsli), a triangle list, then a slot of vertices per ocean
+		u32      Grid = 0;           // cells along a ring's side it was made for
+		HGPUBLAS BLAS[MaxOceans];    // made when rays first ask for it
+		u32      FramesSinceBuild[MaxOceans]{};
+
+		Texture2* Shape = nullptr;   // the last frame's waves, WAVES_SHAPE in WaterWaves.hlsl
+		float     ShapeTime = -1.0f;
+
+		// This frame, from PrepareOcean on
+		struct HOcean
+		{
+			u32 Mesh; // dense index
+			Vector4 Bounds; // least x and z, greatest x and z
+			float   Level;
+		};
+		std::vector<HOcean>   Oceans;         // the slots
+		float                 DrawnTime = -1; // when water was last drawn, for the motion of what flows
+		bool                  Traced = false; // rays see the waves
+		bool                  StaysFlat = false; // never for them: a water bake traces the meshes at rest (WaterBakeSystem)
+		RenderGraphTextureRef Waves = -1;
+		RenderGraphTextureRef CurrentShape = -1;
+	};
+
 	// to be uploaded to the GPU
 	struct GPUSceneCompact
 	{
@@ -362,6 +409,15 @@ namespace Columbus
 		// GPU-driven cluster draws of the view, see Shaders/MeshClusters.hlsli
 		u64 VisibleClusters = 0; // u32x2 per slot: mesh index (foliage: MESH_INDEX_FOLIAGE_BIT | instance), cluster id
 		u64 GeometryPool    = 0; // GPUResources' geometry pool: every mesh, see Mesh.h
+
+		Vector2 WindDirection = Vector2(1, 0); // HWind
+		float   WindSpeed     = 0;
+		float   WindGusts     = 0;
+		float   Time          = 0; // seconds the world has run, for what moves on the GPU
+		float   WindSwell     = 0;
+		u64     OceanBuffer   = 0; // the ocean's vertices in frames whose rays see them, see HOceanGrid
+		i32     WaterNoiseTexture = -1; // bindless slot of GPUScene::WaterNoise
+		u32     _Pad0 = 0;
 	};
 
 	///////////////////////////////////////////////////////////////////////////////////////////////
@@ -578,6 +634,8 @@ namespace Columbus
 		// copied over from World
 		HSkySettings Sky;
 		HVolumetricFogSettings VolumetricFog;
+		HWind Wind;
+		float Time = 0; // EngineWorld::GetGlobalTime
 
 		Vector4 SunDirection = Vector4(1,1,1,0);
 
@@ -630,6 +688,14 @@ namespace Columbus
 
 		// Packed random numbers of the glinty NDF, see Glints.hlsli
 		Texture2* GlintNoise = nullptr;
+
+		// Foam on water: a tile of bubbles, see CreateFoamPattern
+		Texture2* FoamPattern = nullptr;
+		// Random numbers that every smooth noise of the water is made of, see CreateWaterNoise
+		Texture2*   WaterNoise = nullptr;
+		HGPUTexture WaterNoiseId;
+
+		HOceanGrid Ocean;
 
 		// Shared by shader-side diagnostics; independent of the editor UI font.
 		Texture2* DebugFontAtlas = nullptr;

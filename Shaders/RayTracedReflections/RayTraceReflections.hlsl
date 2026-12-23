@@ -10,7 +10,7 @@ struct RayPayload
 	// MaterialCoordsRayCone. The spread is the pixel's: roughness and curvature would widen it.
 	float ConeWidth;
 	float ConeSpread;
-	uint  Feedback;
+	uint  Feedback; // bit 0; bit 1: the sky without the sun's disc
 };
 #define PAYLOAD_HAS_RAY_CONE 1
 #define TEXTURE_FEEDBACK 1
@@ -42,6 +42,7 @@ struct RayPayload
 [[vk::binding(5, SET)]] Texture2D<float2>   GBufferNormals;
 [[vk::binding(6, SET)]] Texture2D<float>    GBufferRoughness; // of the traced lobe, see GetReflectionLobe
 [[vk::binding(7, SET)]] Texture2D<float>    GBufferDepth;
+[[vk::binding(8, SET)]] Texture2D<uint>     FrontWater; // see Water.cpp
 
 [[vk::push_constant]]
 struct _Params
@@ -50,6 +51,7 @@ struct _Params
 	float  MaxRoughness;
 	uint   Random;
 	uint   UseRadianceCache;
+	uint   HasWater; // FrontWater is the frame's
 } Params;
 
 float RadicalInverseVdC(uint bits)
@@ -114,13 +116,25 @@ void RayGen()
 	BRDF.L = Direction;
 	float RayPdf = max(Sample.Pdf, 1e-6);
 	
-	const float MaxDistance = 5000.0f;
+	const float MaxDistance = 100000.0f; // as far as anything is drawn: water mirrors the whole sky, clouds with it
 
 	RayPayload payload;
 	GPUScene::TextureFeedbackBegin(pixel);
 	payload.ConeWidth  = GPUScene::PixelFootprint(WP, (float)launchDim.y);
 	payload.ConeSpread = GPUScene::PixelSpreadAngle((float)launchDim.y);
 	payload.Feedback   = GPUScene::TextureFeedbackActive() ? 1u : 0u;
+
+	// Water adds the sun's glint itself, and is about level: no ray goes down into it
+	uint Mask = RT_INSTANCE_MASK_VISIBLE | RT_INSTANCE_MASK_WATER;
+	if (Params.HasWater != 0 && FrontWater[pixel] != 0)
+	{
+		if (FrontWaterIsMoved(FrontWater[pixel]))
+		{
+			Mask = RT_INSTANCE_MASK_VISIBLE; // by waves, but to rays it is flat: from a trough they would see it from below
+		}
+		payload.Feedback |= 2u;
+		Direction = normalize(float3(Direction.x, max(abs(Direction.y), 0.005), Direction.z));
+	}
 	
 	const float3 RayOrigin = WP + Normal * 0.03f;
 
@@ -133,7 +147,7 @@ void RayGen()
 		Ray.TMax = MaxDistance;
 
 		TraceRay(AccelerationStructure, RAY_FLAG_FORCE_OPAQUE,
-			RT_INSTANCE_MASK_VISIBLE, 0, 0, 0, Ray, payload);
+			Mask, 0, 0, 0, Ray, payload);
 	}
 
 	float3 ColourResult = float3(0,0,0);
@@ -185,7 +199,7 @@ void Miss(inout RayPayload payload)
 
 	float3 Sun = normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz);
 	
-	payload.Colour = Sky::Atmosphere(WorldRayOrigin(), WorldRayDirection(), Sun, GPUScene::GPUSceneScene[0].Sky);
+	payload.Colour = Sky::Atmosphere(WorldRayOrigin(), WorldRayDirection(), Sun, GPUScene::GPUSceneScene[0].Sky, (payload.Feedback & 2u) == 0);
 	payload.Emissive = 0.0.xxx;
 	payload.HitDistance = -1.0;
 }

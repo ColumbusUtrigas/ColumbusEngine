@@ -11,9 +11,11 @@ namespace Columbus
 
 	DECLARE_CPU_PROFILING_COUNTER(CpuCounterPrepareTiledLights);
 	DECLARE_GPU_PROFILING_COUNTER(GpuCounterPrepareTiledLights);
+	DECLARE_GPU_PROFILING_COUNTER(GpuCounterWaterTiledLights);
 
 	IMPLEMENT_CPU_PROFILING_COUNTER("Prepare tiled lights", "Render", CpuCounterPrepareTiledLights);
 	IMPLEMENT_GPU_PROFILING_COUNTER("Prepare light and decal tiles", "RenderGraphGPU", GpuCounterPrepareTiledLights);
+	IMPLEMENT_GPU_PROFILING_COUNTER("Water light tiles", "RenderGraphGPU", GpuCounterWaterTiledLights);
 
 	// Mirrored in Shaders/TiledLightsCommon.hlsli. Each bit is one dense GPUScene light index.
 	static constexpr u32 LightTileSize = 16;
@@ -62,6 +64,8 @@ namespace Columbus
 		u32 TouchedWordOffset = 0;
 		u32 RectWordOffset = 0;
 		u32 BuildLightTiles = 1;
+		u32 _Pad0 = 0;
+		u32 FirstTile[2] {}; // of those dispatched
 	};
 
 	struct TiledLightsPrepareShader
@@ -70,10 +74,12 @@ namespace Columbus
 
 		struct Permutation
 		{
+			int Water = 0; // see AddWaterToTiledLights
 		};
 
-		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>&)
+		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
 		{
+			Builder.Axis("WATER", &Permutation::Water);
 		}
 
 		struct Parameters
@@ -97,6 +103,28 @@ namespace Columbus
 			Binder.Bind(Params.Touched, 0, 4);
 			Binder.Bind(Params.Decals, 0, 5);
 			Binder.Bind(Params.DecalTiles, 0, 6);
+			Binder.Bind(Params.Constants);
+		}
+
+		struct WaterParameters
+		{
+			ShaderSampledTexture Depth{ TextureBindingFlags::AspectDepth };
+			ShaderReadBuffer     Lights;
+			ShaderReadBuffer     Scene;
+			ShaderWriteBuffer    Tiles;
+			ShaderWriteBuffer    Touched;
+			ShaderSampledTexture FrontDepth{ TextureBindingFlags::AspectDepth };
+			ShaderPushConstants<TiledLightsPrepareParams> Constants { {}, ShaderType::Compute };
+		};
+
+		static void Bind(ShaderBinder& Binder, const WaterParameters& Params)
+		{
+			Binder.Bind(Params.Depth, 0, 0);
+			Binder.Bind(Params.Lights, 0, 1);
+			Binder.Bind(Params.Scene, 0, 2);
+			Binder.Bind(Params.Tiles, 0, 3);
+			Binder.Bind(Params.Touched, 0, 4);
+			Binder.Bind(Params.FrontDepth, 0, 7);
 			Binder.Bind(Params.Constants);
 		}
 	};
@@ -187,5 +215,38 @@ namespace Columbus
 				Context.CommandBuffer->Dispatch(u32(TileCount.X), u32(TileCount.Y), 1);
 			}
 		);
+	}
+
+	// The tiles are made before the water is drawn, for what lies under it. This does those with water again, with
+	// all lights that reach from the bed up to the surface. Only where a lamp may light the water: nothing else on it asks
+	void AddWaterToTiledLights(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext)
+	{
+		if (!Textures.Front.HasWater() || !Textures.Front.HasLamps() || DeferredContext.LightTiles == -1)
+			return;
+
+		TiledLightsPrepareShader::WaterParameters ShaderParams;
+		ShaderParams.Depth           = Textures.GBufferDS;
+		ShaderParams.Lights          = Graph.Scene->LightsBuffer;
+		ShaderParams.Scene           = Graph.Scene->SceneBuffer;
+		ShaderParams.Tiles           = DeferredContext.LightTiles;
+		ShaderParams.Touched         = DeferredContext.LightTouchedRef;
+		ShaderParams.FrontDepth      = Textures.Front.Depth;
+		const iVector4 Pixels = Textures.Front.LampPixels;
+		const iVector2 First(Pixels.X / (int)LightTileSize, Pixels.Y / (int)LightTileSize);
+		const iVector2 TileCount((Pixels.Z + (int)LightTileSize - 1) / (int)LightTileSize - First.X, (Pixels.W + (int)LightTileSize - 1) / (int)LightTileSize - First.Y);
+		ShaderParams.Constants.Value = { .TouchedWordOffset = DeferredContext.LightTouchedHalf * LightTouchedWordsPerHalf, .RectWordOffset = GetLightRectWordOffset(DeferredContext.LightTouchedHalf), .BuildLightTiles = 1, .FirstTile = { (u32)First.X, (u32)First.Y } };
+
+		RenderPassDependencies Dependencies(Graph.Allocator);
+		Dependencies.Bind<TiledLightsPrepareShader>(ShaderParams);
+
+		Graph.AddPass("AddWaterToTiledLights", RenderGraphPassType::Compute, {}, Dependencies, [TileCount, ShaderParams](RenderGraphContext& Context)
+		{
+			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterWaterTiledLights, Context);
+
+			ComputePipeline* Pipeline = GetComputePipeline<TiledLightsPrepareShader>(Context, { 1 });
+			Context.CommandBuffer->BindComputePipeline(Pipeline);
+			Context.BindComputeParameters<TiledLightsPrepareShader>(Pipeline, ShaderParams);
+			Context.CommandBuffer->Dispatch(u32(TileCount.X), u32(TileCount.Y), 1);
+		});
 	}
 }

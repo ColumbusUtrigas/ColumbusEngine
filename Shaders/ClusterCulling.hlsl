@@ -196,7 +196,7 @@ uint MeshBin(GPUSceneMeshCompact Mesh, bool Shadow)
     if (Mesh.MaterialId < 0)
         return 0;
     const GPUSceneMaterialCompact Material = GPUScene::GPUSceneMaterials[Mesh.MaterialId];
-    if (!Shadow && (Material.ShadingMode == MATERIAL_SHADING_TRANSPARENT || Material.ShadingMode == MATERIAL_SHADING_REFRACTIVE))
+    if (!Shadow && (Material.ShadingMode == MATERIAL_SHADING_TRANSPARENT || Material.ShadingMode == MATERIAL_SHADING_REFRACTIVE || Material.ShadingMode == MATERIAL_SHADING_WATER))
         return CLUSTER_BIN_NONE;
     return (Material.ShadingMode == MATERIAL_SHADING_MASKED ? 1u : 0u) | ((Material.Flags & GPUMATERIAL_FLAG_TWO_SIDED) != 0 ? 2u : 0u);
 }

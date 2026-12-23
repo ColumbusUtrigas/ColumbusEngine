@@ -21,7 +21,7 @@ namespace Columbus
 	//
 
 	struct DeferredRenderContext;
-	void UploadGPUSceneRG(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext = nullptr);
+	void UploadGPUSceneRG(RenderGraph& Graph, const RenderView& View, DeferredRenderContext* DeferredContext = nullptr, bool PathTraced = false);
 
 	// Procedural foliage, see Graphics/Foliage.h. PrepareFoliageFrame runs in UploadGPUSceneRG: it picks
 	// this frame's layers, reserves instance slots and uploads the volumes and prototypes into
@@ -130,6 +130,12 @@ namespace Columbus
 		Texture2* Depth = nullptr;
 		Texture2* Roughness = nullptr;
 		Texture2* Normals = nullptr;
+
+		// Of the front surface (HFrontSurface), only after a frame with water: else it was the scene's
+		Texture2* FrontDepth = nullptr;
+		Texture2* FrontRoughness = nullptr;
+		Texture2* FrontNormals = nullptr;
+		iVector2  FrontSize = iVector2(0, 0);
 		Texture2* VolumetricFogFroxels = nullptr;
 
 		// The fog settings the froxel history was made with: other settings drop it. Per view, so
@@ -222,6 +228,23 @@ namespace Columbus
 		}
 	};
 
+	// What the camera sees first: the opaque scene with the nearest water over it, see Water.cpp.
+	// Reflections, fog, depth of field, TAA and what is drawn over the scene go by it. What
+	// lights the scene (shadows, GI, shading) goes by the GBuffer, where the bed under the water is.
+	struct HFrontSurface
+	{
+		RenderGraphTextureRef Depth;
+		RenderGraphTextureRef Normal;
+		RenderGraphTextureRef Roughness;
+		RenderGraphTextureRef Velocity;
+		RenderGraphTextureRef Water = -1; // R32UInt, PackFrontWater in Common.hlsli, 0 where there is no water; -1 with none in view, the others are the scene's then
+		std::vector<u32> Meshes; // the water in view but for the oceans, dense indices
+		iVector4 LampPixels = iVector4(0, 0, 0, 0); // least and greatest pixel of where point and spot lights may reach the water
+
+		bool HasWater() const { return Water != -1; }
+		bool HasLamps() const { return LampPixels.Z > LampPixels.X && LampPixels.W > LampPixels.Y; }
+	};
+
 	struct SceneTextures
 	{
 		// Visibility buffer and depth: the geometry pass's only outputs, see VisibilityBuffer.hlsli
@@ -234,11 +257,15 @@ namespace Columbus
 		RenderGraphTextureRef GBufferGeometricNormal = -1; // RG16F, with RTGI
 		RenderGraphTextureRef Velocity;
 
+		HFrontSurface Front;
+
 		// Material views of the debug visualisation modes, written by the shading pass (1x1 otherwise)
 		RenderGraphTextureRef MaterialDebug;
 
-		RenderGraphTextureRef RTReflections;
+		RenderGraphTextureRef RTReflections;    // of the front surface
+		RenderGraphTextureRef RTReflectionRays = -1; // direction, and how far this frame's ray went, -1 to the sky; -1 without ray tracing
 		RenderGraphTextureRef RTGI;
+		RenderGraphTextureRef WaterGI = -1; // what of it falls on level water, a texel per probe, see Spatial.hlsl; -1 without water or without the denoiser
 		RenderGraphTextureRef ContactShadowsSun = -1; // R8, see ContactShadows.cpp; -1 without a contact shadowed sun
 		RenderGraphTextureRef VolumetricFog;
 
@@ -300,6 +327,7 @@ namespace Columbus
 	SceneTextures CreateSceneTextures(RenderGraph& Graph, const RenderView& View, HistorySceneTextures& History);
 	void ExtractHistorySceneTextures(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, HistorySceneTextures& HistoryTextures);
 	void PrepareTiledLights(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext);
+	void AddWaterToTiledLights(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext);
 
 	// Contact shadows, see ContactShadows.cpp. Resolve clears ELightFlags::ContactShadow from the frame's
 	// lights that don't get them; the sun pass returns -1 when no directional light keeps it.
@@ -316,6 +344,17 @@ namespace Columbus
 	void RenderPrepareSkyLut(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, DeferredRenderContext& Context);
 	void RenderDeferredSky(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, DeferredRenderContext& Context, RenderGraphTextureRef OverTexture);
 	RenderGraphTextureRef RenderVolumetricFog(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, RenderGraphTextureRef SceneTexture);
+
+	// Water, see Water.cpp. PrepareOcean picks this frame's oceans, MoveOcean makes their waves and vertices.
+	// PrepareFrontSurface and RenderFrontSurface make Textures.Front, before anything reads it; RenderWater
+	// puts the water over the lit scene and sky.
+	RenderGraphTextureRef SimulateWaterWaves(RenderGraph& Graph);
+	void PrepareOcean(RenderGraph& Graph, const RenderView& View, bool PathTraced);
+	void MoveOcean(RenderGraph& Graph);
+	void PrepareFrontSurface(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures);
+	void RenderFrontSurface(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures);
+	void RenderWater(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& DeferredContext);
+
 	void RenderDeferredTransparency(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, DeferredRenderContext& Context);
 
 	// Real-time raytracing

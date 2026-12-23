@@ -1453,6 +1453,7 @@ namespace Columbus
 				WaitSemaphore = RGResults.FinishSemaphore;
 				World.LightingBake.PostExecute(World);
 				World.FoliageCapture.PostExecute(World);
+				World.WaterBake.PostExecute(World);
 				if (ActiveWorkspace.AfterRenderGraph)
 					ActiveWorkspace.AfterRenderGraph(Editor, World, renderGraph);
 

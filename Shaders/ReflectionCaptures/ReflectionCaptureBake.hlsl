@@ -18,6 +18,7 @@ struct RayPayload
 
 #ifdef RAYGEN_SHADER
 
+#define PATH_INSTANCE_MASK (RT_INSTANCE_MASK_VISIBLE | RT_INSTANCE_MASK_WATER)
 #include "../CommonRayTracing.hlsli"
 #include "ReflectionCaptureBakeCommon.hlsli"
 

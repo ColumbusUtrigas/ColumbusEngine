@@ -85,7 +85,7 @@ namespace Columbus::Antialiasing
 		TAAShader::Parameters TAAParams;
 		TAAParams.Image         = Textures.FinalBeforeTonemap;
 		TAAParams.History       = Textures.History.TAAHistory;
-		TAAParams.VelocityImage = Textures.Velocity;
+		TAAParams.VelocityImage = Textures.Front.Velocity;
 		TAAParams.Output        = OutputTexture;
 		TAAParams.Constants.Value.Resolution = Size;
 

@@ -84,6 +84,29 @@ float3 ReconstructWorldPositionFromDepthNDC(float2 ndc, float depth, float4x4 in
 	return position.xyz / position.w;
 }
 
+// Front Water of the front surface (WaterSurface.hlsl): 0 without water. From the top 13 bits of 1 + its material (up to
+// 8190), 8 of how bright the sun is on the bed under it (1 on average, at most FRONT_WATER_BRIGHTEST), whether it is
+// ocean, 6 of how much foam is on it, 4 of how much of the pixel it covers, less than 1 only at its edge
+#define FRONT_WATER_BRIGHTEST 6.25 // the root of 1 is a whole number of steps
+
+uint PackFrontWater(uint Material, float Foam, bool Moved, float Edge, float Bright, float Dither)
+{
+	return ((1 + Material) << 19) | ((uint)min(sqrt(saturate(Bright / FRONT_WATER_BRIGHTEST)) * 255 + Dither, 255) << 11) |
+		(Moved ? 1024u : 0u) | ((uint)(saturate(Foam) * 63 + 0.5) << 4) | (uint)min(saturate(Edge) * 15 + Dither, 15);
+}
+
+uint  FrontWaterMaterial(uint Water) { return (Water >> 19) - 1; }
+bool  FrontWaterIsMoved(uint Water)  { return (Water & 1024) != 0; }
+float FrontWaterFoam(uint Water)     { return ((Water >> 4) & 63) / 63.0; }
+float FrontWaterEdge(uint Water)     { return (Water & 15) / 15.0; }
+float4 FrontWaterBright(uint4 Water) // of four pixels
+{
+	const float4 Root = ((Water >> 11) & 255) / 255.0;
+	return select(Water != 0, Root * Root * FRONT_WATER_BRIGHTEST, 1.0);
+}
+// Shadows are traced from the bed under the water, but from the water where there is foam: it would show those of the bed's rocks
+bool  FrontWaterCatchesSun(uint Water) { return FrontWaterFoam(Water) > 0.3; }
+
 float3 ReconstructWorldPositionFromDepth(float2 uv, float depth, float4x4 inverseViewProjection)
 {
 	return ReconstructWorldPositionFromDepthNDC(ScreenUVToNDC(uv), depth, inverseViewProjection);

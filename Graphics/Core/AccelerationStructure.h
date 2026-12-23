@@ -38,12 +38,14 @@ namespace Columbus
 
 		// Ray masks select instances whose mask shares a bit with them; shadow rays use
 		// RT_INSTANCE_MASK_SHADOW_CASTER (GPUScene.hlsli), which instances that cast no shadow lack,
-		// all others RT_INSTANCE_MASK_VISIBLE, which shadow only instances lack.
+		// all others RT_INSTANCE_MASK_VISIBLE, which shadow only instances and water lack. Those that see
+		// water add RT_INSTANCE_MASK_WATER.
 		u8 Mask = 0xFF;
 	};
 
 	static constexpr u8 RTInstanceMaskShadowCaster = 0x01; // mirrored in GPUScene.hlsli
-	static constexpr u8 RTInstanceMaskVisible      = 0xFE;
+	static constexpr u8 RTInstanceMaskWater        = 0x02; // water: only rays that ask for it, light goes through
+	static constexpr u8 RTInstanceMaskVisible      = 0xFC;
 
 	struct AccelerationStructureDesc
 	{

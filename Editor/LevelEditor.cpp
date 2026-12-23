@@ -2658,7 +2658,8 @@ namespace Columbus
 		if (Reflection::Cast<AVolume>(Thing))         return ICON_BOX;
 		if (Reflection::Cast<ALight>(Thing))          return ICON_LIGHTBULB;
 		if (Reflection::Cast<ADecal>(Thing))          return ICON_STICKER;
-		if (Reflection::Cast<AMeshInstance>(Thing))   return ICON_SHAPES;
+		if (Reflection::Cast<AMeshInstance>(Thing))   return ICON_SHAPES; // water too
+		if (Reflection::Cast<AWind>(Thing))           return ICON_FAST_FORWARD;
 		if (Reflection::Cast<AParticleSystem>(Thing)) return ICON_SPARKLES;
 		if (Reflection::Cast<ASoundEmitter>(Thing))   return ICON_VOLUME;
 		if (Reflection::Cast<ALevelThing>(Thing))     return ICON_LAYERS;
@@ -2671,6 +2672,8 @@ namespace Columbus
 		if (Reflection::Cast<AVolume>(Thing))         return DebugUI::Srgb(0x5DB55F);
 		if (Reflection::Cast<ALight>(Thing))          return DebugUI::Srgb(0xE0A43A);
 		if (Reflection::Cast<ADecal>(Thing))          return DebugUI::Srgb(0xE57BB0);
+		if (Reflection::Cast<AWater>(Thing))          return DebugUI::Srgb(0x35C2D8);
+		if (Reflection::Cast<AWind>(Thing))           return DebugUI::Srgb(0x9AD8F0);
 		if (Reflection::Cast<AMeshInstance>(Thing))   return DebugUI::Srgb(0x6CA8FF);
 		if (Reflection::Cast<AParticleSystem>(Thing)) return DebugUI::Srgb(0xB383F5);
 		if (Reflection::Cast<ASoundEmitter>(Thing))   return DebugUI::Srgb(0xF0876A);
@@ -3456,6 +3459,83 @@ namespace Columbus
 						ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", CaptureError.c_str());
 					ImGui::PopID();
 				}
+				if (AWater* Water = Reflection::Cast<AWater>(Level.SelectedThing))
+				{
+					// Traces the land around the water over the next frames; see WaterBakeSystem.
+					static std::string BakeError;
+					static u64    CheckedWater = 0;
+					static double CheckedAt = 0;
+					static u32    Surroundings = 0;
+					ImGui::PushID("WaterBake");
+					ImGui::Separator();
+					WaterBakeSystem& Bake = World.WaterBake;
+					ImGui::BeginDisabled(Bake.IsPending() || IsPlaying(Level));
+					if (ImGui::Button(ICON_WAND " Bake Water"))
+					{
+						BakeError.clear();
+						// next to the file that has it: of a tile, or the level
+						const auto Home = Level.TileHomes.find(Water->Guid);
+						if (Bake.Request(World, *Water, Home != Level.TileHomes.end() ? Home->second.Path.string() : GCurrentLevelPath, &BakeError))
+							Level.ThingEdit.MarkChanged("Bake water"); // the water now points at its map
+					}
+					ImGui::EndDisabled();
+					ImGui::SetItemTooltip("Finds how deep the water is, where its shores are and how far the wind blows over it.\nWaves then shrink in the shallows and turn towards the beach, and it is calmer behind land.\nWater with a Flow Speed is simulated too: it runs around rocks, foams in rapids and falls. That takes some seconds.");
+					ImGui::SameLine();
+					const HWaterMap* Map = Water->Map.Get();
+					if (Bake.IsPending(Water->Guid))
+						ImGui::ProgressBar(Bake.GetProgress(), ImVec2(-1, 0));
+					else if (Bake.IsPending())
+						ImGui::TextDisabled("Baking another water...");
+					else if (Map == nullptr)
+						ImGui::TextDisabled("Not baked");
+					else
+					{
+						// The level may have changed: looked at now and then, it goes through all meshes
+						if (CheckedWater != (u64)Water->Guid || ImGui::GetTime() - CheckedAt > 1.0)
+						{
+							CheckedWater = Water->Guid;
+							CheckedAt    = ImGui::GetTime();
+							Surroundings = GetWaterSurroundings(World, *Water, *Map);
+						}
+						const char* Old = !Water->IsMapInPlace() ? "The water was turned or scaled: not used, bake again" :
+							Map->TexelSize != Water->GetMapTexelSize() ? "Texel size changed: bake again" :
+							Map->FlowSpeed != (Water->Ocean ? 0.0f : fabsf(Water->FlowSpeed)) ? "Flow speed changed: bake again" :
+							Map->FlowSpeed != 0 && Map->ShapeDetail != Water->GetShapeDetail() ? "Shape detail changed: bake again" :
+							Map->FlowSpeed != 0 && Map->Source != GetWaterSource(*Water->Mesh.Get()) ? "Its mesh changed: bake again" :
+							Map->Surroundings != Surroundings ? "The land near it changed: bake again" : nullptr;
+						if (Old != nullptr)
+							ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "%s", Old);
+						else
+							ImGui::TextDisabled("Baked, %.3g m texels", Map->TexelSize);
+					}
+					const HWaterBakeResult& Last = Bake.GetLastResult();
+					if (!Bake.IsPending() && Last.WaterGuid == (u64)Water->Guid)
+					{
+						Editor::TextFaint("Last bake: %d tiles, %.1f MB, deepest %.1f m, %.1f s", Last.Tiles, Last.Bytes / 1048576.0, Last.Deepest, Last.Seconds);
+						if (Last.Fastest > 0)
+						{
+							Editor::TextFaint("Up to %.1f m/s, waves to %.1f m, level off by %.2f m", Last.Fastest, Last.Highest, Last.Mismatch);
+							ImGui::SetItemTooltip("How far the water that the bed makes is from the mesh. If it's a lot, the mesh doesn't slope as its bed does.");
+						}
+					}
+					if (const Mesh2* Shaped = Water->ShapedMesh.Get(); Shaped != nullptr && !Bake.IsPending())
+					{
+						int Triangles = 0, Authored = 0;
+						for (const MeshPrimitive& Primitive : Shaped->Primitives)
+							Triangles += (int)Primitive.Clusters.SourceIndexCount / 3;
+						for (const MeshPrimitive& Primitive : Water->Mesh->Primitives)
+							Authored += (int)Primitive.Clusters.SourceIndexCount / 3;
+						if (Last.WaterGuid == (u64)Water->Guid && Last.Length > 0)
+							Editor::TextFaint("%d triangles, the authored mesh has %d; %.0f per km", Triangles, Authored, Triangles / Last.Length * 1000);
+						else
+							Editor::TextFaint("%d triangles, the authored mesh has %d", Triangles, Authored);
+						ImGui::SetItemTooltip("Of the mesh that the bake shaped. A larger Shape Detail makes fewer.");
+					}
+					const std::string& Error = BakeError.empty() ? Bake.GetLastError() : BakeError;
+					if (!Error.empty())
+						ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", Error.c_str());
+					ImGui::PopID();
+				}
 				ImGui::EndDisabled();
 				if (SelectParent != nullptr)
 					Level.SetSelectedThing(SelectParent);
@@ -3851,6 +3931,22 @@ namespace Columbus
 		AddRings(Event->Playback.MaxDistance, Vector4(Colour.XYZ(), 0.35f));
 	}
 
+	// An arrow of Length along Direction, both sides of its middle
+	static void DrawDirectionArrow(DebugRender& Debug, const Vector3& Middle, const Vector3& Direction, float Length, const Vector4& Colour)
+	{
+		const Vector3 Side = Vector3::Cross(Vector3(0, 1, 0), Direction).Normalized();
+		const Vector3 Tip  = Middle + Direction * (Length * 0.5f);
+		const float   Width = Length * 0.012f;
+		Debug.AddLineFromTo(Middle - Direction * (Length * 0.5f), Tip, Width, Colour);
+		Debug.AddLineFromTo(Tip, Tip - (Direction - Side * 0.6f) * (Length * 0.25f), Width, Colour);
+		Debug.AddLineFromTo(Tip, Tip - (Direction + Side * 0.6f) * (Length * 0.25f), Width, Colour);
+	}
+
+	static void DrawWindDebug(DebugRender& Debug, AWind* Wind)
+	{
+		DrawDirectionArrow(Debug, Wind->GetWorldTransform().Position, Wind->GetDirection(), 2.0f, Vector4(0.55f, 0.85f, 1.0f, 0.9f));
+	}
+
 	static void DrawVolumeDebug(DebugRender& Debug, AVolume* Volume)
 	{
 		const Matrix WorldMatrix = Volume->GetWorldTransform().GetMatrix();
@@ -4023,9 +4119,10 @@ namespace Columbus
 				Level.PathTracingContext = std::make_unique<PathTracingRenderContext>(World.Device);
 
 			World.MainView.RenderSize = World.MainView.OutputSize;
-			UploadGPUSceneRG(Graph, World.MainView);
+			UploadGPUSceneRG(Graph, World.MainView, nullptr, true);
 			World.LightingBake.AddPasses(Graph, World);
 			World.FoliageCapture.AddPasses(Graph, World);
+			World.WaterBake.AddPasses(Graph, World);
 			Level.FinalTexture = RenderPathTraced(Graph, World.MainView, *Level.PathTracingContext);
 		}
 		else
@@ -4037,6 +4134,7 @@ namespace Columbus
 			UploadGPUSceneRG(Graph, World.MainView, Level.DeferredContext.get());
 			World.LightingBake.AddPasses(Graph, World);
 			World.FoliageCapture.AddPasses(Graph, World);
+			World.WaterBake.AddPasses(Graph, World);
 			Level.FinalTexture = RenderDeferred(Graph, World.MainView, *Level.DeferredContext);
 		}
 
@@ -4385,6 +4483,7 @@ namespace Columbus
 		RegisterEditorDebugDrawer<AConstraint>("constraints", DrawConstraintDebug);
 		RegisterEditorDebugDrawer<AInvisibleWall>("invisible-walls", DrawInvisibleWallDebug);
 		RegisterEditorDebugDrawer<ASoundEmitter>("audio", DrawSoundEmitterDebug);
+		RegisterEditorDebugDrawer<AWind>("wind", DrawWindDebug);
 	}
 
 }

@@ -163,17 +163,27 @@ namespace Columbus
 	{
 		static constexpr const char* Path = "./PrecompiledShaders/RayTracedGlobalIllumination/Spatial.csd";
 
-		struct Permutation {};
-		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder) {}
+		struct Permutation
+		{
+			int WaterLight = 0;
+		};
+
+		static void BuildPermutationLayout(ShaderPermutationLayoutBuilder<Permutation>& Builder)
+		{
+			Builder.Axis("WATER_LIGHT", &Permutation::WaterLight);
+		}
 
 		struct Parameters
 		{
+			Permutation          Shader; // not bound: which of them
 			ShaderSampledTexture InputSH;
 			ShaderSampledTexture Depth;
 			ShaderSampledTexture Normals;
 			ShaderSampledTexture SurfaceData;
 			ShaderStorageTexture OutputSH;
 			ShaderSampledTexture SampleCount;
+			ShaderSampledTexture FrontWater;
+			ShaderStorageTexture OutputWaterLight;
 			ShaderConstants<RTGIGeometryConstants> Geometry;
 			ShaderPushConstants<int> Constants { {}, ShaderType::Compute };
 		};
@@ -186,6 +196,11 @@ namespace Columbus
 			Binder.Bind(Params.SurfaceData, 0, 3);
 			Binder.Bind(Params.OutputSH, 0, 4);
 			Binder.Bind(Params.SampleCount, 0, 5);
+			if (Params.Shader.WaterLight != 0)
+			{
+				Binder.Bind(Params.FrontWater, 0, 6);
+				Binder.Bind(Params.OutputWaterLight, 0, 7);
+			}
 			Binder.Bind(Params.Geometry, 0, 20);
 			Binder.Bind(Params.Constants);
 		}
@@ -479,6 +494,13 @@ namespace Columbus
 			Spatial.SampleCount     = Count;
 			Spatial.Geometry.Value  = Geometry;
 			Spatial.Constants.Value = 1 << i;
+			if (i == 2 && Textures.Front.HasWater())
+			{
+				Textures.WaterGI          = Graph.CreateTexture(MakeRTGITextureDesc(Size, TextureFormat::RGBA16F), "Water GI");
+				Spatial.Shader.WaterLight = 1;
+				Spatial.FrontWater        = Textures.Front.Water;
+				Spatial.OutputWaterLight  = Textures.WaterGI;
+			}
 
 			RenderPassDependencies SpatialDependencies(Graph.Allocator);
 			SpatialDependencies.Bind<RTGISpatialShader>(Spatial);
@@ -486,7 +508,7 @@ namespace Columbus
 			Graph.AddPass("RTGI Filter Probe SH", RenderGraphPassType::Compute, Parameters, SpatialDependencies, [Spatial, Size](RenderGraphContext& Context)
 			{
 				RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterRayTracedGIDenoise, Context);
-				ComputePipeline* Pipeline = GetComputePipeline<RTGISpatialShader>(Context, {});
+				ComputePipeline* Pipeline = GetComputePipeline<RTGISpatialShader>(Context, Spatial.Shader);
 				Context.CommandBuffer->BindComputePipeline(Pipeline);
 				Context.BindComputeParameters<RTGISpatialShader>(Pipeline, Spatial);
 				Context.DispatchComputePixels(Pipeline, { 8, 8, 1 }, { Size, 1 });

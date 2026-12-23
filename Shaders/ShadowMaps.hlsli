@@ -75,6 +75,23 @@ float SampleShadowView(GPULight Light, GPUShadowView View, float3 WorldPosition,
 
 	float Visibility = 0;
 
+	if (Radius == 1)
+	{
+		// What the nine samples below add up to when they are a texel apart: along each axis four texels count 1 - F, 1, 1
+		// and F. The sampler weighs two of them at once, so two samples an axis are enough
+		const float2 At     = Uv * float2(Width, Height) - 0.5;
+		const float2 First  = floor(At) - 0.5; // the middle of the first of the four
+		const float2 F      = At - floor(At);
+		const float2 Near   = clamp((First + rcp(2 - F)) * Texel, View.SampleBounds.xy, View.SampleBounds.zw);
+		const float2 Far    = clamp((First + 2 + F / (1 + F)) * Texel, View.SampleBounds.xy, View.SampleBounds.zw);
+		const float4 Weight = float4(2 - F, 1 + F);
+		Visibility += ShadowAtlases[Atlas].SampleCmpLevelZero(ShadowComparisonSampler, Near, ReferenceDepth) * Weight.x * Weight.y;
+		Visibility += ShadowAtlases[Atlas].SampleCmpLevelZero(ShadowComparisonSampler, float2(Far.x, Near.y), ReferenceDepth) * Weight.z * Weight.y;
+		Visibility += ShadowAtlases[Atlas].SampleCmpLevelZero(ShadowComparisonSampler, float2(Near.x, Far.y), ReferenceDepth) * Weight.x * Weight.w;
+		Visibility += ShadowAtlases[Atlas].SampleCmpLevelZero(ShadowComparisonSampler, Far, ReferenceDepth) * Weight.z * Weight.w;
+		return Visibility / 9;
+	}
+
 	[unroll]
 	for (int Y = -1; Y <= 1; ++Y)
 	{

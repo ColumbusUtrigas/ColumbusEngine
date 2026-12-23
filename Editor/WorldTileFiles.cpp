@@ -413,11 +413,12 @@ namespace Columbus::Editor
 	// Writing
 
 	// "12_-7.Towns_Foliage_00F3.cfoliage" belongs to the tile file 12_-7.Towns.clvl next to it
-	static std::string GetFoliageMapOwner(const std::filesystem::path& Path)
+	// and so does "12_-7.Towns_Water_00F4.cwater"
+	static std::string GetMapOwner(const std::filesystem::path& Path)
 	{
 		const std::string Name = Path.stem().string();
-		const size_t      Cut  = Name.rfind("_Foliage_");
-		return Path.extension() == ".cfoliage" && Cut != std::string::npos ? Name.substr(0, Cut) : std::string();
+		const size_t      Cut  = Path.extension() == ".cfoliage" ? Name.rfind("_Foliage_") : Path.extension() == ".cwater" || Path.extension() == ".cas" ? Name.rfind("_Water_") : std::string::npos;
+		return Cut != std::string::npos ? Name.substr(0, Cut) : std::string();
 	}
 
 	bool HWorldTileFiles::FindRoots(const std::vector<HWorldTileThing>& Things, std::vector<size_t>& OutRoots, std::vector<Box>& OutBounds, bool bStrict)
@@ -490,6 +491,7 @@ namespace Columbus::Editor
 		const std::filesystem::path Folder = bElsewhere ? OutFolder : GetWorldTilesFolder(LevelPath);
 		std::map<std::filesystem::path, Json> Files;
 		std::vector<std::pair<std::filesystem::path, std::unique_ptr<HFoliageHeightmap>>> Maps;
+		std::vector<std::pair<std::filesystem::path, std::filesystem::path>> WaterMaps; // from, to
 		std::set<std::filesystem::path> KeptMaps;
 
 		Json   Header;
@@ -529,6 +531,34 @@ namespace Columbus::Editor
 				}
 			}
 
+			// So do a water's map and its shaped mesh, which are relative to the water
+			for (const auto& [Field, Extension] : { std::pair("Map", "cwater"), std::pair("ShapedMesh", "cas") })
+			{
+				const std::string WaterPath = GetAssetPath(Thing.Json, Field);
+				if (WaterPath.empty() || !IsA<AWater>(GetType(Thing.Json)))
+					continue;
+				char Suffix[64];
+				snprintf(Suffix, sizeof(Suffix), "_Water_%016llX.%s", (unsigned long long)Thing.Guid, Extension);
+				const std::filesystem::path OldPath = DataPath / WaterPath, NewPath = Path.parent_path() / (Path.stem().string() + Suffix);
+				if (!bElsewhere) // else the level's own still fits
+				{
+					std::error_code Code;
+					KeptMaps.insert(NewPath);
+					if (OldPath.lexically_normal() != NewPath.lexically_normal())
+					{
+						if (!std::filesystem::exists(OldPath, Code))
+						{
+							// It is being baked right now, or was lost: nothing to move, and no reason not to save the rest
+							Log::Warning("The baked water %s of %s isn't there", WaterPath.c_str(), GetName(Thing.Json).c_str());
+							continue;
+						}
+						WaterMaps.emplace_back(OldPath, NewPath);
+					}
+					const std::string Type = Thing.Json[Field].get<std::string>().substr(0, 39);
+					Thing.Json[Field] = Type + NewPath.lexically_relative(DataPath).generic_string();
+				}
+			}
+
 			if (Thing.Parent == 0)
 				MoveThing(Thing.Json, -CornerX, 0.0, -CornerZ);
 			auto& File = Files.try_emplace(Path, Header).first->second;
@@ -555,6 +585,14 @@ namespace Columbus::Editor
 		{
 			if (!bDryRun && !SaveFoliageHeightmapToFile(*Map, Path.string().c_str()))
 				return Fail("Couldn't write " + Path.string());
+		}
+		for (const auto& [From, To] : WaterMaps)
+		{
+			std::error_code Code;
+			if (!bDryRun)
+				std::filesystem::create_directories(To.parent_path(), Code);
+			if (!bDryRun && !std::filesystem::copy_file(From, To, std::filesystem::copy_options::overwrite_existing, Code))
+				return Fail("Couldn't write " + To.string());
 		}
 
 		if (bElsewhere)
@@ -588,7 +626,7 @@ namespace Columbus::Editor
 			std::vector<std::filesystem::path> Stale;
 			for (const auto& Entry : std::filesystem::directory_iterator(Folder / Layer.Name, Code))
 			{
-				if (Owners.contains({ Folder / Layer.Name, GetFoliageMapOwner(Entry.path()) }) && !KeptMaps.contains(Entry.path()))
+				if (Owners.contains({ Folder / Layer.Name, GetMapOwner(Entry.path()) }) && !KeptMaps.contains(Entry.path()))
 					Stale.push_back(Entry.path());
 			}
 			for (const std::filesystem::path& Path : Stale)
@@ -609,7 +647,7 @@ namespace Columbus::Editor
 	{
 		if (!Input.is_array())
 			return Fail("Expected a list of things");
-		if (!std::all_of(Options.Source.begin(), Options.Source.end(), [](unsigned char C) { return std::isalnum(C) || C == '_' || C == '-'; }) || Options.Source.find("_Foliage_") != std::string::npos)
+		if (!std::all_of(Options.Source.begin(), Options.Source.end(), [](unsigned char C) { return std::isalnum(C) || C == '_' || C == '-'; }) || Options.Source.find("_Foliage_") != std::string::npos || Options.Source.find("_Water_") != std::string::npos)
 			return Fail("A source is a name of letters, digits, _ and -: " + Options.Source);
 		const int WantedLayer = Options.Layer.empty() ? 0 : FindLayer(Options.Layer);
 		if (WantedLayer < 0)
