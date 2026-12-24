@@ -190,7 +190,7 @@ bool IsTransmissivePixel(uint2 Pixel)
 	}
 
 	const int MaterialId = GPUScene::LoadVisBufferMaterialId(Id);
-	return MaterialId >= 0 && (GPUScene::GPUSceneMaterials[MaterialId].Flags & GPUMATERIAL_FLAG_TRANSMISSION) != 0;
+	return MaterialId >= 0 && (GPUScene::GPUSceneMaterials[MaterialId].Flags() & GPUMATERIAL_FLAG_TRANSMISSION) != 0;
 }
 
 ShadowPixel LoadShadowPixel(uint2 Pixel, uint2 RenderSize)

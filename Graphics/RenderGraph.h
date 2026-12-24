@@ -26,6 +26,7 @@ DECLARE_CPU_PROFILING_COUNTER(Counter_RenderGraphBuild);
 DECLARE_CPU_PROFILING_COUNTER(Counter_RenderGraphExecute);
 
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_RenderGraphTextures);
+DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_RenderGraphHistories);
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_RenderGraphBuffers);
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_RenderGraphCPU);
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_RenderGraphAllocatorWaste);
@@ -540,11 +541,26 @@ namespace Columbus
 		std::span<RenderGraphBuffer>  Buffers;
 	};
 
+	// What an HRenderGraphHistory stands for
+	struct RenderGraphHistoryState
+	{
+		SPtr<DeviceVulkan> Device;
+		SPtr<Texture2>     Texture;
+		std::string        DebugName;
+
+		RenderGraph* Graph        = nullptr; // the one that swaps and destroys it: its framebuffers may refer to the texture
+		int          UnusedFrames = 0;       // of that graph
+
+		void SetTexture(SPtr<Texture2> New);
+		void Destroy();
+		~RenderGraphHistoryState() { Destroy(); }
+	};
+
 	struct RenderGraphTextureExtraction
 	{
 		RenderGraphTextureRef Src;
 		int Version;
-		Texture2** Dst;
+		SPtr<RenderGraphHistoryState> Dst;
 	};
 
 	// for internal use
@@ -628,14 +644,16 @@ namespace Columbus
 		void PushMarker(const char* Marker, EProfileColour Colour);
 		void PopMarker();
 
-		// copies Src graph texture into Dst after execution
-		// creates a new texture if doesn't exist
-		void ExtractTexture(RenderGraphTextureRef Src, Texture2** Dst);
+		// After execution Dst is Src's texture, and the one it was goes back to the pool: nothing is
+		// copied. Passes of this frame still read the old one. Not when Src is written after this call.
+		// Copies only what the graph can't give away: external textures, those extracted twice, and
+		// into histories of another graph.
+		void ExtractTexture(RenderGraphTextureRef Src, HRenderGraphHistory& Dst);
 
-		// Creates a new *Dst if texture is invalid
+		// Creates a new texture for Dst if it has none, or one of another description
 		// if invalidated, memsets texture to all zeroes before executing the render graph
 		// returns true on invalidation
-		bool CreateHistoryTexture(Texture2** Dst, const TextureDesc2& Desc, const char* DebugName);
+		bool CreateHistoryTexture(HRenderGraphHistory& Dst, const TextureDesc2& Desc, const char* DebugName);
 
 		void Clear();
 		RenderGraphExecuteResults Execute(const RenderGraphExecuteParameters& Parameters);
@@ -651,13 +669,15 @@ namespace Columbus
 		void AllocateTexture(RenderGraphTexture& Texture);
 		void ResolveTextureDependency(RenderPassTextureDependency& Dependency);
 		void BuildTextureBarriers();
+		RenderGraphHistoryState& UseHistory(HRenderGraphHistory& History);
+		void Extract(const RenderGraphTextureExtraction& Extraction, CommandBufferVulkan* CommandBuffer);
+		void DestroyUnusedHistories();
 		TextureView* ResolveTextureView(RenderGraphTextureViewRef View, TextureBindingFlags Aspect = TextureBindingFlags::AspectColour);
 		void AllocateBuffer(RenderGraphBuffer& Buffer);
 
 		VkRenderPass GetOrCreateVulkanRenderPass(RenderGraphPassParametersRHI& AttachmentParams);
 		VkFramebuffer GetOrCreateVulkanFramebuffer(RenderGraphPassParametersRHI& AttachmentParams, VkRenderPass RenderPassVulkan);
 
-		void InvalidateVulkanRenderPasses(Texture2* TextureBeingDeleted);
 		void InvalidateVulkanFramebuffers(Texture2* TextureBeingDeleted);
 
 	public:
@@ -672,6 +692,7 @@ namespace Columbus
 		std::queue<RenderGraphMarker> MarkersStack;
 		EProfileColour CurrentColour = EProfileColour::Frame; // of the passes being added
 		std::vector<RenderGraphHistoryInvalidation> TextureInvalidations;
+		std::vector<SPtr<RenderGraphHistoryState>> Histories; // those with this graph
 
 		std::vector<std::pair<RenderGraphPassParametersRHI, VkRenderPass>> VulkanRenderPasses;
 		std::vector<std::pair<RenderGraphPassParametersRHI, VkFramebuffer>> VulkanFramebuffers;

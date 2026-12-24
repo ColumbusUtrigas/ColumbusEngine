@@ -25,6 +25,7 @@ IMPLEMENT_CPU_PROFILING_COUNTER("RG Build", "RenderGraph", Counter_RenderGraphBu
 IMPLEMENT_CPU_PROFILING_COUNTER("RG Execute", "RenderGraph", Counter_RenderGraphExecute);
 
 IMPLEMENT_MEMORY_PROFILING_COUNTER("RG Textures", "RenderGraphMemory", MemoryCounter_RenderGraphTextures);
+IMPLEMENT_MEMORY_PROFILING_COUNTER("RG Histories", "RenderGraphMemory", MemoryCounter_RenderGraphHistories);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("RG Buffers", "RenderGraphMemory", MemoryCounter_RenderGraphBuffers);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("RG CPU Side", "RenderGraphMemory", MemoryCounter_RenderGraphCPU);
 IMPLEMENT_MEMORY_PROFILING_COUNTER("RG Allocator Waste", "RenderGraphMemory", MemoryCounter_RenderGraphAllocatorWaste);
@@ -298,6 +299,13 @@ namespace Columbus
 			vkDestroyRenderPass(Device->_Device, ParamsRenderPassPair.second, nullptr);
 		}
 		VulkanRenderPasses.clear();
+
+		// The histories stay with their owners, for the next graph that uses them
+		for (auto& History : Histories)
+		{
+			History->Graph = nullptr;
+		}
+		Histories.clear();
 
 		for (auto& DescPool : TextureResourcePool)
 		{
@@ -714,31 +722,157 @@ namespace Columbus
 		});
 	}
 
-	void RenderGraph::ExtractTexture(RenderGraphTextureRef Src, Texture2** Dst)
+	////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+	// Histories
+
+	void RenderGraphHistoryState::SetTexture(SPtr<Texture2> New)
 	{
-		Extractions.push_back(RenderGraphTextureExtraction{ .Src = Src, .Version = Textures[Src].Version, .Dst = Dst });
+		Destroy();
+		Texture = std::move(New);
+		Device->SetDebugName(Texture.get(), DebugName.c_str());
+		AddProfilingMemory(MemoryCounter_RenderGraphHistories, Texture->GetSize());
 	}
 
-	bool RenderGraph::CreateHistoryTexture(Texture2** Dst, const TextureDesc2& Desc, const char* DebugName)
+	void RenderGraphHistoryState::Destroy()
 	{
-		if (*Dst == nullptr || (*Dst)->GetDesc() != Desc)
+		if (Texture != nullptr)
 		{
-			TextureDesc2 DescCreate = Desc;
-			DescCreate.Usage = DescCreate.Usage | TextureUsage::Sampled;
+			RemoveProfilingMemory(MemoryCounter_RenderGraphHistories, Texture->GetSize());
+			Device->DestroyTextureDeferred(std::move(Texture));
+			Texture = nullptr;
+		}
+	}
 
-			// destroy the old one when safe
-			if (*Dst != nullptr)
+	Texture2* HRenderGraphHistory::Get() const
+	{
+		return State != nullptr ? State->Texture.get() : nullptr;
+	}
+
+	RenderGraphHistoryState& RenderGraph::UseHistory(HRenderGraphHistory& History)
+	{
+		if (History.State == nullptr)
+		{
+			History.State = std::make_shared<RenderGraphHistoryState>();
+			History.State->Device = Device;
+		}
+
+		RenderGraphHistoryState& State = *History.State;
+		if (State.Graph == nullptr)
+		{
+			State.Graph = this;
+			Histories.push_back(History.State);
+		}
+		State.UnusedFrames = 0;
+		return State;
+	}
+
+	void RenderGraph::DestroyUnusedHistories()
+	{
+		std::erase_if(Histories, [this](const SPtr<RenderGraphHistoryState>& History)
+		{
+			const bool Owned = History.use_count() > 1;
+			if (Owned && ++History->UnusedFrames <= MaxFramesInFlight)
 			{
-				Device->DestroyTextureDeferred(*Dst);
+				return false;
 			}
 
-			*Dst = Device->CreateTexture(DescCreate);
-			Device->SetDebugName(*Dst, DebugName);
-			TextureInvalidations.push_back(RenderGraphHistoryInvalidation{ .Dst = *Dst });
+			if (History->Texture != nullptr)
+			{
+				Log::Message("RenderGraph history deleted: %s", History->DebugName.c_str());
+				InvalidateVulkanFramebuffers(History->Texture.get());
+				History->Destroy();
+			}
+			History->Graph = nullptr;
+			return true;
+		});
+	}
+
+	void RenderGraph::ExtractTexture(RenderGraphTextureRef Src, HRenderGraphHistory& Dst)
+	{
+		RenderGraphHistoryState& State = UseHistory(Dst);
+		if (State.DebugName.empty())
+		{
+			State.DebugName = Textures[Src].DebugName + " History";
+		}
+		Extractions.push_back(RenderGraphTextureExtraction{ .Src = Src, .Version = Textures[Src].Version, .Dst = Dst.State });
+	}
+
+	bool RenderGraph::CreateHistoryTexture(HRenderGraphHistory& Dst, const TextureDesc2& Desc, const char* DebugName)
+	{
+		RenderGraphHistoryState& State = UseHistory(Dst);
+		if (State.Texture == nullptr || State.Texture->GetDesc() != Desc)
+		{
+			if (State.Texture != nullptr)
+			{
+				State.Graph->InvalidateVulkanFramebuffers(State.Texture.get());
+			}
+
+			TextureDesc2 DescCreate = Desc;
+			DescCreate.Usage = DescCreate.Usage | TextureUsage::Sampled;
+			State.DebugName = DebugName;
+			State.SetTexture(SPtr<Texture2>(Device->CreateTexture(DescCreate)));
+			TextureInvalidations.push_back(RenderGraphHistoryInvalidation{ .Dst = State.Texture.get() });
 			return true;
 		}
 
 		return false;
+	}
+
+	void RenderGraph::Extract(const RenderGraphTextureExtraction& Extraction, CommandBufferVulkan* CommandBuffer)
+	{
+		RenderGraphTexture& Source = Textures[Extraction.Src];
+		RenderGraphHistoryState& History = *Extraction.Dst;
+		if (Extraction.Version != Source.CurrentVersion)
+		{
+			return;
+		}
+
+		const bool Fits = History.Texture != nullptr && History.Texture->GetDesc() == Source.Texture->GetDesc();
+		const auto Pool = TextureResourcePool.find(Source.Desc);
+
+		if (History.Graph == this && Pool != TextureResourcePool.end())
+		{
+			// Not there when it is external or a history already has it
+			const auto Pooled = std::find_if(Pool->second.begin(), Pool->second.end(), [&Source](const RenderGraphPooledTexture& Texture) { return Texture.Texture == Source.Texture; });
+			if (Pooled != Pool->second.end())
+			{
+				if (Fits)
+				{
+					// The graph waits for all earlier work before it writes a pooled texture again
+					std::swap(Pooled->Texture, History.Texture);
+					Device->SetDebugName(History.Texture.get(), History.DebugName.c_str());
+				}
+				else
+				{
+					if (History.Texture != nullptr)
+					{
+						InvalidateVulkanFramebuffers(History.Texture.get());
+					}
+					RemoveProfilingMemory(MemoryCounter_RenderGraphTextures, Source.Texture->GetSize());
+					Pool->second.erase(Pooled);
+					History.SetTexture(Source.Texture);
+				}
+				return;
+			}
+		}
+
+		if (!Fits)
+		{
+			if (History.Texture != nullptr)
+			{
+				History.Graph->InvalidateVulkanFramebuffers(History.Texture.get());
+			}
+			History.SetTexture(SPtr<Texture2>(Device->CreateTexture(Source.Desc)));
+		}
+
+		const VkImageLayout SourceLayout = static_cast<TextureVulkan*>(Source.Texture.get())->GetLayout();
+		CommandBuffer->BeginDebugMarker(Source.DebugName.c_str());
+		CommandBuffer->TransitionImageLayout(Source.Texture.get(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		CommandBuffer->TransitionImageLayout(History.Texture.get(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		CommandBuffer->CopyImage(Source.Texture.get(), History.Texture.get(), {}, {}, iVector3((int)Source.Desc.Width, (int)Source.Desc.Height, (int)Source.Desc.Depth));
+		CommandBuffer->TransitionImageLayout(Source.Texture.get(), SourceLayout);
+		CommandBuffer->TransitionImageLayout(History.Texture.get(), VK_IMAGE_LAYOUT_GENERAL);
+		CommandBuffer->EndDebugMarker();
 	}
 
 	void RenderGraph::Clear()
@@ -753,6 +887,7 @@ namespace Columbus
 		Extractions.clear();
 		TextureInvalidations.clear();
 		RenderData.ClearDescriptorData();
+		DestroyUnusedHistories();
 
 		// update resources usage flags, destroy previously unused resources
 		for (auto& DescPool : TextureResourcePool)
@@ -771,9 +906,7 @@ namespace Columbus
 					Log::Message("RenderGraph texture deleted: %ix%ix%i", Texture->GetDesc().Width, Texture->GetDesc().Height, Texture->GetDesc().Depth);
 					RemoveProfilingMemory(MemoryCounter_RenderGraphTextures, Texture->GetSize());
 
-					// invalidate related framebuffers and render passes
 					InvalidateVulkanFramebuffers(Texture);
-					InvalidateVulkanRenderPasses(Texture);
 
 					Device->DestroyTexture(Texture);
 
@@ -1493,37 +1626,9 @@ namespace Columbus
 
 		// extractions
 		CommandBuffer->BeginDebugMarker("Extract");
-		for (RenderGraphTextureExtraction& Extraction : Extractions)
+		for (const RenderGraphTextureExtraction& Extraction : Extractions)
 		{
-			if (Extraction.Version == Textures[Extraction.Src].CurrentVersion)
-			{
-				CommandBuffer->BeginDebugMarker(Textures[Extraction.Src].DebugName.c_str());
-
-				if (*Extraction.Dst == nullptr || (*Extraction.Dst != nullptr && (*Extraction.Dst)->GetDesc() != Textures[Extraction.Src].Desc))
-				{
-					// TODO: move to allocation phase?
-					// TODO: resize invalidation
-					if (*Extraction.Dst != nullptr)
-					{
-						Device->DestroyTextureDeferred(*Extraction.Dst);
-					}
-					*Extraction.Dst = Device->CreateTexture(Textures[Extraction.Src].Desc);
-				}
-
-				iVector3 Size = { (int)Textures[Extraction.Src].Desc.Width, (int)Textures[Extraction.Src].Desc.Height, (int)Textures[Extraction.Src].Desc.Depth };
-
-				auto SrcLayout = static_cast<TextureVulkan*>(Textures[Extraction.Src].Texture.get())->GetLayout();
-				auto DstLayout = static_cast<TextureVulkan*>(*Extraction.Dst)->GetLayout();
-
-				// TODO: layout management
-				CommandBuffer->TransitionImageLayout(Textures[Extraction.Src].Texture.get(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-				CommandBuffer->TransitionImageLayout(*Extraction.Dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-				CommandBuffer->CopyImage(Textures[Extraction.Src].Texture.get(), *Extraction.Dst, {}, {}, Size);
-				CommandBuffer->TransitionImageLayout(Textures[Extraction.Src].Texture.get(), SrcLayout);
-				//CommandBuffer->TransitionImageLayout(*Extraction.Dst, DstLayout);
-				CommandBuffer->TransitionImageLayout(*Extraction.Dst, VK_IMAGE_LAYOUT_GENERAL);
-				CommandBuffer->EndDebugMarker();
-			}
+			Extract(Extraction, CommandBuffer);
 		}
 		CommandBuffer->EndDebugMarker();
 
@@ -1618,10 +1723,12 @@ namespace Columbus
 
 		Log::Message("Call: CreateRenderPass");
 
+		// Only the descriptions matter: the pass outlives the views it was first asked for
 		std::pair<RenderGraphPassParametersRHI, VkRenderPass> NewPair = {
 			AttachmentParams,
 			Device->CreateRenderPass(std::span<AttachmentDesc>(AttachmentParams.AttachmentDescs, AttachmentParams.NumUsedAttachments))
 		};
+		std::fill(std::begin(NewPair.first.AttachmentViews), std::end(NewPair.first.AttachmentViews), nullptr);
 
 		VulkanRenderPasses.push_back(NewPair);
 		return NewPair.second;
@@ -1668,34 +1775,6 @@ namespace Columbus
 
 				Device->DestroyFramebufferDeferred(ParamsFramebufferPair.second);
 				VulkanFramebuffers.erase(VulkanFramebuffers.begin() + i);
-				i--;
-			}
-		}
-	}
-
-	void RenderGraph::InvalidateVulkanRenderPasses(Texture2* TextureBeingDeleted)
-	{
-		for (int i = 0; i < (int)VulkanRenderPasses.size(); i++)
-		{
-			const auto& ParamsRenderPassPair = VulkanRenderPasses[i];
-
-			bool Found = false;
-
-
-			for (int j = 0; j < (int)ParamsRenderPassPair.first.NumUsedAttachments; j++)
-			{
-				if (ParamsRenderPassPair.first.AttachmentViews[j]->GetTexture() == TextureBeingDeleted)
-				{
-					Found = true;
-				}
-			}
-
-			if (Found)
-			{
-				Log::Message("Invalidation: DestroyRenderPass");
-
-				Device->DestroyRenderPassDeferred(ParamsRenderPassPair.second);
-				VulkanRenderPasses.erase(VulkanRenderPasses.begin() + i);
 				i--;
 			}
 		}

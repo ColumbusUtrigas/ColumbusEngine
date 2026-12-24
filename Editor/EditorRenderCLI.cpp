@@ -632,7 +632,7 @@ namespace
 			{"--dump-buffer", { {"type", "BufferName=path"}, {"repeatable", true} }},
 			{"--size", { {"type", "WIDTHxHEIGHT"}, {"default", "1280x720"} }},
 			{"--position", { {"type", "X,Y,Z"}, {"default", "5,1,0"} }},
-			{"--frame-events", {{"type", "path"}, {"description", "JSON array of frame, camera pose, guid transform, spawn_level/delete, emissive, pose (clip, time, joints), reload_level, load_level_async or cvars events"}}},
+			{"--frame-events", {{"type", "path"}, {"description", "JSON array of frame, camera pose, guid transform, spawn_level/delete, emissive, pose (clip, time, joints), reload_level, load_level_async, cvars or settings (as --set, from then on) events"}}},
 			{"--camera-step", { {"type", "X,Y,Z per measured frame"}, {"default", "0,0,0"} }},
 			{"--rotation", { {"type", "X,Y,Z degrees"}, {"default", "0,0,0"} }},
 			{"--look-at", { {"type", "X,Y,Z"}, {"exclusive_with", "--rotation"} }},
@@ -732,6 +732,7 @@ namespace
 
 		bool bCVars = false;
 		std::vector<std::string> CVars;
+		std::vector<std::string> Settings; // as --set, from this frame on
 
 		std::optional<std::string> ReloadLevel;
 		std::optional<std::string> LoadLevelAsync; // replaces the level once it is loaded
@@ -824,6 +825,15 @@ namespace
 				E.bCVars = true;
 			}
 
+			if (const auto It = Event.find("settings"); It != Event.end())
+			{
+				if (!It->is_array() || It->empty() || !std::all_of(It->begin(), It->end(), [](const Json& Setting) { return Setting.is_string(); }))
+				{
+					return CLI::Invalid("Frame event settings must be an array of Field.Path=Value strings.");
+				}
+				E.Settings = It->get<std::vector<std::string>>();
+			}
+
 			if (const auto It = Event.find("reload_level"); It != Event.end())
 			{
 				if (!It->is_string())
@@ -843,7 +853,7 @@ namespace
 			}
 
 			// Everything else edits a thing, named by guid.
-			if (!E.bCamera && !E.bCVars && !E.ReloadLevel && !E.LoadLevelAsync)
+			if (!E.bCamera && !E.bCVars && E.Settings.empty() && !E.ReloadLevel && !E.LoadLevelAsync)
 			{
 				const auto Guid = Event.find("guid");
 				if (Guid == Event.end() || !Guid->is_number_unsigned())
@@ -1099,9 +1109,9 @@ namespace
 				continue;
 			}
 
-			if (Event.bCamera)
+			if (Event.bCamera || !Event.Settings.empty())
 			{
-				continue;
+				continue; // applied with the camera and --set
 			}
 
 			if (Event.bCVars)
@@ -2008,7 +2018,12 @@ namespace
 
 				ApplyCameraFrameEvents(Camera, Events, Frame - O.Warmup);
 				World.MainView.CameraCur = Camera;
-				World.UpdateViewEffects(); CLI_CHECK(ApplySettings(World.MainView, O.Settings)); CLI_CHECK(ValidateSettings(World.MainView));
+				World.UpdateViewEffects(); CLI_CHECK(ApplySettings(World.MainView, O.Settings));
+				for (const HFrameEvent& Event : Events)
+				{
+					if (Event.Frame <= Frame - O.Warmup) CLI_CHECK(ApplySettings(World.MainView, Event.Settings));
+				}
+				CLI_CHECK(ValidateSettings(World.MainView));
 				World.MainView.UI = nullptr; World.SceneGPU->Sky = World.MainView.EffectsSettings.Sky; World.SceneGPU->VolumetricFog = World.MainView.EffectsSettings.VolumetricFog;
 				CLI_CHECK(ApplyFrameEvents(World, Events, Frame - O.Warmup, SpawnedThings, LoadingLevel));
 

@@ -91,13 +91,13 @@ struct GPUSceneStruct
 // Matches GPUFoliagePrototypeCompact in GPUScene.h
 struct GPUFoliagePrototype
 {
-	uint64_t Geometry;
+	uint Geometry; // bytes into the geometry pool
 	int  MaterialId;
 	uint InstanceCapacity; // slots per draw
 	uint FirstDraw;        // its instanced draws in the cluster draw arguments: one per LOD and cluster...
 	uint FirstSlot;        // ...and their slots
 };
-#define FOLIAGE_PROTOTYPE_STRIDE 24
+#define FOLIAGE_PROTOTYPE_STRIDE 20
 
 struct GPULight
 {
@@ -162,75 +162,133 @@ float3x3 AreaLightBasis(GPULight Light)
 #define GPUSCENE_MESH_FLAG_DEFORMED       2u // skinned or morphed this frame: its header, vertices and clusters are its own, see GPUMeshDeform
 #define GPUSCENE_MESH_FLAG_CAST_SHADOWS   4u
 #define GPUSCENE_MESH_FLAG_SHADOW_ONLY    8u // not in the main view
-#define GPUSCENE_MESH_OCEAN_SLOT_SHIFT    16u // 3 bits: OCEAN_SLOT in Water.hlsli
+#define GPUSCENE_MESH_OCEAN_SLOT_SHIFT    4u // 3 bits: OCEAN_SLOT in Water.hlsli
+#define GPUSCENE_MESH_FLAG_MOVED          128u // since last frame, see GPUScene::LoadPreviousTransform
 #define GPUSCENE_MESH_DECAL_LAYERS_SHIFT  8u // 8 bits: HDecalLayers received
 
+// Of the 16 bit ids in records, 0xFFFF is none
+int UnpackId(uint Value)
+{
+	Value &= 0xFFFF;
+	return Value == 0xFFFF ? -1 : (int)Value;
+}
+
+float UnpackByte(uint Value, uint Index)
+{
+	return float((Value >> (Index * 8)) & 0xFF) / 255.0;
+}
+
+float3 UnpackBytes3(uint Value)
+{
+	return float3(Value & 0xFF, (Value >> 8) & 0xFF, (Value >> 16) & 0xFF) / 255.0;
+}
+
+// PackSharedExponent in GPUResources.cpp
+float3 UnpackSharedExponent(uint Value)
+{
+	return float3(Value & 511, (Value >> 9) & 511, (Value >> 18) & 511) * exp2(float(Value >> 27) - 24.0);
+}
+
+// 64 bytes, GPUSceneMeshCompact in GPUScene.h. What is packed is unpacked where it is used, so that shaders carry
+// little of it. Normals: MeshNormalMatrix. Last frame's transform: GPUScene::LoadPreviousTransform
 struct GPUSceneMeshCompact
 {
-	float4x4 Transform; // 64
-	float4x4 PrevTransform; // 128
-    float4x4 NormalMatrix; // 192
+	float3x4 Transform;
+	uint     Geometry; // bytes into the geometry pool, GPUScene::GetMeshGeometry; 0 without
+	uint     MaterialAndFlags;
+	uint2    Placement;
 
-	uint64_t Geometry; // 192, MeshGeometry (MeshClusters.hlsli): streams, LODs, clusters; 0 without
-	int MaterialId;    // 200
-	int LightmapId;    // 204
+	int  MaterialId() { return UnpackId(MaterialAndFlags); }
+	uint Flags()      { return MaterialAndFlags >> 16; } // GPUSCENE_MESH_FLAG_*
 
-	uint Flags;             // 208, GPUSCENE_MESH_FLAG_*
-	uint LightmapAtlasSize; // 212, 0 without a lightmap
-	float WaterFlow;        // m/s along U, see AWater
-	uint WaterExtent;       // 220, halves: kilometres open to the wind, metres deep, see AWater
-	float4 LightmapScaleOffset; // 224, atlas UV = UV2 * xy + zw. Of water: WaterMapAddress in Water.hlsli
+	// Its square of a lightmap atlas, PackLightmapPlacement in GPUScene.cpp
+	int    LightmapTexture()     { return UnpackId(Placement.x); }      // bindless, -1 while it isn't baked
+	uint   LightmapAtlasSize()   { return ((Placement.x >> 16) & 0x7FF) * 4; } // 0 without a lightmap
+	float4 LightmapScaleOffset() // atlas UV = UV2 * xy + zw
+	{
+		const uint Size = (Placement.x >> 27) | ((Placement.y >> 24) << 5);
+		return float4(Size, Size, Placement.y & 0xFFF, (Placement.y >> 12) & 0xFFF) / max(LightmapAtlasSize(), 1u);
+	}
+
+	uint Water() { return Placement.y; } // only of water: GPUScene::GPUSceneWaters
 };
 
+// Turns normals and tangents of the mesh to the world, to be normalised: the cofactors, which are the inverse transpose
+// times the determinant. Its sign keeps the normals of mirrored meshes outside
+float3x3 MeshNormalMatrix(float3x4 Transform)
+{
+	const float3 X = Transform[0].xyz, Y = Transform[1].xyz, Z = Transform[2].xyz;
+	const float3 YZ = cross(Y, Z);
+	return float3x3(YZ, cross(Z, X), cross(X, Y)) * (dot(X, YZ) < 0 ? -1.0 : 1.0);
+}
+
+struct GPUWater // GPUWaterCompact in GPUScene.h, see AWater
+{
+	uint64_t Map;    // WaterMapHeader (Water.hlsli), 0 without
+	float    Flow;   // m/s along U
+	uint     Extent; // halves: kilometres open to the wind, metres deep
+};
+
+#define GPUMATERIAL_FLAG_TWO_SIDED      1
+#define GPUMATERIAL_FLAG_TRANSMISSION   2
+#define GPUMATERIAL_FLAG_LAYERS         4 // coat, thin film or anisotropy: shading tier 1
+#define GPUMATERIAL_FLAG_GLINTS_RETRO   8 // glints or retroreflection: shading tier 2
+
+// 64 bytes, GPUMaterialCompact in Material.h, unpacked where it is used
 struct GPUSceneMaterialCompact
 {
-	float4 AlbedoFactor;   // 16
-	float4 EmissiveFactor; // 32
+	uint2 PackedAlbedo;   // halves
+	uint  PackedEmissive;
+	uint  AlbedoNormalIds;
+	uint  OrmEmissiveIds; // 20
+	uint  Surface;        // bytes: roughness, metallic, alpha cutoff, occlusion strength
+	uint  ModeAndDecal;   // mode in 3 bits, flags in 5, bytes: decal strengths of occlusion, emissive, layers
+	uint  DecalStrengths; // 32, bytes: albedo, normal, roughness, metallic
+	uint4 Layers0;        // the layers, only there with GPUMATERIAL_FLAG_LAYERS, _TRANSMISSION or _GLINTS_RETRO...
+	uint4 Layers1;        // ...or water, see LoadWaterMaterial in Water.hlsli
 
-	// textures
-	int AlbedoId;
-	int NormalId;
-	int OrmId;
-	int EmissiveId;  // 48
+	float4 AlbedoFactor()   { return f16tof32(uint4(PackedAlbedo.x & 0xFFFF, PackedAlbedo.x >> 16, PackedAlbedo.y & 0xFFFF, PackedAlbedo.y >> 16)); }
+	float  AlphaFactor()    { return f16tof32(PackedAlbedo.y >> 16); }
+	float3 EmissiveFactor() { return UnpackSharedExponent(PackedEmissive); }
+	bool   IsEmissive()     { return (PackedEmissive & 0x7FFFFFF) != 0; }
 
-	float Roughness; // 52
-	float Metallic;  // 56
+	int AlbedoId()   { return UnpackId(AlbedoNormalIds); }
+	int NormalId()   { return UnpackId(AlbedoNormalIds >> 16); }
+	int OrmId()      { return UnpackId(OrmEmissiveIds); }
+	int EmissiveId() { return UnpackId(OrmEmissiveIds >> 16); }
 
-	int Flags;
-	int ShadingMode; // 64
-    float AlphaCutoff; // 68
+	float Roughness()         { return UnpackByte(Surface, 0); }
+	float Metallic()          { return UnpackByte(Surface, 1); }
+	float AlphaCutoff()       { return max(float((Surface >> 16) & 0xFF) - 0.5, 0.0) / 255.0; } // between two steps of an 8 bit alpha
+	float OcclusionStrength() { return UnpackByte(Surface, 3); }
 
-    // layers, 0 when absent, see Material in Material.h
-    float CoatWeight;        // 72
-    float CoatRoughness;     // 76
-    float Retroreflectivity; // 80
+	int ShadingMode() { return ModeAndDecal & 7; }
+	int Flags()       { return (ModeAndDecal >> 3) & 31; } // GPUMATERIAL_FLAG_*
 
-    float3 CoatColour;
-    float  OcclusionStrength; // 96
-    float3 TransmissionColour;
-    float  Transmission;      // 112
-    float  Anisotropy;
-    float  AnisotropyRotation; // radians
-    float  ThinFilmWeight;
-    float  ThinFilmIOR;        // 128
-    float  ThinFilmThicknessMin;
-    float  ThinFilmThicknessMax;
-    float  GlintWeight;
-    float  GlintDensity;       // 144
-    float  GlintRoughness;
-    int    AnisotropyId;
-    int    TransmissionColourId;
-    int    ThinFilmId;         // 160
-    int    CoatNormalId;
-    uint   DecalStrengths0;    // MaterialDecalSettings as bytes: albedo, normal, roughness, metallic
-    uint   DecalStrengths1;    // occlusion, emissive, layers
-    int    _Pad0;              // 176
+	// With GPUMATERIAL_FLAG_LAYERS
+	float  CoatWeight()           { return UnpackByte(Layers0.x, 3); }
+	float3 CoatColour()           { const float3 Root = UnpackBytes3(Layers0.x); return Root * Root; }
+	float  CoatRoughness()        { const float  Root = UnpackByte(Layers0.z, 0); return Root * Root; }
+	float  Anisotropy()           { return UnpackByte(Layers0.z, 2); }
+	float  AnisotropyRotation()   { return float(Layers0.z >> 24) * (6.28318531 / 256.0); } // radians
+	float  ThinFilmWeight()       { return UnpackByte(Layers1.x, 0); }
+	float  ThinFilmIOR()          { return 1.0 + float((Layers1.x >> 8) & 0xFF) * 0.01; }
+	float  ThinFilmThicknessMin() { return f16tof32(Layers0.w & 0xFFFF); } // nm
+	float  ThinFilmThicknessMax() { return f16tof32(Layers0.w >> 16); }
+	int    CoatNormalId()         { return UnpackId(Layers1.z); }
+	int    AnisotropyId()         { return UnpackId(Layers1.z >> 16); }
+	int    ThinFilmId()           { return UnpackId(Layers1.w >> 16); }
+	// With GPUMATERIAL_FLAG_TRANSMISSION
+	float  Transmission()         { return UnpackByte(Layers0.y, 3); }
+	float3 TransmissionColour()   { const float3 Root = UnpackBytes3(Layers0.y); return Root * Root; }
+	int    TransmissionColourId() { return UnpackId(Layers1.w); }
+	// With GPUMATERIAL_FLAG_GLINTS_RETRO
+	float  Retroreflectivity()    { return UnpackByte(Layers0.z, 1); }
+	float  GlintWeight()          { const float Root = UnpackByte(Layers1.x, 2); return Root * Root; }
+	float  GlintRoughness()       { const float Root = UnpackByte(Layers1.x, 3); return Root * Root; }
+	float  GlintDensity()         { return f16tof32(Layers1.y & 0xFFFF); }
 };
 
-#define GPUMATERIAL_FLAG_TWO_SIDED      2
-#define GPUMATERIAL_FLAG_TRANSMISSION   8
-#define GPUMATERIAL_FLAG_LAYERS         16 // coat, thin film or anisotropy: shading tier 1
-#define GPUMATERIAL_FLAG_GLINTS_RETRO   32 // glints or retroreflection: shading tier 2
 #define MATERIAL_SHADING_OPAQUE 0
 #define MATERIAL_SHADING_TRANSPARENT 1
 #define MATERIAL_SHADING_REFRACTIVE 2
@@ -298,6 +356,8 @@ namespace GPUScene
 	[[vk::binding(3, GPUSCENE_SCENE_SET)]] StructuredBuffer<GPUSceneMaterialCompact> GPUSceneMaterials;
 	// Texture streaming feedback (Graphics/StreamingSystem.h): a uint per bindless slot
 	[[vk::binding(4, GPUSCENE_SCENE_SET)]] RWByteAddressBuffer                       GPUSceneTextureFeedback;
+	[[vk::binding(5, GPUSCENE_SCENE_SET)]] StructuredBuffer<float3x4>                GPUScenePreviousTransforms; // as GPUSceneMeshes, see LoadPreviousTransform
+	[[vk::binding(6, GPUSCENE_SCENE_SET)]] StructuredBuffer<GPUWater>                GPUSceneWaters;
 
 	// The texture's info byte (GPUTEXTURE_INFO_*), 0 for no texture
 	uint GetTextureInfo(int TextureId)
@@ -327,17 +387,36 @@ namespace GPUScene
 	
 	typedef MeshVertex Vertex;
 
+    // The mesh's header, see MeshClusters.hlsli
+    uint64_t GetMeshGeometry(GPUSceneMeshCompact Mesh)
+    {
+        return GPUSceneScene[0].GeometryPool + Mesh.Geometry;
+    }
+
+    // Where the mesh at MeshIndex was last frame. Foliage never moves
+    float3x4 LoadPreviousTransform(uint MeshIndex, GPUSceneMeshCompact Mesh)
+    {
+        [branch] if ((Mesh.Flags() & GPUSCENE_MESH_FLAG_MOVED) != 0)
+            return GPUScenePreviousTransforms[NonUniformResourceIndex(MeshIndex)];
+        return Mesh.Transform;
+    }
+
+    GPUWater LoadWater(GPUSceneMeshCompact Mesh)
+    {
+        return GPUSceneWaters[NonUniformResourceIndex(Mesh.Water())];
+    }
+
     // Mesh triangles, see MeshClusters.hlsli. Of a cluster id (its LOD in the top bits)...
     MeshTriangle LoadClusterTriangle(GPUSceneMeshCompact Mesh, uint ClusterId, uint Triangle)
     {
-        return LoadMeshClusterTriangle(GPUSceneScene[0].GeometryPool, Mesh.Geometry, ClusterId, Triangle);
+        return LoadMeshClusterTriangle(GPUSceneScene[0].GeometryPool, GetMeshGeometry(Mesh), ClusterId, Triangle);
     }
 
     // ...and of the LOD rays trace: Triangle is a hit's PrimitiveIndex()
     MeshTriangle LoadHitTriangle(GPUSceneMeshCompact Mesh, uint Triangle)
     {
-        const uint LOD = LoadMeshGeometry(Mesh.Geometry).RayTracingLOD;
-        return LoadMeshTriangle(GPUSceneScene[0].GeometryPool, Mesh.Geometry, LOD, Triangle);
+        const uint LOD = LoadMeshGeometry(GetMeshGeometry(Mesh)).RayTracingLOD;
+        return LoadMeshTriangle(GPUSceneScene[0].GeometryPool, GetMeshGeometry(Mesh), LOD, Triangle);
     }
 
     Vertex FetchVertex(MeshTriangle Triangle, uint Corner)
@@ -356,8 +435,8 @@ namespace GPUScene
     ClusterVertexSource LoadClusterVertexSource(GPUSceneMeshCompact Mesh, uint ClusterId)
     {
         ClusterVertexSource Result;
-        Result.Geometry = LoadMeshGeometry(Mesh.Geometry);
-        Result.LOD      = LoadMeshLOD(Mesh.Geometry, ClusterId >> MESH_CLUSTER_LOD_SHIFT);
+        Result.Geometry = LoadMeshGeometry(GetMeshGeometry(Mesh));
+        Result.LOD      = LoadMeshLOD(GetMeshGeometry(Mesh), ClusterId >> MESH_CLUSTER_LOD_SHIFT);
         Result.Cluster  = ClusterId & MESH_CLUSTER_INDEX_MASK;
         return Result;
     }
@@ -396,9 +475,9 @@ namespace GPUScene
     GPUFoliagePrototype LoadFoliagePrototype(uint Instance)
     {
         const uint64_t P = GetFoliagePrototype(Instance);
-        const uint4    W = vk::RawBufferLoad<uint4>(P + 8);
+        const uint4    W = vk::RawBufferLoad<uint4>(P + 4);
         GPUFoliagePrototype Result;
-        Result.Geometry         = vk::RawBufferLoad<uint64_t>(P, 8);
+        Result.Geometry         = vk::RawBufferLoad<uint>(P);
         Result.MaterialId       = int(W.x);
         Result.InstanceCapacity = W.y;
         Result.FirstDraw        = W.z;
@@ -424,18 +503,15 @@ namespace GPUScene
         const float S = PositionScale.w;
 
         GPUSceneMeshCompact Mesh = (GPUSceneMeshCompact)0;
-        Mesh.Transform = float4x4(
+        Mesh.Transform = float3x4(
             float4(R[0] * S, PositionScale.x),
             float4(R[1] * S, PositionScale.y),
-            float4(R[2] * S, PositionScale.z),
-            float4(0, 0, 0, 1));
-        Mesh.PrevTransform = Mesh.Transform;
-        Mesh.NormalMatrix  = float4x4(float4(R[0], 0), float4(R[1], 0), float4(R[2], 0), float4(0, 0, 0, 1));
+            float4(R[2] * S, PositionScale.z));
 
-        Mesh.Geometry   = vk::RawBufferLoad<uint64_t>(P, 8);
-        Mesh.MaterialId = vk::RawBufferLoad<int>(P + 8);
-        Mesh.LightmapId = -1;
-        Mesh.Flags = GPUSCENE_MESH_FLAG_MOTION_VALID;
+        const uint2 Prototype = vk::RawBufferLoad<uint2>(P);
+        Mesh.Geometry         = Prototype.x;
+        Mesh.MaterialAndFlags = (Prototype.y & 0xFFFF) | (GPUSCENE_MESH_FLAG_MOTION_VALID << 16);
+        Mesh.Placement        = uint2(0xFFFF, 0); // no lightmap
         return Mesh;
     }
 
@@ -454,9 +530,10 @@ namespace GPUScene
         return LoadVisibleCluster(GPUSceneScene[0].VisibleClusters, (Id - 1u) >> CLUSTER_SLOT_SHIFT);
     }
 
-    GPUSceneMeshCompact LoadVisBufferMesh(uint Id, out MeshTriangle Triangle)
+    GPUSceneMeshCompact LoadVisBufferMesh(uint Id, out uint MeshIndex, out MeshTriangle Triangle)
     {
         const uint2 Record = LoadVisBufferCluster(Id);
+        MeshIndex = Record.x;
         const GPUSceneMeshCompact Mesh = LoadSceneMesh(Record.x);
         Triangle = LoadClusterTriangle(Mesh, Record.y, (Id - 1u) & CLUSTER_TRIANGLE_MASK);
         return Mesh;
@@ -466,8 +543,8 @@ namespace GPUScene
     {
         const uint MeshIndex = LoadVisBufferCluster(Id).x;
         if ((MeshIndex & MESH_INDEX_FOLIAGE_BIT) != 0)
-            return vk::RawBufferLoad<int>(GetFoliagePrototype(MeshIndex & ~MESH_INDEX_FOLIAGE_BIT) + 8);
-        return GPUSceneMeshes[NonUniformResourceIndex(MeshIndex)].MaterialId;
+            return vk::RawBufferLoad<int>(GetFoliagePrototype(MeshIndex & ~MESH_INDEX_FOLIAGE_BIT) + 4);
+        return GPUSceneMeshes[NonUniformResourceIndex(MeshIndex)].MaterialId();
     }
 
     // Texture coordinates for material sampling. Raster passes use the hardware derivatives;
@@ -677,11 +754,11 @@ namespace GPUScene
         if (MaterialId != -1)
         {
             const GPUSceneMaterialCompact Material = GPUSceneMaterials[NonUniformResourceIndex(MaterialId)];
-            Result.Albedo = SampleTextureWithDefault(Material.AlbedoId, UV, float4(1, 1, 1, 1)).rgb * Material.AlbedoFactor.rgb;
+            Result.Albedo = SampleTextureWithDefault(Material.AlbedoId(), UV, float4(1, 1, 1, 1)).rgb * Material.AlbedoFactor().rgb;
 
-            if (any(Material.EmissiveFactor.rgb != 0))
+            if (Material.IsEmissive())
             {
-                Result.Emissive = SampleTextureWithDefault(Material.EmissiveId, UV, float4(1, 1, 1, 1)).rgb * Material.EmissiveFactor.rgb;
+                Result.Emissive = SampleTextureWithDefault(Material.EmissiveId(), UV, float4(1, 1, 1, 1)).rgb * Material.EmissiveFactor();
             }
         }
 
@@ -692,63 +769,67 @@ namespace GPUScene
     GPUMaterialSampledData SampleMaterial(GPUSceneMaterialCompact Material, MaterialCoords UV, float4 AlbedoSample)
     {
         GPUMaterialSampledData Result;
-        Result.Albedo   = AlbedoSample.rgb * Material.AlbedoFactor.rgb;
-        Result.Alpha    = AlbedoSample.a * Material.AlbedoFactor.a;
-        Result.Emissive = SampleTextureWithDefault(Material.EmissiveId, UV, float4(1, 1, 1, 1)).rgb * Material.EmissiveFactor.rgb;
+        Result.Albedo   = AlbedoSample.rgb * Material.AlbedoFactor().rgb;
+        Result.Alpha    = AlbedoSample.a * Material.AlphaFactor();
+        Result.Emissive = SampleTextureWithDefault(Material.EmissiveId(), UV, float4(1, 1, 1, 1)).rgb * Material.EmissiveFactor();
 
-        Result.Normal = DecodeMaterialNormal(SampleTextureWithDefault(Material.NormalId, UV, float4(0.5, 0.5, 1, 0)), IsTextureNormalRG(Material.NormalId));
+        Result.Normal = DecodeMaterialNormal(SampleTextureWithDefault(Material.NormalId(), UV, float4(0.5, 0.5, 1, 0)), IsTextureNormalRG(Material.NormalId()));
 
-        float3 ORM = SampleTextureWithDefault(Material.OrmId, UV, float4(1, Material.Roughness, Material.Metallic, 1)).rgb;
+        float3 ORM = SampleTextureWithDefault(Material.OrmId(), UV, float4(1, Material.Roughness(), Material.Metallic(), 1)).rgb;
 
-        Result.Occlusion   = lerp(1.0, ORM.r, Material.OcclusionStrength);
+        Result.Occlusion   = lerp(1.0, ORM.r, Material.OcclusionStrength());
         Result.Roughness   = ORM.g;
         Result.Metallic    = ORM.b;
-        Result.ShadingMode   = Material.ShadingMode;
-        Result.AlphaCutoff   = Material.AlphaCutoff;
-        Result.Flags         = Material.Flags;
+        Result.ShadingMode   = Material.ShadingMode();
+        Result.AlphaCutoff   = Material.AlphaCutoff();
+        Result.Flags         = Material.Flags();
 
         // Layers: textures are only sampled for layers that are present
         MaterialLayers Layers    = DefaultMaterialLayers();
-        Layers.Retroreflectivity = Material.Retroreflectivity;
+        const int LayerFlags     = Material.Flags();
 
-        [branch] if (Material.CoatWeight > 0)
+        [branch] if ((LayerFlags & GPUMATERIAL_FLAG_LAYERS) != 0 && Material.CoatWeight() > 0)
         {
-            Layers.CoatWeight    = Material.CoatWeight;
-            Layers.CoatRoughness = Material.CoatRoughness;
-            Layers.CoatColour    = Material.CoatColour;
-            Layers.CoatNormal    = DecodeMaterialNormal(SampleTextureWithDefault(Material.CoatNormalId, UV, float4(0.5, 0.5, 1, 0)), IsTextureNormalRG(Material.CoatNormalId));
+            Layers.CoatWeight    = Material.CoatWeight();
+            Layers.CoatRoughness = Material.CoatRoughness();
+            Layers.CoatColour    = Material.CoatColour();
+            Layers.CoatNormal    = DecodeMaterialNormal(SampleTextureWithDefault(Material.CoatNormalId(), UV, float4(0.5, 0.5, 1, 0)), IsTextureNormalRG(Material.CoatNormalId()));
         }
 
         // KHR_materials_anisotropy: RG direction, B strength; the rotation turns the direction
-        [branch] if (Material.Anisotropy > 0)
+        [branch] if ((LayerFlags & GPUMATERIAL_FLAG_LAYERS) != 0 && Material.Anisotropy() > 0)
         {
-            const float3 Aniso    = SampleTextureWithDefault(Material.AnisotropyId, UV, float4(1, 0.5, 1, 1)).rgb;
+            const float3 Aniso    = SampleTextureWithDefault(Material.AnisotropyId(), UV, float4(1, 0.5, 1, 1)).rgb;
             const float2 Dir      = Aniso.rg * 2.0 - 1.0;
             float Sin, Cos;
-            sincos(Material.AnisotropyRotation, Sin, Cos);
+            sincos(Material.AnisotropyRotation(), Sin, Cos);
             const float2 Rotated  = float2(Cos * Dir.x - Sin * Dir.y, Sin * Dir.x + Cos * Dir.y);
-            Layers.Anisotropy          = Material.Anisotropy * Aniso.b;
+            Layers.Anisotropy          = Material.Anisotropy() * Aniso.b;
             Layers.AnisotropyDirection = dot(Rotated, Rotated) > 1e-6 ? normalize(Rotated) : float2(1, 0);
             Layers.AnisotropyDirection.y *= -1.0f; // bitangent flipped like the normal map, OpenGL to DX
         }
 
-        [branch] if (Material.Transmission > 0)
+        [branch] if ((LayerFlags & GPUMATERIAL_FLAG_TRANSMISSION) != 0)
         {
-            Layers.Transmission       = Material.Transmission;
-            Layers.TransmissionColour = Material.TransmissionColour * SampleTextureWithDefault(Material.TransmissionColourId, UV, float4(1, 1, 1, 1)).rgb;
+            Layers.Transmission       = Material.Transmission();
+            Layers.TransmissionColour = Material.TransmissionColour() * SampleTextureWithDefault(Material.TransmissionColourId(), UV, float4(1, 1, 1, 1)).rgb;
         }
 
         // KHR_materials_iridescence: thickness texture in G
-        [branch] if (Material.ThinFilmWeight > 0)
+        [branch] if ((LayerFlags & GPUMATERIAL_FLAG_LAYERS) != 0 && Material.ThinFilmWeight() > 0)
         {
-            Layers.ThinFilmWeight    = Material.ThinFilmWeight;
-            Layers.ThinFilmIOR       = Material.ThinFilmIOR;
-            Layers.ThinFilmThickness = lerp(Material.ThinFilmThicknessMin, Material.ThinFilmThicknessMax, SampleTextureWithDefault(Material.ThinFilmId, UV, float4(1, 1, 1, 1)).g);
+            Layers.ThinFilmWeight    = Material.ThinFilmWeight();
+            Layers.ThinFilmIOR       = Material.ThinFilmIOR();
+            Layers.ThinFilmThickness = lerp(Material.ThinFilmThicknessMin(), Material.ThinFilmThicknessMax(), SampleTextureWithDefault(Material.ThinFilmId(), UV, float4(1, 1, 1, 1)).g);
         }
 
-        Layers.GlintWeight    = Material.GlintWeight;
-        Layers.GlintDensity   = Material.GlintDensity;
-        Layers.GlintRoughness = Material.GlintRoughness;
+        [branch] if ((LayerFlags & GPUMATERIAL_FLAG_GLINTS_RETRO) != 0)
+        {
+            Layers.Retroreflectivity = Material.Retroreflectivity();
+            Layers.GlintWeight       = Material.GlintWeight();
+            Layers.GlintDensity      = Material.GlintDensity();
+            Layers.GlintRoughness    = Material.GlintRoughness();
+        }
 
         Result.Layers = Layers;
         return Result;
@@ -764,7 +845,7 @@ namespace GPUScene
         if (MaterialId != -1)
         {
             GPUSceneMaterialCompact Material     = GPUSceneMaterials[NonUniformResourceIndex(MaterialId)];
-            float4                  AlbedoSample = SampleTextureWithDefault(Material.AlbedoId, UV, float4(1, 1, 1, 1));
+            float4                  AlbedoSample = SampleTextureWithDefault(Material.AlbedoId(), UV, float4(1, 1, 1, 1));
 
             return SampleMaterial(Material, UV, AlbedoSample);
         }
@@ -792,7 +873,7 @@ namespace GPUScene
 
     float SampleMaterialAlpha(GPUSceneMaterialCompact Material, float2 UV)
     {
-        return SampleTextureWithDefault(Material.AlbedoId, UV, float4(1,1,1,1)).a * Material.AlbedoFactor.a;
+        return SampleTextureWithDefault(Material.AlbedoId(), UV, float4(1,1,1,1)).a * Material.AlphaFactor();
     }
 
     // ConeWidth: the ray's footprint at the hit, see MaterialCoordsRayCone
@@ -803,16 +884,16 @@ namespace GPUScene
         AlphaCutoff = 0.5f;
 
         GPUSceneMeshCompact Mesh = GPUSceneMeshes[NonUniformResourceIndex(ObjectId)];
-        if (Mesh.MaterialId == -1)
+        if (Mesh.MaterialId() == -1)
         {
             return false;
         }
 
-        GPUSceneMaterialCompact Material = GPUSceneMaterials[NonUniformResourceIndex(Mesh.MaterialId)];
-        ShadingMode = Material.ShadingMode;
-        AlphaCutoff = Material.AlphaCutoff;
+        GPUSceneMaterialCompact Material = GPUSceneMaterials[NonUniformResourceIndex(Mesh.MaterialId())];
+        ShadingMode = Material.ShadingMode();
+        AlphaCutoff = Material.AlphaCutoff();
 
-        if (Material.ShadingMode != MATERIAL_SHADING_MASKED)
+        if (Material.ShadingMode() != MATERIAL_SHADING_MASKED)
         {
             return false;
         }
@@ -822,12 +903,12 @@ namespace GPUScene
         Vertex Vert2 = FetchVertex(Triangle, 1);
         Vertex Vert3 = FetchVertex(Triangle, 2);
 
-        const float3 P0 = mul(Mesh.Transform, float4(Vert1.Position, 1)).xyz;
-        const float3 P1 = mul(Mesh.Transform, float4(Vert2.Position, 1)).xyz;
-        const float3 P2 = mul(Mesh.Transform, float4(Vert3.Position, 1)).xyz;
+        const float3 P0 = mul(Mesh.Transform, float4(Vert1.Position, 1));
+        const float3 P1 = mul(Mesh.Transform, float4(Vert2.Position, 1));
+        const float3 P2 = mul(Mesh.Transform, float4(Vert3.Position, 1));
         float2 UV = Vert1.UV * Barycentrics.x + Vert2.UV * Barycentrics.y + Vert3.UV * Barycentrics.z;
         MaterialCoords Coords = MaterialCoordsRayCone(UV, ConeWidth, RayDirection, P0, P1, P2, Vert1.UV, Vert2.UV, Vert3.UV);
-        Alpha = SampleTextureWithDefault(Material.AlbedoId, Coords, float4(1, 1, 1, 1)).a * Material.AlbedoFactor.a;
+        Alpha = SampleTextureWithDefault(Material.AlbedoId(), Coords, float4(1, 1, 1, 1)).a * Material.AlphaFactor();
         return true;
     }
 

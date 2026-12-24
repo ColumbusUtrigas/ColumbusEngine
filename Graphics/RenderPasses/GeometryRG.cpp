@@ -89,10 +89,10 @@ namespace Columbus
 	static EClusterBin GetClusterBin(const GPUResources& Resources, HGPUMaterial MaterialId, bool bShadow, bool& bDrawn)
 	{
 		const GPUMaterialCompact* Material = Resources.GetMaterial(MaterialId);
-		const MaterialShadingMode Mode = Material != nullptr ? (MaterialShadingMode)Material->ShadingMode : MaterialShadingMode::Opaque;
+		const MaterialShadingMode Mode = Material != nullptr ? Material->GetShadingMode() : MaterialShadingMode::Opaque;
 		bDrawn = bShadow || !IsDrawnOverScene(Mode);
 
-		const bool bTwoSided = Material != nullptr && (Material->Flags & GPUMATERIAL_FLAG_TWO_SIDED) != 0;
+		const bool bTwoSided = Material != nullptr && (Material->GetFlags() & GPUMATERIAL_FLAG_TWO_SIDED) != 0;
 		return EClusterBin((Mode == MaterialShadingMode::Masked ? ClusterBinMasked : 0) | (bTwoSided ? ClusterBinTwoSided : 0));
 	}
 

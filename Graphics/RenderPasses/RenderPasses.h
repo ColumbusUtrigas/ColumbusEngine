@@ -91,15 +91,15 @@ namespace Columbus
 
 	struct RTGIFrameHistory
 	{
-		Texture2* ProbeRadianceSH = nullptr;
-		Texture2* SampleCount     = nullptr;
+		HRenderGraphHistory ProbeRadianceSH;
+		HRenderGraphHistory SampleCount;
 
-		Texture2* Depth       = nullptr;
-		Texture2* Normals     = nullptr;
-		Texture2* SurfaceData = nullptr;
+		HRenderGraphHistory Depth;
+		HRenderGraphHistory Normals;
+		HRenderGraphHistory SurfaceData;
 
-		Texture2* UpsampledRadiance = nullptr;
-		Texture2* UpsampledNormals  = nullptr;
+		HRenderGraphHistory UpsampledRadiance;
+		HRenderGraphHistory UpsampledNormals;
 	};
 
 	struct RTGIDenoiserHistory
@@ -116,7 +116,6 @@ namespace Columbus
 		float  DiffuseBoost          = 1;
 
 		RenderGraphTextureRef PrepareGeometryTarget(RenderGraph& Graph, iVector2 Size, bool UseDenoiser);
-		void Destroy(SPtr<DeviceVulkan> Device);
 	};
 
 	struct GPULightRenderInfo
@@ -127,16 +126,16 @@ namespace Columbus
 
 	struct HistorySceneTextures
 	{
-		Texture2* Depth = nullptr;
-		Texture2* Roughness = nullptr;
-		Texture2* Normals = nullptr;
+		HRenderGraphHistory Depth;
+		HRenderGraphHistory Roughness;
+		HRenderGraphHistory Normals;
 
 		// Of the front surface (HFrontSurface), only after a frame with water: else it was the scene's
-		Texture2* FrontDepth = nullptr;
-		Texture2* FrontRoughness = nullptr;
-		Texture2* FrontNormals = nullptr;
-		iVector2  FrontSize = iVector2(0, 0);
-		Texture2* VolumetricFogFroxels = nullptr;
+		HRenderGraphHistory FrontDepth;
+		HRenderGraphHistory FrontRoughness;
+		HRenderGraphHistory FrontNormals;
+		iVector2 FrontSize = iVector2(0, 0);
+		HRenderGraphHistory VolumetricFogFroxels;
 
 		// The fog settings the froxel history was made with: other settings drop it. Per view, so
 		// views with different fog (the level, previews, thumbnails) don't reset each other's.
@@ -151,9 +150,9 @@ namespace Columbus
 			bool     bEnabled         = false;
 		} VolumetricFogSettings;
 
-		Texture2* TAAHistory = nullptr;
-		Texture2* RTReflectionsRadiance = nullptr;
-		Texture2* SceneColour = nullptr; // lit, with water, without fog: what screen traced reflections see. Null when nothing wants it
+		HRenderGraphHistory TAAHistory;
+		HRenderGraphHistory RTReflectionsRadiance;
+		HRenderGraphHistory SceneColour; // lit, with water, without fog: what screen traced reflections see. Null when nothing wants it
 		bool      RTReflectionsReference = false; // RTReflectionsRadiance is the average of r.RTReflection.Reference
 
 		RTGIDenoiserHistory RTGI_History;
@@ -165,7 +164,7 @@ namespace Columbus
 		Matrix   HZBViewProjection;
 		bool     HZBValid = false;
 
-		void Destroy(SPtr<DeviceVulkan> Device);
+		void Destroy(SPtr<DeviceVulkan> Device); // the buffers: the textures look after themselves
 	};
 
 	// just some type erasure to reduce nested includes, this struct shouldn't be accessed from outside
@@ -390,13 +389,12 @@ namespace Columbus
 	struct PathTracingRenderContext
 	{
 		SPtr<DeviceVulkan> Device;
-		Texture2* History = nullptr;
+		HRenderGraphHistory History;
 		u32 Frame = 0;
 		Camera PreviousCamera;
 		bool HasPreviousCamera = false;
 
 		explicit PathTracingRenderContext(SPtr<DeviceVulkan> InDevice) : Device(InDevice) {}
-		~PathTracingRenderContext();
 		PathTracingRenderContext(const PathTracingRenderContext&) = delete;
 		PathTracingRenderContext& operator=(const PathTracingRenderContext&) = delete;
 	};

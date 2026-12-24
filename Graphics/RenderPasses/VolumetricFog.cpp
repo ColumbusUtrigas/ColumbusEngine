@@ -171,7 +171,7 @@ namespace Columbus
 		FroxelDesc.Depth = (u32)FroxelResolution.Z;
 		FroxelDesc.Format = TextureFormat::RGBA16F;
 
-		const bool bHistoryInvalidated = Graph.CreateHistoryTexture(&Textures.History.VolumetricFogFroxels, FroxelDesc, "VolumetricFog Froxels History");
+		const bool bHistoryInvalidated = Graph.CreateHistoryTexture(Textures.History.VolumetricFogFroxels, FroxelDesc, "VolumetricFog Froxels History");
 		Texture2* FroxelHistoryTexture = Textures.History.VolumetricFogFroxels;
 		const bool bHasFroxelHistory = (GFrameNumber > 1) && !bHistoryInvalidated && !bFroxelResolutionChanged && !bHistorySettingsChanged && (TemporalBlend > 0.0f);
 
@@ -247,7 +247,7 @@ namespace Columbus
 			});
 		}
 
-		Graph.ExtractTexture(FroxelScattering, &Textures.History.VolumetricFogFroxels);
+		Graph.ExtractTexture(FroxelScattering, Textures.History.VolumetricFogFroxels);
 
 		Prev.ShadowSamples = ShadowSamples;
 		Prev.ShadowJitter = ShadowJitter;

@@ -85,9 +85,9 @@ FrontSurface PSMain(float4 Pos : SV_POSITION)
 
 	FrontSurface Result;
 	Result.Normal    = NormalEncode(normalize(float3(-Slope.x, 1, -Slope.y)));
-	Result.Roughness = lerp(0.3, 0.06, saturate(Left * 1.5)) * LoadWaterMaterial(Mesh.MaterialId).Smoother;
+	Result.Roughness = lerp(0.3, 0.06, saturate(Left * 1.5)) * LoadWaterMaterial(Mesh.MaterialId()).Smoother;
 	Result.Velocity  = float4(Clip.xy / Clip.w - Scene.CameraCur.Jittering * float2(1, -1) - ClipPrev.xy / ClipPrev.w + Scene.CameraPrev.Jittering * float2(1, -1), clamp(ClipPrev.w - Clip.w, -MOTION_DEPTH_INVALID, MOTION_DEPTH_INVALID), 0);
-	Result.Water     = PackFrontWater(Mesh.MaterialId, 0, true, Edge, 1, Dither);
+	Result.Water     = PackFrontWater(Mesh.MaterialId(), 0, true, Edge, 1, Dither);
 	return Result;
 }
 
@@ -135,9 +135,9 @@ VS_TO_PS VSMain(uint VertexId : SV_VertexID, uint ClusterId : SV_InstanceID)
 {
 	const GPUSceneMeshCompact Mesh   = GPUScene::GPUSceneMeshes[Parameters.ObjectId];
 	const GPUScene::Vertex    Vertex = GPUScene::FetchClusterVertex(GPUScene::LoadClusterVertexSource(Mesh, ClusterId), VertexId);
-	float4 World     = mul(Mesh.Transform, float4(Vertex.Position, 1));
-	float4 WorldPrev = mul(Mesh.PrevTransform, float4(Vertex.Position, 1));
-	if (Mesh.WaterFlow != 0)
+	float4 World     = float4(mul(Mesh.Transform, float4(Vertex.Position, 1)), 1);
+	float4 WorldPrev = float4(mul(GPUScene::LoadPreviousTransform(Parameters.ObjectId, Mesh), float4(Vertex.Position, 1)), 1);
+	if (GPUScene::LoadWater(Mesh).Flow != 0)
 	{
 		const float2     Rest  = World.xz;
 		const WaterPlace Place = FindWaterPlace(Mesh, Rest, 0);
@@ -147,7 +147,7 @@ VS_TO_PS VSMain(uint VertexId : SV_VertexID, uint ClusterId : SV_InstanceID)
 
 	VS_TO_PS Out;
 	Out.WorldPos = World.xyz;
-	Out.Normal   = mul((float3x3)Mesh.NormalMatrix, Vertex.Normal);
+	Out.Normal   = mul(MeshNormalMatrix(Mesh.Transform), Vertex.Normal);
 	Out.Tangent  = mul((float3x3)Mesh.Transform, Vertex.TangentAndSign.xyz);
 	// Y down, as on the screen: motion and jitter are in that space (VisBufferVelocity)
 	Out.Clip     = mul(GPUScene::GPUSceneScene[0].CameraCur.ViewProjectionMatrix, World) * float4(1, -1, 1, 1);
@@ -164,7 +164,7 @@ VS_TO_PS VSMain(uint VertexId : SV_VertexID, uint ClusterId : SV_InstanceID)
 FrontSurface PSMain(VS_TO_PS In)
 {
 	const GPUSceneMeshCompact Mesh     = GPUScene::GPUSceneMeshes[Parameters.ObjectId];
-	const WaterMaterial       Material = LoadWaterMaterial(Mesh.MaterialId);
+	const WaterMaterial       Material = LoadWaterMaterial(Mesh.MaterialId());
 	const GPUViewCamera       Camera   = GPUScene::GPUSceneScene[0].CameraCur;
 	const float               Time     = GPUScene::GPUSceneScene[0].Time;
 	const float3 V = normalize(Camera.CameraPosition.xyz - In.WorldPos);
@@ -194,9 +194,10 @@ FrontSurface PSMain(VS_TO_PS In)
 	float3 Up = normalize(In.Normal);
 	Up = Up.y < 0 ? -Up : Up;
 
-	const float  Usual   = abs(Mesh.WaterFlow);
+	const float  Flow    = GPUScene::LoadWater(Mesh).Flow;
+	const float  Usual   = abs(Flow);
 	const float2 Along   = In.Tangent.xz;
-	const float2 Current = Place.Flows ? Place.Current : Usual != 0 && dot(Along, Along) > 1e-8 ? normalize(Along) * Mesh.WaterFlow : 0;
+	const float2 Current = Place.Flows ? Place.Current : Usual != 0 && dot(Along, Along) > 1e-8 ? normalize(Along) * Flow : 0;
 
 	// How deep it is right here. The bed is seen further out than the water over it: the ground is taken to go on as it does
 	// there, which holds for less than a metre and not where a rock ends in front of the bed
@@ -289,10 +290,10 @@ FrontSurface PSMain(VS_TO_PS In)
 	Result.Roughness = lerp(Result.Roughness, WATER_ROUGHEST, Foam) * Material.Smoother; // what reflections see, WaterShading.hlsl gets the real one back
 	const float Dither = frac(52.9829189 * frac(dot(In.Pos.xy, float2(0.06711056, 0.00583715))));
 	// Rays may find an ocean flat: from a surface that is above or below that they would see it
-	Result.Water     = PackFrontWater(Mesh.MaterialId, Foam, FRONT_PASS == 1, Edge, Bright, Dither);
+	Result.Water     = PackFrontWater(Mesh.MaterialId(), Foam, FRONT_PASS == 1, Edge, Bright, Dither);
 
 	// as VisBufferVelocity
-	if ((FRONT_PASS == 1 || (Mesh.Flags & GPUSCENE_MESH_FLAG_MOTION_VALID) != 0) && In.ClipPrev.w > 0)
+	if ((FRONT_PASS == 1 || (Mesh.Flags() & GPUSCENE_MESH_FLAG_MOTION_VALID) != 0) && In.ClipPrev.w > 0)
 	{
 		const float2 Current2 = In.Clip.xy / In.Clip.w - GPUScene::GPUSceneScene[0].CameraCur.Jittering * float2(1, -1);
 		const float2 Previous = In.ClipPrev.xy / In.ClipPrev.w - GPUScene::GPUSceneScene[0].CameraPrev.Jittering * float2(1, -1);

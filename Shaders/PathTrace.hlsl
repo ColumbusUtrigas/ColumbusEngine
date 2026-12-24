@@ -244,19 +244,20 @@ float3 TracePath(float3 Origin, float3 Direction, int MaxBounces, inout uint Rng
 			const float  Side    = Below ? -1 : 1;
 			const float3 Up      = Payload.VertexNormal * Side;
 			const float2 Along   = Payload.Tangent.xz * Side;
-			Water = LoadWaterMaterial(Mesh.MaterialId);
+			Water = LoadWaterMaterial(Mesh.MaterialId());
+			const float  Flow    = GPUScene::LoadWater(Mesh).Flow;
 
 			// All of the ripples: the samples of a pixel are spread over it
-			const bool         Ocean     = OCEAN_SLOT(Mesh.Flags) != 0 && GPUScene::GPUSceneScene[0].OceanBuffer != 0;
+			const bool         Ocean     = OCEAN_SLOT(Mesh.Flags()) != 0 && GPUScene::GPUSceneScene[0].OceanBuffer != 0;
 			const float2       Position  = Ocean ? Payload.Tangent.xz : HitPoint.xz;
 			const float2       Dx        = float2(1e-3, 0), Dy = float2(0, 1e-3);
 			const SeaState     Sea       = FindSeaState(Mesh);
 			const float        Time      = GPUScene::GPUSceneScene[0].Time;
 			const WaterPlace   Place     = FindWaterPlace(Mesh, Position, Ocean ? 1e6 : LAP_REACH);
-			const float2       Current   = Ocean ? 0 : Place.Flows ? Place.Current : Mesh.WaterFlow != 0 && dot(Along, Along) > 1e-8 ? normalize(Along) * Mesh.WaterFlow : 0;
+			const float2       Current   = Ocean ? 0 : Place.Flows ? Place.Current : Flow != 0 && dot(Along, Along) > 1e-8 ? normalize(Along) * Flow : 0;
 			const float4       Steepness = LocalSteepness(Water, Sea, Place, Position, Current, Time);
 			const FlowCorners  Corners   = FindFlowCorners(Mesh, !Ocean && Place.Flows, Place, Position);
-			RippleSample       Ripple    = EvaluateWaterWaves(Waves, WaveSampler, Steepness, Position, Dx, Dy, Current, abs(Mesh.WaterFlow), Corners, Ocean);
+			RippleSample       Ripple    = EvaluateWaterWaves(Waves, WaveSampler, Steepness, Position, Dx, Dy, Current, abs(Flow), Corners, Ocean);
 			const float3 V = -Direction;
 			if (!Ocean)
 			{
@@ -273,7 +274,7 @@ float3 TracePath(float3 Origin, float3 Direction, int MaxBounces, inout uint Rng
 				const float Rim = Shore.Run * smoothstep(0.1, 0.4, Sea.Height) * 0.4 * exp(-Place.Depth / 0.35);
 				Covered = FoamPattern(BubblePattern, WaveSampler, saturate(max(Moved.Foam, Shore.Foam) + Rim), Position, Dx, Dy);
 			}
-			else if (Mesh.WaterFlow != 0)
+			else if (Flow != 0)
 			{
 				Covered = FlowFoamPattern(BubblePattern, WaveSampler, Corners, Place.Foam * 0.95, Position, Dx, Dy, Time);
 				Covered = lerp(Covered, FallFoam(BubblePattern, WaveSampler, Place, HitPoint, Up, Time, float3(1e-3, 0, 0), float3(0, 0, 1e-3)), FallShare(Place, Up, Payload.GeometricNormal)); // as WaterSurface.hlsl

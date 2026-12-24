@@ -489,8 +489,8 @@ namespace Columbus
 
 		TextureDesc2 HistoryMomentsDesc { .Usage = TextureUsage::StorageSampled, .Width = (u32)ShadowSize.X, .Height = (u32)ShadowSize.Y, .Format = TextureFormat::R11G11B10F, };
 		TextureDesc2 HistoryShadowDesc { .Usage = TextureUsage::StorageSampled, .Width = (u32)ShadowSize.X, .Height = (u32)ShadowSize.Y, .Format = TextureFormat::RG16F, };
-		const bool bMomentsHistoryInvalidated = Graph.CreateHistoryTexture(&History.Moments, HistoryMomentsDesc, "RayTracedShadows Moments History");
-		const bool bShadowHistoryInvalidated = Graph.CreateHistoryTexture(&History.Shadow, HistoryShadowDesc, "RayTracedShadows Shadow History");
+		const bool bMomentsHistoryInvalidated = Graph.CreateHistoryTexture(History.Moments, HistoryMomentsDesc, "RayTracedShadows Moments History");
+		const bool bShadowHistoryInvalidated = Graph.CreateHistoryTexture(History.Shadow, HistoryShadowDesc, "RayTracedShadows Shadow History");
 		const bool bFirstFrame = !History.Valid || bMomentsHistoryInvalidated || bShadowHistoryInvalidated;
 
 		TextureDesc2 TilesDesc { .Usage = TextureUsage::Storage, .Width = (u32)TilesSize.X, .Height = (u32)TilesSize.Y, .Format = TextureFormat::R32UInt, };
@@ -632,10 +632,10 @@ namespace Columbus
 			}
 		}
 
-		Graph.ExtractTexture(Moments, &History.Moments);
+		Graph.ExtractTexture(Moments, History.Moments);
 		// Persist filter pass 0's output (lightly filtered mean+variance), NOT the final pass-2 result.
 		// This matches FFX: tile classification reads this as shadow_previous next frame.
-		Graph.ExtractTexture(ShadowHistoryFeedback, &History.Shadow);
+		Graph.ExtractTexture(ShadowHistoryFeedback, History.Shadow);
 
 		return DenoisedResult;
 	}

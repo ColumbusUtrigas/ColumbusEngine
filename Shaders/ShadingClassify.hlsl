@@ -47,7 +47,7 @@ uint PixelFeatures(uint2 Pixel, uint2 RenderSize)
 	const int MaterialId = GPUScene::LoadVisBufferMaterialId(Id);
 	if (MaterialId >= 0)
 	{
-		const int Flags = GPUScene::GPUSceneMaterials[MaterialId].Flags;
+		const int Flags = GPUScene::GPUSceneMaterials[MaterialId].Flags();
 		Features |= (Flags & GPUMATERIAL_FLAG_LAYERS)       != 0 ? TILE_LAYERS       : 0u;
 		Features |= (Flags & GPUMATERIAL_FLAG_GLINTS_RETRO) != 0 ? TILE_GLINTS_RETRO : 0u;
 	}
@@ -79,8 +79,8 @@ uint DecalFeatures(uint2 Tile, uint2 RenderSize, uint WordIndex)
 			const GPUSceneMaterialCompact Material = GPUScene::GPUSceneMaterials[Decal.MaterialId];
 			if (GetDecalStrength(Material, DECAL_CHANNEL_LAYERS) > 0)
 			{
-				Features |= (Material.Flags & GPUMATERIAL_FLAG_LAYERS)       != 0 ? TILE_LAYERS       : 0u;
-				Features |= (Material.Flags & GPUMATERIAL_FLAG_GLINTS_RETRO) != 0 ? TILE_GLINTS_RETRO : 0u;
+				Features |= (Material.Flags() & GPUMATERIAL_FLAG_LAYERS)       != 0 ? TILE_LAYERS       : 0u;
+				Features |= (Material.Flags() & GPUMATERIAL_FLAG_GLINTS_RETRO) != 0 ? TILE_GLINTS_RETRO : 0u;
 			}
 		}
 	}

@@ -16,16 +16,16 @@ struct WaterMaterial // MaterialWaterSettings
 	float  Smoother;  // the roughness that reflections see, a share of the real one
 };
 
-// Water keeps its settings in layer fields, see GPUMaterialCompact
+// GPUMaterialCompact::HWater
 WaterMaterial LoadWaterMaterial(uint MaterialId)
 {
 	const GPUSceneMaterialCompact Material = GPUScene::GPUSceneMaterials[NonUniformResourceIndex(MaterialId)];
 	WaterMaterial Result;
-	Result.Colour     = Material.AlbedoFactor.rgb;
-	Result.Extinction = -log(clamp(Material.TransmissionColour, 0.001, 0.999)) / Material.ThinFilmThicknessMin;
-	Result.Ripples    = Material.ThinFilmThicknessMax;
-	Result.ShoreFade  = Material.GlintDensity;
-	Result.Smoother   = Material.GlintRoughness;
+	Result.Colour     = Material.AlbedoFactor().rgb;
+	Result.Extinction = asfloat(Material.Layers0.xyz);
+	Result.Ripples    = asfloat(Material.Layers0.w);
+	Result.ShoreFade  = asfloat(Material.Layers1.x);
+	Result.Smoother   = asfloat(Material.Layers1.y);
 	return Result;
 }
 
@@ -176,7 +176,8 @@ WaveSpectrum SimulatedWaveSpectrum()
 // Kilometres open to the wind, metres deep, see AWater
 float2 WaterExtent(GPUSceneMeshCompact Mesh)
 {
-	return f16tof32(uint2(Mesh.WaterExtent & 0xFFFF, Mesh.WaterExtent >> 16));
+	const uint Extent = GPUScene::LoadWater(Mesh).Extent;
+	return f16tof32(uint2(Extent & 0xFFFF, Extent >> 16));
 }
 
 // The waves of a water, away from its shores
@@ -243,8 +244,7 @@ struct WaterPlace
 
 uint64_t WaterMapAddress(GPUSceneMeshCompact Mesh)
 {
-	const uint2 Address = asuint(Mesh.LightmapScaleOffset.xy);
-	return (uint64_t)Address.x | ((uint64_t)Address.y << 32);
+	return GPUScene::LoadWater(Mesh).Map;
 }
 
 // Where a place is in the textures. False where there is no shore near

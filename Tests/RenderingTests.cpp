@@ -891,6 +891,47 @@ TEST_CASE(Rendering, MeshPositionGridKeepsRoundCoordinates)
 	}
 }
 
+// What the 64 byte mesh and material records pack must come out as it went in
+TEST_CASE(Rendering, PackedRecords)
+{
+	std::mt19937 Random(11);
+	const auto Share = [&] { return (Random() % 10001) / 10000.0f; };
+
+	for (u32 i = 0; i < 100000; i++)
+	{
+		const float   Brightness = std::exp2(Share() * 24 - 12);
+		const Vector3 Colour(Share() * Brightness, Share() * Brightness, Share() * Brightness);
+		const Vector3 Back  = UnpackSharedExponent(PackSharedExponent(Colour));
+		const float   Error = std::max({ Colour.X, Colour.Y, Colour.Z }) / 511;
+		CHECK(std::abs(Back.X - Colour.X) <= Error && std::abs(Back.Y - Colour.Y) <= Error && std::abs(Back.Z - Colour.Z) <= Error);
+	}
+	CHECK(PackSharedExponent(Vector3(0, 0, 0)) == 0);
+	CHECK(PackSharedExponent(Vector3(-1, NAN, 0)) == 0);
+	CHECK(UnpackSharedExponent(PackSharedExponent(Vector3(1, 0.5f, 40))).Z == 40);
+
+	for (u32 i = 0; i < 100000; i++)
+	{
+		const u32 Atlas = (1 + Random() % 1024) * 4, Size = 1 + Random() % Atlas, X = Random() % (Atlas - Size + 1), Y = Random() % (Atlas - Size + 1);
+		const float Texel = 1.0f / Atlas;
+		const int   Texture = (int)(Random() % 2001) - 1;
+		u32 Packed[2];
+		PackLightmapPlacement(Texture, Atlas, Vector4(Size * Texel, Size * Texel, X * Texel, Y * Texel), Packed);
+		// as LightmapTexture(), LightmapAtlasSize() and LightmapScaleOffset() in GPUScene.hlsli
+		CHECK((Packed[0] & 0xFFFF) == (Texture < 0 ? 0xFFFF : (u32)Texture) && ((Packed[0] >> 16) & 0x7FF) * 4 == Atlas);
+		CHECK(((Packed[0] >> 27) | ((Packed[1] >> 24) << 5)) == Size && (Packed[1] & 0xFFF) == X && ((Packed[1] >> 12) & 0xFFF) == Y);
+	}
+
+	// Waters keep their number while they are water, and 0 stays what all else has
+	GPUScene Scene;
+	const u32 A = Scene.SetWater(0, { 0, 1.5f, 7 }), B = Scene.SetWater(0, { 64, 0, 8 });
+	CHECK(A != 0 && B != 0 && A != B);
+	CHECK(Scene.SetWater(A, { 128, 2.5f, 7 }) == A && Scene.Waters[A].Map == 128);
+	CHECK(Scene.SetWater(0, {}) == 0);
+	CHECK(Scene.SetWater(A, {}) == 0);
+	CHECK(Scene.SetWater(0, { 0, 0, 9 }) == A && Scene.Waters[B].Map == 64);
+	CHECK(Scene.Waters[0] == GPUWaterCompact{});
+}
+
 // Uploading only the ranges GPUScene hands out must leave the buffer as uploading everything would,
 // whatever is added, moved, stopped, relit or removed in between, drawn or not
 TEST_CASE(Rendering, ChangedMeshRecordsMatchUploadingAll)

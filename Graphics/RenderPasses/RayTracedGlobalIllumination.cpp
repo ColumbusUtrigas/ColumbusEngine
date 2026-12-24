@@ -19,35 +19,6 @@ namespace Columbus
 
 	ConsoleVariable<float> CVar_RTGIMaxRayIntensity("r.RTGI.MaxRayIntensity", "Maximum incoming GI ray radiance component before RGB SH projection; 0 disables the biased firefly limit", 64.0f);
 
-	DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounterRTGIHistory);
-	IMPLEMENT_MEMORY_PROFILING_COUNTER("RTGI histories", "RTGI", MemoryCounterRTGIHistory);
-
-	static void DestroyHistoryTexture(SPtr<DeviceVulkan> Device, Texture2*& Texture)
-	{
-		if (Texture != nullptr)
-		{
-			RemoveProfilingMemory(MemoryCounterRTGIHistory, Texture->GetSize());
-			Device->DestroyTexture(Texture);
-			Texture = nullptr;
-		}
-	}
-
-	void RTGIDenoiserHistory::Destroy(SPtr<DeviceVulkan> Device)
-	{
-		for (RTGIFrameHistory& Frame : Frames)
-		{
-			DestroyHistoryTexture(Device, Frame.ProbeRadianceSH);
-			DestroyHistoryTexture(Device, Frame.SampleCount);
-			DestroyHistoryTexture(Device, Frame.Depth);
-			DestroyHistoryTexture(Device, Frame.Normals);
-			DestroyHistoryTexture(Device, Frame.SurfaceData);
-			DestroyHistoryTexture(Device, Frame.UpsampledRadiance);
-			DestroyHistoryTexture(Device, Frame.UpsampledNormals);
-		}
-
-		Valid = false;
-	}
-
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Shader interfaces
 
@@ -350,20 +321,6 @@ namespace Columbus
 		return Graph.RegisterExternalTexture(SPtr<Texture2>(Texture, [](Texture2*) {}), Name);
 	}
 
-	static bool PrepareHistoryTexture(RenderGraph& Graph, Texture2*& Texture, const TextureDesc2& Desc, const char* Name)
-	{
-		const u64 PreviousSize = Texture != nullptr ? Texture->GetSize() : 0;
-		const bool Invalidated = Graph.CreateHistoryTexture(&Texture, Desc, Name);
-
-		if (Invalidated)
-		{
-			RemoveProfilingMemory(MemoryCounterRTGIHistory, PreviousSize);
-			AddProfilingMemory(MemoryCounterRTGIHistory, Texture->GetSize());
-		}
-
-		return Invalidated;
-	}
-
 	RenderGraphTextureRef RTGIDenoiserHistory::PrepareGeometryTarget(RenderGraph& Graph, iVector2 Size, bool UseDenoiser)
 	{
 		const TextureDesc2 Desc = MakeRTGIGeometryDesc(Size);
@@ -375,7 +332,7 @@ namespace Columbus
 
 		for (RTGIFrameHistory& Frame : Frames)
 		{
-			if (PrepareHistoryTexture(Graph, Frame.UpsampledNormals, Desc, "RTGI Receiver Normal History"))
+			if (Graph.CreateHistoryTexture(Frame.UpsampledNormals, Desc, "RTGI Receiver Normal History"))
 			{
 				Valid = false;
 			}
@@ -397,13 +354,13 @@ namespace Columbus
 
 		for (RTGIFrameHistory& Frame : History.Frames)
 		{
-			Invalidated |= PrepareHistoryTexture(Graph, Frame.ProbeRadianceSH, MakeProbeSHDesc(ProbeSize), "RTGI Probe SH History");
-			Invalidated |= PrepareHistoryTexture(Graph, Frame.SampleCount, MakeRTGITextureDesc(ProbeSize, TextureFormat::R16F), "RTGI Sample Count History");
-			Invalidated |= PrepareHistoryTexture(Graph, Frame.Depth, MakeRTGITextureDesc(ProbeSize, TextureFormat::R32F), "RTGI Depth History");
-			Invalidated |= PrepareHistoryTexture(Graph, Frame.Normals, MakeRTGITextureDesc(ProbeSize, TextureFormat::RGBA16F), "RTGI Normal History");
-			Invalidated |= PrepareHistoryTexture(Graph, Frame.SurfaceData, MakeRTGITextureDesc(ProbeSize, TextureFormat::RGBA32F), "RTGI Surface History");
-			Invalidated |= PrepareHistoryTexture(Graph, Frame.UpsampledRadiance, MakeRTGITextureDesc(Size, TextureFormat::RGBA16F), "RTGI Receiver History");
-			Invalidated |= PrepareHistoryTexture(Graph, Frame.UpsampledNormals, MakeRTGIGeometryDesc(Size), "RTGI Receiver Normal History");
+			Invalidated |= Graph.CreateHistoryTexture(Frame.ProbeRadianceSH, MakeProbeSHDesc(ProbeSize), "RTGI Probe SH History");
+			Invalidated |= Graph.CreateHistoryTexture(Frame.SampleCount, MakeRTGITextureDesc(ProbeSize, TextureFormat::R16F), "RTGI Sample Count History");
+			Invalidated |= Graph.CreateHistoryTexture(Frame.Depth, MakeRTGITextureDesc(ProbeSize, TextureFormat::R32F), "RTGI Depth History");
+			Invalidated |= Graph.CreateHistoryTexture(Frame.Normals, MakeRTGITextureDesc(ProbeSize, TextureFormat::RGBA16F), "RTGI Normal History");
+			Invalidated |= Graph.CreateHistoryTexture(Frame.SurfaceData, MakeRTGITextureDesc(ProbeSize, TextureFormat::RGBA32F), "RTGI Surface History");
+			Invalidated |= Graph.CreateHistoryTexture(Frame.UpsampledRadiance, MakeRTGITextureDesc(Size, TextureFormat::RGBA16F), "RTGI Receiver History");
+			Invalidated |= Graph.CreateHistoryTexture(Frame.UpsampledNormals, MakeRTGIGeometryDesc(Size), "RTGI Receiver Normal History");
 		}
 
 		return Invalidated;

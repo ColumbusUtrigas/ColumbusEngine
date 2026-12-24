@@ -108,7 +108,7 @@ void main(uint3 Id : SV_DispatchThreadID)
 	const float  Cell = max(OCEAN_CELL, max(Away.x, Away.y) * 4 / Parameters.Grid);
 
 	const GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[Parameters.ObjectId];
-	const WaterMaterial Material = LoadWaterMaterial(Mesh.MaterialId);
+	const WaterMaterial Material = LoadWaterMaterial(Mesh.MaterialId());
 	const SeaState      Sea      = LoadSeaState(Parameters.Slot);
 	const WaterPlace    Place    = FindWaterPlace(Mesh, Rest, 1e6);
 	const float3        Offset   = EvaluateOceanOffset(Shape, WaveSampler, LocalSteepness(Material, Sea, Place, Rest, 0, Scene.Time), Rest, Cell) + EvaluateShoreWave(Place, Sea, Rest, Scene.Time, Cell).Offset;

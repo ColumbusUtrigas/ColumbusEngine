@@ -64,9 +64,10 @@ namespace Columbus::Antialiasing
 	{
 		const int SequenceLength = 10;
 
+		// one pixel wide in NDC, where the screen is 2 wide
 		int Index = (GFrameNumber % SequenceLength) + 1;
-		float x = (Halton(Index, 2) - 0.5f) / (float)View.RenderSize.X;
-		float y = (Halton(Index, 3) - 0.5f) / (float)View.RenderSize.Y;
+		float x = (Halton(Index, 2) - 0.5f) * 2.0f / (float)View.RenderSize.X;
+		float y = (Halton(Index, 3) - 0.5f) * 2.0f / (float)View.RenderSize.Y;
 
 		View.CameraCur.ApplyProjectionJitter(x, y);
 	}
@@ -76,7 +77,7 @@ namespace Columbus::Antialiasing
 		RENDER_GRAPH_SCOPED_COLOUR(Graph, PostProcess);
 		TextureDesc2 Desc = Graph.GetTextureDesc(Textures.FinalBeforeTonemap);
 		Desc.Usage = TextureUsage::StorageSampled;
-		Graph.CreateHistoryTexture(&Textures.History.TAAHistory, Desc, "FinalHistory");
+		Graph.CreateHistoryTexture(Textures.History.TAAHistory, Desc, "FinalHistory");
 
 		iVector2 Size = View.RenderSize;
 
@@ -103,7 +104,7 @@ namespace Columbus::Antialiasing
 			Context.DispatchComputePixels(Pipeline, { 8,8,1 }, { Size, 1 });
 		});
 
-		Graph.ExtractTexture(OutputTexture, &Textures.History.TAAHistory);
+		Graph.ExtractTexture(OutputTexture, Textures.History.TAAHistory);
 
 		return OutputTexture;
 	}

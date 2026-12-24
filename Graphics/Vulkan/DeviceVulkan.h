@@ -336,6 +336,7 @@ namespace Columbus
 
 		std::vector<ResourceDeferredDestroyVulkan<Buffer*>>       BufferDeferredDestroys;
 		std::vector<ResourceDeferredDestroyVulkan<Texture2*>>     TextureDeferredDestroys;
+		std::vector<ResourceDeferredDestroyVulkan<SPtr<Texture2>>> SharedTextureDeferredDestroys;
 		std::vector<ResourceDeferredDestroyVulkan<AccelerationStructure*>> AccelerationStructureDeferredDestroys;
 		std::vector<ResourceDeferredDestroyVulkan<VkRenderPass>>  RenderPassDeferredDestroys;
 		std::vector<ResourceDeferredDestroyVulkan<VkFramebuffer>> FramebufferDeferredDestroys;
@@ -406,6 +407,7 @@ namespace Columbus
 		void      UploadTextureMipData(Texture2* Tex, int Mip, int Layer, const void* Data);
 		void      DestroyTexture(Texture2* Tex);
 		void      DestroyTextureDeferred(Texture2* Tex);
+		void      DestroyTextureDeferred(SPtr<Texture2> Tex); // keeps the object until its image is destroyed
 		// Swaps the images (with their memory, layout, views, desc and size) of two textures, so a
 		// texture can change its image (streaming more or fewer mips) without changing identity.
 		void      SwapTextureImages(Texture2* A, Texture2* B);

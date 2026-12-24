@@ -24,6 +24,34 @@ namespace Columbus
 	};
 
 	////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+	// Histories
+
+	struct RenderGraphHistoryState;
+
+	// A texture that lasts from frame to frame. Whoever reads it next frame keeps one of these; the
+	// render graph makes the texture (RenderGraph::CreateHistoryTexture), swaps it for the one written
+	// this frame (RenderGraph::ExtractTexture) and destroys it when the owner is gone, or when no
+	// frame asked for it for a while: a feature that is turned off has nothing to clean up.
+	// Null until there is one, and again after that. Ask for the texture each frame, don't keep it.
+	class HRenderGraphHistory
+	{
+	public:
+		HRenderGraphHistory() = default;
+		HRenderGraphHistory(HRenderGraphHistory&&) = default;
+		HRenderGraphHistory& operator=(HRenderGraphHistory&&) = default;
+
+		Texture2* Get() const;
+		operator Texture2*() const { return Get(); }
+
+		// It is out of date from now on: null at once, destroyed when the GPU is done with it
+		void Release() { State.reset(); }
+
+	private:
+		friend class RenderGraph;
+		SPtr<RenderGraphHistoryState> State;
+	};
+
+	////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 	// Shader binding types definitions
 
 	template <typename T>

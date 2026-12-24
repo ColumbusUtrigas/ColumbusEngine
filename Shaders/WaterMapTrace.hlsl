@@ -182,6 +182,6 @@ void ClosestHit(inout RayPayload Payload, BuiltInTriangleIntersectionAttributes 
 	const float3 Along = (AB * UvAC.y - AC * UvAB.y) * (Area < 0 ? -1 : 1);
 	if (dot(Along.xz, Along.xz) > 1e-12)
 	{
-		Payload.Flow = normalize(Along.xz) * Mesh.WaterFlow;
+		Payload.Flow = normalize(Along.xz) * GPUScene::LoadWater(Mesh).Flow;
 	}
 }

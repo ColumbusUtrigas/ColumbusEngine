@@ -363,6 +363,12 @@ namespace Columbus
 		}
 		TextureDeferredDestroys.clear();
 
+		for (auto& Deferred : SharedTextureDeferredDestroys)
+		{
+			DestroyTexture(Deferred.Resource.get());
+		}
+		SharedTextureDeferredDestroys.clear();
+
 		for (auto& Deferred : AccelerationStructureDeferredDestroys)
 		{
 			DestroyAccelerationStructure(Deferred.Resource);
@@ -1316,6 +1322,14 @@ namespace Columbus
 		});
 	}
 
+	void DeviceVulkan::DestroyTextureDeferred(SPtr<Texture2> Tex)
+	{
+		SharedTextureDeferredDestroys.push_back(ResourceDeferredDestroyVulkan<SPtr<Texture2>> {
+			.Resource = std::move(Tex),
+			.FramesLasted = 0,
+		});
+	}
+
 	Sampler* DeviceVulkan::CreateSampler(const SamplerDesc& Desc)
 	{
 		SamplerVulkan* Result = new SamplerVulkan(Desc);
@@ -1516,6 +1530,9 @@ namespace Columbus
 		});
 		RunDeferredDestroyLogic<Texture2*>(TextureDeferredDestroys, this, [](DeviceVulkan* Dev, Texture2* Tex) {
 			Dev->DestroyTexture(Tex);
+		});
+		RunDeferredDestroyLogic<SPtr<Texture2>>(SharedTextureDeferredDestroys, this, [](DeviceVulkan* Dev, SPtr<Texture2> Tex) {
+			Dev->DestroyTexture(Tex.get());
 		});
 		RunDeferredDestroyLogic<AccelerationStructure*>(AccelerationStructureDeferredDestroys, this, [](DeviceVulkan* Dev, AccelerationStructure* AS) {
 			Dev->DestroyAccelerationStructure(AS);

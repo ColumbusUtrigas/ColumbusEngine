@@ -337,9 +337,9 @@ namespace Columbus
 			return;
 
 		const TStableSparseArray<GPUMaterialCompact>& Materials = Device->Resources->GetMaterialTable();
-		auto Mark = [this](int Slot)
+		auto Mark = [this](u16 Slot)
 		{
-			if (Slot >= 0 && Slot < GPUResources::MaxTextures)
+			if (Slot < GPUResources::MaxTextures)
 				MaterialTextures[Slot] = 1;
 		};
 		for (size_t i = 0; i < Materials.Size(); i++)
@@ -347,12 +347,14 @@ namespace Columbus
 			const GPUMaterialCompact& Material = Materials.Data()[i];
 			Mark(Material.AlbedoId);
 			Mark(Material.NormalId);
-			Mark(Material.OrmID);
+			Mark(Material.OrmId);
 			Mark(Material.EmissiveId);
-			Mark(Material.AnisotropyId);
-			Mark(Material.TransmissionColourId);
-			Mark(Material.ThinFilmId);
-			Mark(Material.CoatNormalId);
+			if (Material.GetShadingMode() == MaterialShadingMode::Water)
+				continue; // no layers
+			Mark(Material.Layers.AnisotropyId);
+			Mark(Material.Layers.TransmissionColourId);
+			Mark(Material.Layers.ThinFilmId);
+			Mark(Material.Layers.CoatNormalId);
 		}
 	}
 

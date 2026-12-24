@@ -482,7 +482,7 @@ namespace Columbus
 		Desc.ArrayLayers = WaveShapeBands * 2;
 		Desc.Format      = TextureFormat::RGBA16F;
 		Desc.Mips        = 9;
-		const bool  New         = Graph.CreateHistoryTexture(&Ocean.Shape, Desc, "Ocean Shape History");
+		const bool  New         = Graph.CreateHistoryTexture(Ocean.Shape, Desc, "Ocean Shape History");
 		const float Elapsed     = Scene.Time - Ocean.ShapeTime;
 		const bool  HasPrevious = !New && Ocean.ShapeTime >= 0 && Elapsed >= 0 && Elapsed < 0.5f;
 
@@ -565,7 +565,7 @@ namespace Columbus
 			});
 		}
 
-		Graph.ExtractTexture(Ocean.CurrentShape, &Ocean.Shape);
+		Graph.ExtractTexture(Ocean.CurrentShape, Ocean.Shape);
 		Ocean.ShapeTime = Scene.Time;
 	}
 
@@ -911,7 +911,7 @@ namespace Columbus
 				const OceanBufferHeader Header = GetOceanLayout(Ocean.Grid);
 				for (size_t i = 0; Film && i < Ocean.Oceans.size(); i++)
 				{
-					if (Context.Scene->Meshes.Data()[Ocean.Oceans[i].Mesh].WaterMap == 0)
+					if (Context.Scene->Waters[Context.Scene->Meshes.Data()[Ocean.Oceans[i].Mesh].Water].Map == 0)
 						continue; // nothing knows its beaches
 					GraphicsPipeline* FilmPipeline = GetGraphicsPipeline<WaterSurfaceShader>(Context, { 2 }, { 2 });
 					Context.CommandBuffer->BindGraphicsPipeline(FilmPipeline);

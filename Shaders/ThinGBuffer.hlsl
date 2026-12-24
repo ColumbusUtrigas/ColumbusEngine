@@ -40,15 +40,24 @@ struct _Params
 [[vk::binding(9, 2)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> OutFrontVelocity;
 #endif
 
-void Write(uint2 Pixel, float2 Normal, float Roughness, float4 Velocity)
+void WriteLobe(uint2 Pixel, float2 Normal, float Roughness)
 {
     OutNormal[Pixel]    = Normal;
     OutRoughness[Pixel] = Roughness;
-    OutVelocity[Pixel]  = Velocity;
 #if FRONT_SURFACE
     OutFrontNormal[Pixel]    = Normal;
     OutFrontRoughness[Pixel] = Roughness;
-    OutFrontVelocity[Pixel]  = Velocity;
+#endif
+}
+
+void WriteGeometry(uint2 Pixel, float2 Normal, float4 Velocity)
+{
+    OutVelocity[Pixel] = Velocity;
+#if FRONT_SURFACE
+    OutFrontVelocity[Pixel] = Velocity;
+#endif
+#if GEOMETRIC_NORMALS
+    OutGeometricNormal[Pixel] = Normal;
 #endif
 }
 
@@ -66,14 +75,16 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
     {
         // not glossy: the FFX reflection denoiser passes test roughness, not depth
         // (sky pixels read as mirrors used stale reproject outputs and fed NaNs into the history)
-        Write(Pixel, 0, 1, 0);
-#if GEOMETRIC_NORMALS
-        OutGeometricNormal[Pixel] = 0;
-#endif
+        WriteLobe(Pixel, 0, 1);
+        WriteGeometry(Pixel, 0, 0);
         return;
     }
 
-    VisBufferSurface             Surface  = LoadVisBufferSurface(Id, Pixel, float2(Parameters.Size));
+    VisBufferSurface Surface = LoadVisBufferSurface(Id, Pixel, float2(Parameters.Size));
+
+    // Before the material and decals: written last, these would hold on to registers all the way through
+    WriteGeometry(Pixel, NormalEncode(Surface.FaceNormal), VisBufferVelocity(Surface));
+
     const GPUMaterialSampledData Material = GPUScene::SampleMaterial(Surface.MaterialId, Surface.Uv1);
 
     BRDFData BRDF  = (BRDFData)0;
@@ -89,8 +100,5 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
 
     // the reflection lobe's normal: the coat's, or bent by anisotropy, see GetReflectionLobe
     const BRDFData Lobe = GetReflectionLobe(BRDF);
-    Write(Pixel, NormalEncode(Lobe.N), Lobe.Roughness, VisBufferVelocity(Surface));
-#if GEOMETRIC_NORMALS
-    OutGeometricNormal[Pixel] = NormalEncode(Surface.FaceNormal);
-#endif
+    WriteLobe(Pixel, NormalEncode(Lobe.N), Lobe.Roughness);
 }

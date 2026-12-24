@@ -110,23 +110,21 @@ void main(uint3 Id : SV_DispatchThreadID)
 	const uint Triangle = Triangles[Id.x].y;
 	const GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[ObjectId];
 
-	float3x3 NormalMatrix = (float3x3)0;
-	NormalMatrix[0] = Mesh.NormalMatrix[0].xyz;
-	NormalMatrix[1] = Mesh.NormalMatrix[1].xyz;
-	NormalMatrix[2] = Mesh.NormalMatrix[2].xyz;
+	const float3x3 NormalMatrix = MeshNormalMatrix(Mesh.Transform);
+	const float4   ScaleOffset  = Mesh.LightmapScaleOffset();
 
 	float2 P[3];
 	float3 World[3];
 	float3 Normal[3];
 	float3 Tangent[3];
 	float TangentSign = 1.0;
-	const MeshTriangle MeshTri = LoadMeshTriangle(GPUScene::GPUSceneScene[0].GeometryPool, Mesh.Geometry, Triangles[Id.x].x >> 28, Triangle);
+	const MeshTriangle MeshTri = LoadMeshTriangle(GPUScene::GPUSceneScene[0].GeometryPool, GPUScene::GetMeshGeometry(Mesh), Triangles[Id.x].x >> 28, Triangle);
 	[unroll]
 	for (int k = 0; k < 3; k++)
 	{
 		const GPUScene::Vertex V = GPUScene::FetchVertex(MeshTri, k);
-		P[k]       = (V.UV2 * Mesh.LightmapScaleOffset.xy + Mesh.LightmapScaleOffset.zw) * Params.AtlasSize;
-		World[k]   = mul(Mesh.Transform, float4(V.Position, 1)).xyz;
+		P[k]       = (V.UV2 * ScaleOffset.xy + ScaleOffset.zw) * Params.AtlasSize;
+		World[k]   = mul(Mesh.Transform, float4(V.Position, 1));
 		// Same transforms as the GBuffer vertex shader, so the sampling frame matches its normal.
 		Normal[k]  = normalize(mul(NormalMatrix, V.Normal));
 		Tangent[k] = normalize(mul(NormalMatrix, V.TangentAndSign.xyz));

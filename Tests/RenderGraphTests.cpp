@@ -227,6 +227,120 @@ static void TestGraph(const SPtr<DeviceVulkan>& Device)
 }
 
 // Optional desktop test: keep the default suite usable without a window system.
+static void TestHistories(const SPtr<DeviceVulkan>& Device)
+{
+	TextureDesc2 Desc;
+	Desc.Usage  = TextureUsage::StorageSampled | TextureUsage::RenderTargetColor;
+	Desc.Width  = 32;
+	Desc.Height = 16;
+	Desc.Format = TextureFormat::RGBA32F;
+
+	const u64 HistoriesBefore = MemoryCounter_RenderGraphHistories.Memory;
+	auto Graph = std::make_unique<RenderGraph>(Device, nullptr);
+	auto Owner = std::make_unique<HRenderGraphHistory>();
+
+	// One frame: checks that the history holds Expected, then writes Value for the next one
+	const auto Frame = [&](RenderGraph& Graph, HRenderGraphHistory* History, float Expected, float Value, bool Twice = false)
+	{
+		Device->BeginFrame();
+		Graph.Clear();
+
+		BufferDesc Read;
+		Read.Size        = 32 * 16 * 16;
+		Read.HostVisible = true;
+		Read.CpuAccess   = BufferCpuAccess::Read;
+		SPtr<Buffer> Readback(Device->CreateBuffer(Read, nullptr), [Device](Buffer* Value) { Device->DestroyBuffer(Value); delete Value; });
+		HRenderGraphHistory Second;
+
+		if (History != nullptr)
+		{
+			const bool New = Graph.CreateHistoryTexture(*History, Desc, "Test history");
+			REQUIRE_MSG(New == (Expected == 0), "a history is new only when there was none");
+			Texture2* const Last = *History;
+			RenderPassDependencies Reads(Graph.Allocator);
+			Reads.WriteBuffer(Graph.RegisterExternalBuffer(Readback.get(), "History readback"), VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+			Graph.AddPass("Read history", RenderGraphPassType::Compute, {}, Reads, [Last, Readback](RenderGraphContext& Context)
+			{
+				Context.CommandBuffer->CopyImageToBuffer(Last, Readback.get(), {}, { 32, 16, 1 }, 0, 0, {});
+			});
+
+			const auto Written = Graph.CreateTexture(Desc, "Written");
+			RenderPassParameters Raster; // an attachment: its framebuffers must go with it
+			Raster.ColorAttachments[0] = RenderPassAttachment { AttachmentLoadOp::Clear, Written, { { Value, Value, Value, Value }, 0, 0 } };
+			Graph.AddPass("Write history", RenderGraphPassType::Raster, Raster, RenderPassDependencies(Graph.Allocator), [](RenderGraphContext&) {});
+			Graph.ExtractTexture(Written, *History);
+			if (Twice)
+				Graph.ExtractTexture(Written, Second);
+		}
+
+		RenderGraphExecuteParameters Parameters;
+		Parameters.DefaultViewportSize = { 32, 16 };
+		auto Execution  = Graph.Execute(Parameters);
+		auto Completion = Device->CreateCommandBufferShared();
+		Completion->Begin();
+		Completion->End();
+		auto Fence = Device->CreateFence(false);
+		Device->Submit(Completion.get(), Fence, 1, &Execution.FinishSemaphore, 0, nullptr);
+		Device->WaitForFence(Fence, UINT64_MAX);
+
+		if (History != nullptr)
+		{
+			const float* Data = static_cast<const float*>(Device->MapBuffer(Readback.get()));
+			vmaInvalidateAllocation(Device->_Allocator, static_cast<BufferVulkan*>(Readback.get())->_Allocation, 0, Read.Size);
+			REQUIRE_MSG(Data[0] == Expected && Data[32 * 16 * 4 - 1] == Expected, "the history is what the last frame wrote");
+			Device->UnmapBuffer(Readback.get());
+		}
+		if (Twice)
+		{
+			REQUIRE_MSG(Second.Get() != nullptr && Second.Get() != History->Get(), "a texture extracted twice is copied for the second");
+		}
+		Device->EndFrame();
+	};
+
+	REQUIRE_MSG(Owner->Get() == nullptr, "an unused history is null");
+	Frame(*Graph, Owner.get(), 0, 1);
+	Texture2* const First = Owner->Get();
+	Frame(*Graph, Owner.get(), 1, 2);
+	Texture2* const Next = Owner->Get();
+	Frame(*Graph, Owner.get(), 2, 3);
+	REQUIRE_MSG(First != Next && Owner->Get() == First, "two textures take turns");
+	Frame(*Graph, Owner.get(), 3, 4, true);
+
+	// Another graph may use it: the first one keeps the texture, so that is a copy
+	{
+		Texture2* const Before = Owner->Get();
+		RenderGraph Other(Device, nullptr);
+		Frame(Other, Owner.get(), 4, 5);
+		REQUIRE_MSG(Owner->Get() == Before, "a graph doesn't take the history of another");
+		Device->QueueWaitIdle();
+	}
+	Frame(*Graph, Owner.get(), 5, 6);
+
+	// Not asked for: it goes by itself, and starts anew
+	for (int i = 0; i < MaxFramesInFlight; i++)
+	{
+		Frame(*Graph, nullptr, 0, 0);
+		REQUIRE_MSG(Owner->Get() != nullptr, "a history survives a few frames without use");
+	}
+	Frame(*Graph, nullptr, 0, 0);
+	REQUIRE_MSG(Owner->Get() == nullptr && MemoryCounter_RenderGraphHistories.Memory == HistoriesBefore, "an unused history is destroyed");
+	Frame(*Graph, Owner.get(), 0, 7);
+	Frame(*Graph, Owner.get(), 7, 8);
+
+	// It outlives its graph
+	Device->QueueWaitIdle();
+	Graph = std::make_unique<RenderGraph>(Device, nullptr);
+	Frame(*Graph, Owner.get(), 8, 9);
+
+	// Its owner goes
+	Owner.reset();
+	Frame(*Graph, nullptr, 0, 0);
+	REQUIRE_MSG(MemoryCounter_RenderGraphHistories.Memory == HistoriesBefore, "a history goes with its owner");
+	for (int i = 0; i < MaxFramesInFlight * 2; i++)
+		Frame(*Graph, nullptr, 0, 0);
+	Device->QueueWaitIdle();
+}
+
 static void TestSwapchain(const SPtr<DeviceVulkan>& Device, InstanceVulkan& Instance)
 {
 	REQUIRE_MSG(SDL_InitSubSystem(SDL_INIT_VIDEO), "SDL video initialization");
@@ -284,6 +398,7 @@ static void TestSwapchain(const SPtr<DeviceVulkan>& Device, InstanceVulkan& Inst
 TEST_CASE(RenderGraph, TextureViewRanges)           { TestRanges(); }
 TEST_CASE(RenderGraph, NativeViewsAndSamplers)      { TestNativeViews(Testing::GetDevice()); }
 TEST_CASE(RenderGraph, SubresourceHazardsAndReuse)  { TestGraph(Testing::GetDevice()); }
+TEST_CASE(RenderGraph, Histories)                   { TestHistories(Testing::GetDevice()); }
 
 // Needs a window system: run with --suite Desktop.
 TEST_CASE_EXPLICIT(Desktop, Swapchain)              { TestSwapchain(Testing::GetDevice(), Testing::GetInstance()); }

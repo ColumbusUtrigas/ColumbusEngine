@@ -430,36 +430,33 @@ namespace Columbus
 		}
 
 		// history textures
-		Graph.CreateHistoryTexture(&Result.History.Depth, DSDesc, "GBufferDS History");
-		Graph.CreateHistoryTexture(&Result.History.Normals, NormalDesc, "GBufferNormal History");
-		Graph.CreateHistoryTexture(&Result.History.Roughness, RoughnessDesc, "GBufferRoughness History");
+		Graph.CreateHistoryTexture(Result.History.Depth, DSDesc, "GBufferDS History");
+		Graph.CreateHistoryTexture(Result.History.Normals, NormalDesc, "GBufferNormal History");
+		Graph.CreateHistoryTexture(Result.History.Roughness, RoughnessDesc, "GBufferRoughness History");
 
 		return Result;
 	}
 
 	void ExtractHistorySceneTextures(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, HistorySceneTextures& HistoryTextures)
 	{
-		Graph.ExtractTexture(Textures.GBufferDS, &HistoryTextures.Depth);
+		Graph.ExtractTexture(Textures.GBufferDS, HistoryTextures.Depth);
 
 		// Only reflections want the last normals and roughness: those of the front surface
 		if (Textures.Front.HasWater())
 		{
-			Graph.ExtractTexture(Textures.Front.Depth, &HistoryTextures.FrontDepth);
-			Graph.ExtractTexture(Textures.Front.Roughness, &HistoryTextures.FrontRoughness);
-			Graph.ExtractTexture(Textures.Front.Normal, &HistoryTextures.FrontNormals);
+			Graph.ExtractTexture(Textures.Front.Depth, HistoryTextures.FrontDepth);
+			Graph.ExtractTexture(Textures.Front.Roughness, HistoryTextures.FrontRoughness);
+			Graph.ExtractTexture(Textures.Front.Normal, HistoryTextures.FrontNormals);
 			HistoryTextures.FrontSize = View.RenderSize;
 		}
 		else
 		{
 			// the front surface is the scene's: next frame reads that
-			Graph.ExtractTexture(Textures.GBufferRoughness, &HistoryTextures.Roughness);
-			Graph.ExtractTexture(Textures.GBufferNormal, &HistoryTextures.Normals);
-			for (Texture2** Front : { &HistoryTextures.FrontDepth, &HistoryTextures.FrontRoughness, &HistoryTextures.FrontNormals })
-			{
-				if (*Front != nullptr)
-					Graph.Device->DestroyTextureDeferred(*Front);
-				*Front = nullptr;
-			}
+			Graph.ExtractTexture(Textures.GBufferRoughness, HistoryTextures.Roughness);
+			Graph.ExtractTexture(Textures.GBufferNormal, HistoryTextures.Normals);
+			HistoryTextures.FrontDepth.Release();
+			HistoryTextures.FrontRoughness.Release();
+			HistoryTextures.FrontNormals.Release();
 		}
 	}
 
@@ -473,28 +470,6 @@ namespace Columbus
 		}
 		HZBValid = false;
 		HZBRenderSize = iVector2(0, 0);
-
-		Device->DestroyTexture(Depth);
-		Device->DestroyTexture(Roughness);
-		Device->DestroyTexture(Normals);
-		Device->DestroyTexture(FrontDepth);
-		Device->DestroyTexture(FrontRoughness);
-		Device->DestroyTexture(FrontNormals);
-		Device->DestroyTexture(VolumetricFogFroxels);
-		Device->DestroyTexture(TAAHistory);
-		Device->DestroyTexture(RTReflectionsRadiance);
-		Device->DestroyTexture(SceneColour);
-		RTGI_History.Destroy(Device);
-		Depth = nullptr;
-		Roughness = nullptr;
-		Normals = nullptr;
-		FrontDepth = nullptr;
-		FrontRoughness = nullptr;
-		FrontNormals = nullptr;
-		VolumetricFogFroxels = nullptr;
-		TAAHistory = nullptr;
-		RTReflectionsRadiance = nullptr;
-		SceneColour = nullptr;
 	}
 
 	// Draws a view's visible clusters (CullClusters): the main view (0) or its phase two view, a pipeline per bin

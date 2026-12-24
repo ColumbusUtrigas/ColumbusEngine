@@ -5,8 +5,10 @@
 #include "Core/Assert.h"
 #include "Math/MathUtil.h"
 #include "System/Log.h"
+#include "Common/Float/Float.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 DECLARE_MEMORY_PROFILING_COUNTER(MemoryCounter_SceneMeshes); // World.cpp
@@ -580,88 +582,107 @@ namespace Columbus
 		return Presets;
 	}
 
+	u32 PackSharedExponent(const Vector3& Colour)
+	{
+		const auto Channel = [](float Value) { return Value > 0 ? Math::Min(Value, 65408.0f) : 0.0f; }; // and no NaN
+		const float R = Channel(Colour.X), G = Channel(Colour.Y), B = Channel(Colour.Z);
+		const float Most = Math::Max(R, Math::Max(G, B));
+		if (Most <= 0)
+			return 0;
+
+		int Exponent = std::max((int)std::floor(std::log2(Most)), -16) + 16;
+		if (std::lround(std::ldexp(Most, 24 - Exponent)) > 511) // rounded up to the next power of two
+			Exponent++;
+		const auto Mantissa = [&](float Value) { return (u32)std::min(std::lround(std::ldexp(Value, 24 - Exponent)), 511l); };
+		return Mantissa(R) | Mantissa(G) << 9 | Mantissa(B) << 18 | (u32)Exponent << 27;
+	}
+
+	Vector3 UnpackSharedExponent(u32 Packed)
+	{
+		const float Scale = std::ldexp(1.0f, (int)(Packed >> 27) - 24);
+		return Vector3((Packed & 511) * Scale, ((Packed >> 9) & 511) * Scale, ((Packed >> 18) & 511) * Scale);
+	}
+
 	GPUMaterialCompact GPUResources::PackMaterial(const Material& Mat) const
 	{
+		const auto Saturate = [](float Value) { return Math::Clamp(Value, 0.0f, 1.0f); };
+		const auto Byte     = [&](float Value) { return (u8)(Saturate(Value) * 255.0f + 0.5f); };
+		const auto Root     = [&](float Value) { return Byte(std::sqrt(Saturate(Value))); };
+		const auto Half     = [](float Value) { return (u16)Float32to16(Float32{ .f = Math::Clamp(Value, 0.0f, 65504.0f) }).u; };
+
 		if (Mat.ShadingMode == MaterialShadingMode::Water)
 		{
 			// The colour and roughness are also what rays that hit the water see
 			const MaterialWaterSettings& Water = Mat.Water;
-			const auto Colour = [](float Value) { return Math::Clamp(Value, 0.0f, 1.0f); };
+			const float Clarity = Math::Max(Water.Clarity, 0.01f);
+			const auto  Lost    = [&](float Tint) { return -std::log(Math::Clamp(Tint, 0.001f, 0.999f)) / Clarity; };
 
 			GPUMaterialCompact Packed{};
-			Packed.AlbedoFactor = Vector4(Colour(Water.Colour.X), Colour(Water.Colour.Y), Colour(Water.Colour.Z), 1);
-			Packed.AlbedoId = Packed.NormalId = Packed.OrmID = Packed.EmissiveId = InvalidSlot;
-			Packed.AnisotropyId = Packed.TransmissionColourId = Packed.ThinFilmId = Packed.CoatNormalId = InvalidSlot;
-			Packed.Roughness            = 0.05f;
-			Packed.ShadingMode          = (int)Mat.ShadingMode;
-			Packed.TransmissionColour   = Vector3(Colour(Water.Tint.X), Colour(Water.Tint.Y), Colour(Water.Tint.Z));
-			Packed.ThinFilmThicknessMin = Math::Max(Water.Clarity, 0.01f);
-			Packed.ThinFilmThicknessMax = Math::Clamp(Water.Ripples, 0.0f, 4.0f);
-			Packed.GlintDensity         = Math::Max(Water.ShoreFade, 0.0f);
-			Packed.GlintRoughness       = Math::Clamp(Water.MaxRoughness / MaterialWaterSettings::Roughest, 0.1f, 1.0f); // at a tenth it is a mirror already, and the shading has to get back from it
+			Packed.Albedo[0]    = Half(Saturate(Water.Colour.X));
+			Packed.Albedo[1]    = Half(Saturate(Water.Colour.Y));
+			Packed.Albedo[2]    = Half(Saturate(Water.Colour.Z));
+			Packed.Albedo[3]    = Half(1);
+			Packed.AlbedoId     = Packed.NormalId = Packed.OrmId = Packed.EmissiveId = (u16)InvalidSlot;
+			Packed.Roughness    = Byte(0.05f);
+			Packed.ModeAndFlags = (u8)Mat.ShadingMode;
+			Packed.Water = {
+				.Extinction = { Lost(Water.Tint.X), Lost(Water.Tint.Y), Lost(Water.Tint.Z) },
+				.Ripples    = Math::Clamp(Water.Ripples, 0.0f, 4.0f),
+				.ShoreFade  = Math::Max(Water.ShoreFade, 0.0f),
+				.Smoother   = Math::Clamp(Water.MaxRoughness / MaterialWaterSettings::Roughest, 0.1f, 1.0f), // at a tenth it is a mirror already, and the shading has to get back from it
+			};
 			return Packed;
 		}
 
-		const auto TextureSlot = [this](const AssetRef<Texture2>& Ref) -> int
+		const auto TextureSlot = [this](const AssetRef<Texture2>& Ref)
 		{
 			const Texture2* Texture = Ref.Get();
-			return Texture != nullptr ? Slot(Texture->GPU) : InvalidSlot;
+			return (u16)(Texture != nullptr ? Slot(Texture->GPU) : InvalidSlot);
 		};
 
-		const auto Saturate = [](float Value) { return Math::Clamp(Value, 0.0f, 1.0f); };
-		const auto SaturateColour = [](const Vector3& Value)
-		{
-			return Vector3(Math::Clamp(Value.X, 0.0f, 1.0f), Math::Clamp(Value.Y, 0.0f, 1.0f), Math::Clamp(Value.Z, 0.0f, 1.0f));
-		};
-
-		int Flags = 0;
+		u32 Flags = 0;
 		if (Mat.TwoSided)          Flags |= GPUMATERIAL_FLAG_TWO_SIDED;
 		if (Mat.Transmission > 0)  Flags |= GPUMATERIAL_FLAG_TRANSMISSION;
 		if (Mat.CoatWeight > 0 || Mat.ThinFilmWeight > 0 || Mat.Anisotropy > 0) Flags |= GPUMATERIAL_FLAG_LAYERS;
 		if (Mat.GlintWeight > 0 || Mat.Retroreflectivity > 0)                    Flags |= GPUMATERIAL_FLAG_GLINTS_RETRO;
 
 		const float ThinFilmMin = Math::Max(Mat.ThinFilmThicknessMin, 0.0f);
-
-		const auto Byte = [&](float Value, int Shift) { return u32(Saturate(Value) * 255.0f + 0.5f) << Shift; };
+		const float Turns       = Mat.AnisotropyRotation / (2 * Math::FPi);
 		const MaterialDecalSettings& Decal = Mat.Decal;
 
 		return GPUMaterialCompact{
-			.AlbedoFactor   = Mat.AlbedoFactor,
-			.EmissiveFactor = Mat.EmissiveFactor,
-			.AlbedoId       = TextureSlot(Mat.Albedo),
-			.NormalId       = TextureSlot(Mat.Normal),
-			.OrmID          = TextureSlot(Mat.Orm),
-			.EmissiveId     = TextureSlot(Mat.Emissive),
-			.Roughness      = Mat.Roughness,
-			.Metallic       = Mat.Metallic,
-			.Flags          = Flags,
-			.ShadingMode    = (int)Mat.ShadingMode,
-			.AlphaCutoff    = Mat.AlphaCutoff,
-			.CoatWeight        = Math::Clamp(Mat.CoatWeight, 0.0f, 1.0f),
-			.CoatRoughness     = Math::Clamp(Mat.CoatRoughness, 0.0f, 1.0f),
-			.Retroreflectivity = Math::Clamp(Mat.Retroreflectivity, 0.0f, 1.0f),
-			.CoatColour           = SaturateColour(Mat.CoatColour),
-			.OcclusionStrength    = Saturate(Mat.OcclusionStrength),
-			.TransmissionColour   = SaturateColour(Mat.TransmissionColour),
-			.Transmission         = Saturate(Mat.Transmission),
-			.Anisotropy           = Saturate(Mat.Anisotropy),
-			.AnisotropyRotation   = Mat.AnisotropyRotation,
-			.ThinFilmWeight       = Saturate(Mat.ThinFilmWeight),
-			.ThinFilmIOR          = Math::Max(Mat.ThinFilmIOR, 1.0f),
-			.ThinFilmThicknessMin = ThinFilmMin,
-			.ThinFilmThicknessMax = Math::Max(Mat.ThinFilmThicknessMax, ThinFilmMin),
-			.GlintWeight          = Saturate(Mat.GlintWeight),
-			.GlintDensity         = Math::Clamp(Mat.GlintDensity, 0.0f, 50.0f),
-			.GlintRoughness       = Math::Clamp(Mat.GlintRoughness, 0.0001f, 1.0f),
-			.AnisotropyId         = TextureSlot(Mat.AnisotropyTexture),
-			.TransmissionColourId = TextureSlot(Mat.TransmissionColourTexture),
-			.ThinFilmId           = TextureSlot(Mat.ThinFilmTexture),
-			.CoatNormalId         = TextureSlot(Mat.CoatNormal),
-			.DecalStrengths       = {
-				Byte(Decal.Albedo, 0) | Byte(Decal.Normal, 8) | Byte(Decal.Roughness, 16) | Byte(Decal.Metallic, 24),
-				Byte(Decal.Occlusion, 0) | Byte(Decal.Emissive, 8) | Byte(Decal.Layers, 16),
+			.Albedo     = { Half(Mat.AlbedoFactor.X), Half(Mat.AlbedoFactor.Y), Half(Mat.AlbedoFactor.Z), Half(Mat.AlbedoFactor.W) },
+			.Emissive   = PackSharedExponent(Mat.EmissiveFactor.XYZ()),
+			.AlbedoId   = TextureSlot(Mat.Albedo),
+			.NormalId   = TextureSlot(Mat.Normal),
+			.OrmId      = TextureSlot(Mat.Orm),
+			.EmissiveId = TextureSlot(Mat.Emissive),
+			.Roughness         = Byte(Mat.Roughness),
+			.Metallic          = Byte(Mat.Metallic),
+			.AlphaCutoff       = (u8)std::ceil(Saturate(Mat.AlphaCutoff) * 255.0f - 1e-3f),
+			.OcclusionStrength = Byte(Mat.OcclusionStrength),
+			.ModeAndFlags      = u8((u32)Mat.ShadingMode | Flags << 3),
+			.DecalStrengths    = { Byte(Decal.Occlusion), Byte(Decal.Emissive), Byte(Decal.Layers), Byte(Decal.Albedo), Byte(Decal.Normal), Byte(Decal.Roughness), Byte(Decal.Metallic) },
+			.Layers = {
+				.CoatColour           = { Root(Mat.CoatColour.X), Root(Mat.CoatColour.Y), Root(Mat.CoatColour.Z) },
+				.CoatWeight           = Byte(Mat.CoatWeight),
+				.TransmissionColour   = { Root(Mat.TransmissionColour.X), Root(Mat.TransmissionColour.Y), Root(Mat.TransmissionColour.Z) },
+				.Transmission         = Byte(Mat.Transmission),
+				.CoatRoughness        = Root(Mat.CoatRoughness),
+				.Retroreflectivity    = Byte(Mat.Retroreflectivity),
+				.Anisotropy           = Byte(Mat.Anisotropy),
+				.AnisotropyRotation   = (u8)std::lround((Turns - std::floor(Turns)) * 256.0f), // a whole turn is 0
+				.ThinFilmThickness    = { Half(ThinFilmMin), Half(Math::Max(Mat.ThinFilmThicknessMax, ThinFilmMin)) },
+				.ThinFilmWeight       = Byte(Mat.ThinFilmWeight),
+				.ThinFilmIOR          = (u8)std::lround(Math::Clamp(Mat.ThinFilmIOR - 1.0f, 0.0f, 2.55f) * 100.0f),
+				.GlintWeight          = Root(Mat.GlintWeight),
+				.GlintRoughness       = Root(Math::Max(Mat.GlintRoughness, 0.0001f)),
+				.GlintDensity         = Half(Math::Min(Mat.GlintDensity, 50.0f)),
+				.CoatNormalId         = TextureSlot(Mat.CoatNormal),
+				.AnisotropyId         = TextureSlot(Mat.AnisotropyTexture),
+				.TransmissionColourId = TextureSlot(Mat.TransmissionColourTexture),
+				.ThinFilmId           = TextureSlot(Mat.ThinFilmTexture),
 			},
-			._Pad                 = {},
 		};
 	}
 

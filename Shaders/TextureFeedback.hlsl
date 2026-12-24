@@ -50,14 +50,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
 	// what SampleMaterial samples, under the same conditions
 	const GPUSceneMaterialCompact Material = GPUScene::GPUSceneMaterials[NonUniformResourceIndex(Surface.MaterialId)];
-	ReportTexture(Material.AlbedoId,   Surface.Uv1);
-	ReportTexture(Material.EmissiveId, Surface.Uv1);
-	ReportTexture(Material.NormalId,   Surface.Uv1);
-	ReportTexture(Material.OrmId,      Surface.Uv1);
-	if (Material.CoatWeight > 0)     ReportTexture(Material.CoatNormalId,         Surface.Uv1);
-	if (Material.Anisotropy > 0)     ReportTexture(Material.AnisotropyId,         Surface.Uv1);
-	if (Material.Transmission > 0)   ReportTexture(Material.TransmissionColourId, Surface.Uv1);
-	if (Material.ThinFilmWeight > 0) ReportTexture(Material.ThinFilmId,           Surface.Uv1);
+	ReportTexture(Material.AlbedoId(),   Surface.Uv1);
+	ReportTexture(Material.EmissiveId(), Surface.Uv1);
+	ReportTexture(Material.NormalId(),   Surface.Uv1);
+	ReportTexture(Material.OrmId(),      Surface.Uv1);
+	const bool Layers = (Material.Flags() & GPUMATERIAL_FLAG_LAYERS) != 0;
+	if (Layers && Material.CoatWeight() > 0)     ReportTexture(Material.CoatNormalId(),         Surface.Uv1);
+	if (Layers && Material.Anisotropy() > 0)     ReportTexture(Material.AnisotropyId(),         Surface.Uv1);
+	if ((Material.Flags() & GPUMATERIAL_FLAG_TRANSMISSION) != 0) ReportTexture(Material.TransmissionColourId(), Surface.Uv1);
+	if (Layers && Material.ThinFilmWeight() > 0) ReportTexture(Material.ThinFilmId(),           Surface.Uv1);
 
 	// the decals over the pixel, at their own projected coordinates; the layers' textures are not
 	// blended by decals
@@ -78,10 +79,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
 				if (GetDecalCoords(Decal, Surface, UV))
 				{
 					const GPUSceneMaterialCompact DecalMaterial = GPUScene::GPUSceneMaterials[Decal.MaterialId];
-					ReportTexture(DecalMaterial.AlbedoId,   UV);
-					ReportTexture(DecalMaterial.NormalId,   UV);
-					ReportTexture(DecalMaterial.OrmId,      UV);
-					ReportTexture(DecalMaterial.EmissiveId, UV);
+					ReportTexture(DecalMaterial.AlbedoId(),   UV);
+					ReportTexture(DecalMaterial.NormalId(),   UV);
+					ReportTexture(DecalMaterial.OrmId(),      UV);
+					ReportTexture(DecalMaterial.EmissiveId(), UV);
 				}
 			}
 		}

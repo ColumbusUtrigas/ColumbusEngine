@@ -638,7 +638,7 @@ namespace Columbus
 				for (const GPUFoliageLayer::Primitive& Primitive : Layer.Primitives)
 				{
 					const int Slot = Resources.Slot(Primitive.Material);
-					Prototypes.push_back({ Primitive.Resource->Geometry, Slot == GPUResources::InvalidSlot ? -1 : Slot, (u32)Capacity });
+					Prototypes.push_back({ Resources.GetGeometryOffset(Primitive.Resource->Geometry), Slot == GPUResources::InvalidSlot ? -1 : Slot, (u32)Capacity });
 					Frame.Materials.push_back(Primitive.Material);
 
 					u32 DrawCount = 0;

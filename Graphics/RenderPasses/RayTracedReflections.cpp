@@ -428,22 +428,20 @@ namespace Columbus
 
 	void KeepSceneForReflections(RenderGraph& Graph, SceneTextures& Textures, EReflectionSource Source)
 	{
-		Texture2*& Kept = Textures.History.SceneColour;
+		HRenderGraphHistory& Kept = Textures.History.SceneColour;
 		if (Source != EReflectionSource::Screen && Source != EReflectionSource::ScreenAndRays)
 		{
-			if (Kept != nullptr)
-				Graph.Device->DestroyTextureDeferred(Kept);
-			Kept = nullptr;
+			Kept.Release();
 			return;
 		}
 
 		// Copied right here and not extracted: that is at the end of the frame, with glass drawn over it
 		const TextureDesc2 Desc = Graph.GetTextureDesc(Textures.FinalBeforeTonemap);
-		Graph.CreateHistoryTexture(&Kept, Desc, "Scene For Reflections");
+		Graph.CreateHistoryTexture(Kept, Desc, "Scene For Reflections");
 
 		RenderPassDependencies Dependencies(Graph.Allocator);
 		Dependencies.Read(Textures.FinalBeforeTonemap, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-		Graph.AddPass("Scene For Reflections", RenderGraphPassType::Compute, {}, Dependencies, [From = Textures.FinalBeforeTonemap, To = Kept, Size = iVector3((int)Desc.Width, (int)Desc.Height, 1)](RenderGraphContext& Context)
+		Graph.AddPass("Scene For Reflections", RenderGraphPassType::Compute, {}, Dependencies, [From = Textures.FinalBeforeTonemap, To = Kept.Get(), Size = iVector3((int)Desc.Width, (int)Desc.Height, 1)](RenderGraphContext& Context)
 		{
 			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterScreenReflectionsCopy, Context);
 			Context.CommandBuffer->TransitionImageLayout(To, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -632,7 +630,7 @@ namespace Columbus
 		}
 
 		{
-			const bool Begun = Graph.CreateHistoryTexture(&Textures.History.RTReflectionsRadiance, Desc, "Reflections History");
+			const bool Begun = Graph.CreateHistoryTexture(Textures.History.RTReflectionsRadiance, Desc, "Reflections History");
 
 			ReflectionsBlendShader::Parameters Params;
 			Params.Current         = Combined;
@@ -657,7 +655,7 @@ namespace Columbus
 				.MaxRoughness = CVar_MaxRoughness.GetValue(),
 			};
 			AddReflectionsPass<ReflectionsBlendShader>(Graph, "Reflections Blend", Params, View.RenderSize, GpuCounterReflectionsBlend);
-			Graph.ExtractTexture(Blended, &Textures.History.RTReflectionsRadiance);
+			Graph.ExtractTexture(Blended, Textures.History.RTReflectionsRadiance);
 		}
 
 		if (!Blur)
@@ -693,7 +691,7 @@ namespace Columbus
 			.Format = TextureFormat::RGBA16F,
 		};
 		const bool Stands = (View.CameraCur.Pos - View.CameraPrev.Pos).Length() == 0.0f && (View.CameraCur.Direction() - View.CameraPrev.Direction()).Length() == 0.0f;
-		const bool Begun  = Graph.CreateHistoryTexture(&Textures.History.RTReflectionsRadiance, Desc, "Reflections History");
+		const bool Begun  = Graph.CreateHistoryTexture(Textures.History.RTReflectionsRadiance, Desc, "Reflections History");
 		const RenderGraphTextureRef Average = Graph.CreateTexture(Desc, "Reflections");
 
 		ReflectionsAverageShader::Parameters Params;
@@ -702,7 +700,7 @@ namespace Columbus
 		Params.Output          = Average;
 		Params.Constants.Value = { .Size = View.RenderSize, .Begin = HasHistory && !Begun && Stands ? 0u : 1u };
 		AddReflectionsPass<ReflectionsAverageShader>(Graph, "Reflections Average", Params, View.RenderSize, GpuCounterReflectionsBlend);
-		Graph.ExtractTexture(Average, &Textures.History.RTReflectionsRadiance);
+		Graph.ExtractTexture(Average, Textures.History.RTReflectionsRadiance);
 		return Average;
 	}
 

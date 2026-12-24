@@ -34,10 +34,10 @@ VertexOutput VSMain(uint VertexId : SV_VertexID, uint InstanceId : SV_InstanceID
 	const GPUScene::ClusterVertexSource Source = GPUScene::LoadClusterVertexSource(Mesh, ClusterId);
 	const float3 Position = GPUScene::FetchClusterPosition(Source, VertexId);
 	VertexOutput Output;
-	Output.Position = mul(Parameters.WorldToClip, mul(Mesh.Transform, float4(Position, 1))) * float4(1, -1, 1, 1);
+	Output.Position = mul(Parameters.WorldToClip, float4(mul(Mesh.Transform, float4(Position, 1)), 1)) * float4(1, -1, 1, 1);
 #if ALPHA_MASKED
 	Output.UV         = GPUScene::FetchClusterUV(Source, VertexId);
-	Output.MaterialId = Mesh.MaterialId;
+	Output.MaterialId = Mesh.MaterialId();
 #endif
 	return Output;
 }
@@ -46,6 +46,6 @@ VertexOutput VSMain(uint VertexId : SV_VertexID, uint InstanceId : SV_InstanceID
 void PSMain(VertexOutput Input)
 {
 	GPUSceneMaterialCompact Material = GPUScene::GPUSceneMaterials[Input.MaterialId];
-	clip(GPUScene::SampleMaterialAlpha(Material, Input.UV) - Material.AlphaCutoff);
+	clip(GPUScene::SampleMaterialAlpha(Material, Input.UV) - Material.AlphaCutoff());
 }
 #endif

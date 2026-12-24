@@ -43,6 +43,7 @@ namespace Columbus
 		std::vector<HStableMeshId> Primitives;
 		std::vector<Matrix> SkinMatrices;
 		std::vector<float> MorphWeights;
+		u32 Water = 0; // in GPUScene::Waters, its own
 
 		u64 SkinMatricesAddress = 0;
 		u32 SkinMatrixCount = 0;
@@ -85,10 +86,8 @@ namespace Columbus
 		bool CastShadows        = true; // into shadow maps and shadow rays, see AMeshInstance::CastShadows
 		bool VisibleInMainView  = true; // off: only its shadow is seen, see AMeshInstance::VisibleInMainView
 		u32  DecalLayers        = 1;    // HDecalLayers it receives
-		float WaterFlow         = 0;    // m/s along the mesh's U, see AWater
-		u32   WaterExtent       = 0;    // halves: kilometres open to the wind, metres deep, see AWater
+		u32   Water             = 0;    // in GPUScene::Waters
 		bool  Ocean             = false; // AWater::Ocean
-		u64   WaterMap          = 0;    // the address of its baked shores (HWaterMap), 0 without
 		u8    OceanSlot         = 0;    // 1 + its place in HOceanGrid's buffer this frame, 0 while its flat mesh is drawn
 		bool MotionHistoryValid = false;
 
@@ -108,31 +107,49 @@ namespace Columbus
 		bool CastShadows = true;
 		bool VisibleInMainView = true;
 		u32  DecalLayers = 1;
-		float WaterFlow = 0;
+		float WaterFlow = 0;   // GPUWaterCompact
 		u32   WaterExtent = 0;
 		bool  Ocean = false;
 		u64   WaterMap = 0;
 	};
 
-	// Shader-visible packed primitive record uploaded into GPUScene.MeshesBuffer.
-	struct GPUSceneMeshCompact
+	// The three rows of an affine transform that aren't always 0, 0, 0, 1
+	struct GPUMatrix3x4
 	{
-		Matrix Transform;
-		Matrix PrevTransform;
-		Matrix NormalMatrix;
+		Vector4 Rows[3];
 
-		u64 GeometryAddress; // GPUMeshGeometry: the mesh's streams, LODs and clusters (a deformed instance's own copy); 0 without
-		int MaterialId;
-		int LightmapId;
-
-		u32 Flags; // GPUSCENE_MESH_FLAG_*, GPUScene.hlsli: motion history valid, deformed, casts shadows, shadow only; bits 8-15 decal layers received, 16-18 OceanSlot
-		u32 LightmapAtlasSize;
-		float WaterFlow;
-		u32 WaterExtent;
-		Vector4 LightmapScaleOffset; // of water, which has no lightmap: X and Y are the bits of WaterMap
+		GPUMatrix3x4() = default;
+		GPUMatrix3x4(const Matrix& M) : Rows{ M.Row0, M.Row1, M.Row2 } {}
 	};
 
-	static_assert(sizeof(GPUSceneMeshCompact) == 240, "GPUSceneMeshCompact must match shader layout");
+	// Shader-visible packed primitive record uploaded into GPUScene.MeshesBuffer. Where it was last frame is in
+	// GPUScene.PreviousTransformsBuffer at the same index, for those with GPUSCENE_MESH_FLAG_MOVED.
+	struct GPUSceneMeshCompact
+	{
+		GPUMatrix3x4 Transform;
+		u32 Geometry;     // GPUMeshGeometry in the geometry pool, bytes: the mesh's streams, LODs and clusters (a deformed instance's own copy); 0 without
+		u16 MaterialId;   // 0xFFFF without
+		u16 Flags;        // GPUSCENE_MESH_FLAG_*, GPUScene.hlsli: motion history valid, deformed, casts shadows, shadow only; bits 4-6 OceanSlot, 7 moved, 8-15 decal layers received
+		u32 Placement[2]; // in the lightmap, PackLightmapPlacement; of water, which has none: no lightmap and its number in GPUScene.WatersBuffer
+	};
+
+	static_assert(sizeof(GPUSceneMeshCompact) == 64, "GPUSceneMeshCompact must match shader layout");
+
+	// A square of a lightmap atlas, in texels, from ScaleOffset (atlas UV = UV2 * xy + zw). TextureId is the atlas's
+	// bindless slot, -1 while it isn't baked. LightmapTexture() and the others in GPUScene.hlsli read it.
+	void PackLightmapPlacement(int TextureId, int AtlasSize, const Vector4& ScaleOffset, u32 (&Out)[2]);
+
+	// A water, see AWater. Uploaded into GPUScene.WatersBuffer
+	struct GPUWaterCompact
+	{
+		u64   Map    = 0; // the address of its baked shores (HWaterMap), 0 without
+		float Flow   = 0; // m/s along the mesh's U
+		u32   Extent = 0; // halves: kilometres open to the wind, metres deep
+
+		bool operator==(const GPUWaterCompact&) const = default;
+	};
+
+	static_assert(sizeof(GPUWaterCompact) == 16);
 
 	struct GPUCamera
 	{
@@ -355,7 +372,7 @@ namespace Columbus
 		HGPUBLAS BLAS[MaxOceans];    // made when rays first ask for it
 		u32      FramesSinceBuild[MaxOceans]{};
 
-		Texture2* Shape = nullptr;   // the last frame's waves, WAVES_SHAPE in WaterWaves.hlsl
+		HRenderGraphHistory Shape;   // the last frame's waves, WAVES_SHAPE in WaterWaves.hlsl
 		float     ShapeTime = -1.0f;
 
 		// This frame, from PrepareOcean on
@@ -511,13 +528,13 @@ namespace Columbus
 	// the culling fills the draws in, see PASS 4 of ClusterCulling.hlsl
 	struct GPUFoliagePrototypeCompact
 	{
-		u64 Geometry; // the mesh's GPUMeshGeometry header
+		u32 Geometry; // the mesh's GPUMeshGeometry header in the geometry pool, bytes
 		i32 MaterialId;
 		u32 InstanceCapacity = 0; // cluster slots per draw
 		u32 FirstDraw = 0;        // in the cluster draw arguments
 		u32 FirstSlot = 0;        // its draws' cluster slots, one draw's after the other's
 	};
-	static_assert(sizeof(GPUFoliagePrototypeCompact) == 24);
+	static_assert(sizeof(GPUFoliagePrototypeCompact) == 20);
 
 	struct GPUFoliageVolumeCompact
 	{
@@ -602,6 +619,7 @@ namespace Columbus
 		static constexpr int MaxMorphWeights = 65536;
 		static constexpr int MaxFoliageVolumes    = 256;
 		static constexpr int MaxFoliagePrototypes = 4096; // primitives of all layers in view
+		static constexpr int MaxWaters            = 4096;
 
 		AccelerationStructure* TLAS = nullptr;
 
@@ -643,6 +661,8 @@ namespace Columbus
 		Buffer* SceneBuffer = nullptr;
 		Buffer* LightsBuffer = nullptr;
 		Buffer* MeshesBuffer = nullptr;
+		Buffer* PreviousTransformsBuffer = nullptr; // GPUMatrix3x4 per mesh, as MeshesBuffer
+		Buffer* WatersBuffer = nullptr;
 		Buffer* DecalsBuffers = nullptr;
 		Buffer* SkinMatricesBuffer = nullptr;
 		Buffer* MorphWeightsBuffer = nullptr;
@@ -723,6 +743,13 @@ namespace Columbus
 		bool bMeshRecordsLost     = false;           // a new, empty MeshesBuffer: all are written
 		bool bMeshRecordsUploaded = false;           // this frame
 		std::vector<GPUSceneMeshCompact> CheckedMeshRecords; // what MeshesBuffer holds, only with r.Mesh.CheckRecords
+		std::vector<GPUMatrix3x4>        CheckedPrevious;    // and PreviousTransformsBuffer
+
+		// Meshes know their water by its number here; 0 is for all that isn't one
+		std::vector<GPUWaterCompact> Waters = std::vector<GPUWaterCompact>(1);
+		std::vector<u32>             FreeWaters;
+		bool                         bWatersChanged = true;
+		u32 SetWater(u32 Number, const GPUWaterCompact& Water); // the number that has it now: another when it starts or stops being water
 
 		// Skinned or morphed ones: the only ones the frame's bones, weights and deforms go through
 		std::vector<HStableMeshInstanceId> DeformingInstances;

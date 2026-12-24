@@ -37,20 +37,17 @@ VS_TO_PS VSMain(uint VertexId : SV_VertexID, uint ClusterId : SV_InstanceID)
     GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[Parameters.ObjectId];
     GPUScene::Vertex Vertex = GPUScene::FetchClusterVertex(GPUScene::LoadClusterVertexSource(Mesh, ClusterId), VertexId);
 
-    float3x3 NormalMatrix = (float3x3) 0;
-    NormalMatrix[0] = Mesh.NormalMatrix[0].xyz;
-    NormalMatrix[1] = Mesh.NormalMatrix[1].xyz;
-    NormalMatrix[2] = Mesh.NormalMatrix[2].xyz;
+    const float3x3 NormalMatrix = MeshNormalMatrix(Mesh.Transform);
 
     Out.Normal = normalize(mul(NormalMatrix, Vertex.Normal));
     Out.Tangent = normalize(mul(NormalMatrix, Vertex.TangentAndSign.xyz));
     Out.Bitangent = cross(Out.Normal, Out.Tangent) * Vertex.TangentAndSign.w;
 
-    float4 TransformedPos = mul(Mesh.Transform, float4(Vertex.Position, 1));
+    float4 TransformedPos = float4(mul(Mesh.Transform, float4(Vertex.Position, 1)), 1);
     Out.WorldPos = TransformedPos.xyz;
     Out.Pos = mul(GPUScene::GPUSceneScene[0].CameraCur.ViewProjectionMatrix, TransformedPos) * float4(1, -1, 1, 1);
     Out.Uv = Vertex.UV;
-    Out.MaterialId = Mesh.MaterialId;
+    Out.MaterialId = Mesh.MaterialId();
 
     return Out;
 }

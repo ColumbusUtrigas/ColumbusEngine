@@ -44,8 +44,7 @@ uint GetDecalTileWordCount(uint DecalsCount)
 float GetDecalStrength(GPUSceneMaterialCompact Material, uint Channel)
 {
 	const uint Index = firstbitlow(Channel);
-	const uint Word  = Index < 4 ? Material.DecalStrengths0 : Material.DecalStrengths1;
-	return float((Word >> ((Index & 3) * 8)) & 0xFF) / 255.0;
+	return Index < 4 ? UnpackByte(Material.DecalStrengths, Index) : UnpackByte(Material.ModeAndDecal, Index - 3);
 }
 
 #if defined(DECALS_BINDING)
@@ -128,18 +127,18 @@ void ApplyDecal(GPUSceneDecal Decal, inout DecalSurface Result, VisBufferSurface
 	const GPUSceneMaterialCompact Material = GPUScene::GPUSceneMaterials[Decal.MaterialId];
 
 	const float StrengthAlbedo = (Channels & DECAL_CHANNEL_ALBEDO) != 0 ? GetDecalStrength(Material, DECAL_CHANNEL_ALBEDO) : 0;
-	float4 Albedo = Material.AlbedoFactor;
-	if (Material.ShadingMode != MATERIAL_SHADING_OPAQUE || StrengthAlbedo > 0)
+	float4 Albedo = Material.AlbedoFactor();
+	if (Material.ShadingMode() != MATERIAL_SHADING_OPAQUE || StrengthAlbedo > 0)
 	{
-		Albedo *= GPUScene::SampleTextureWithDefault(Material.AlbedoId, UV, float4(1, 1, 1, 1));
+		Albedo *= GPUScene::SampleTextureWithDefault(Material.AlbedoId(), UV, float4(1, 1, 1, 1));
 	}
 
 	// coverage by the shading mode: Opaque fills the box, Masked cuts, the others blend by alpha
-	if (Material.ShadingMode == MATERIAL_SHADING_MASKED)
+	if (Material.ShadingMode() == MATERIAL_SHADING_MASKED)
 	{
-		Coverage *= Albedo.a >= Material.AlphaCutoff ? 1.0 : 0.0;
+		Coverage *= Albedo.a >= Material.AlphaCutoff() ? 1.0 : 0.0;
 	}
-	else if (Material.ShadingMode != MATERIAL_SHADING_OPAQUE)
+	else if (Material.ShadingMode() != MATERIAL_SHADING_OPAQUE)
 	{
 		Coverage *= saturate(Albedo.a);
 	}
@@ -158,7 +157,7 @@ void ApplyDecal(GPUSceneDecal Decal, inout DecalSurface Result, VisBufferSurface
 		const float3 N         = Result.Normal;
 		const float3 T         = normalize(Tangent - N * dot(N, Tangent) + 1e-6);
 		const float3 B         = cross(N, T) * (dot(cross(N, T), DecalAxis(Decal.Model, 2)) < 0 ? -1.0 : 1.0);
-		const float3 Encoded   = DecodeMaterialNormal(GPUScene::SampleTextureWithDefault(Material.NormalId, UV, float4(0.5, 0.5, 1, 0)), GPUScene::IsTextureNormalRG(Material.NormalId));
+		const float3 Encoded   = DecodeMaterialNormal(GPUScene::SampleTextureWithDefault(Material.NormalId(), UV, float4(0.5, 0.5, 1, 0)), GPUScene::IsTextureNormalRG(Material.NormalId()));
 		const float3 DecalN    = normalize(T * Encoded.x + B * Encoded.y + N * Encoded.z);
 		Result.Normal = normalize(lerp(N, DecalN, Coverage * StrengthNormal));
 	}
@@ -169,16 +168,16 @@ void ApplyDecal(GPUSceneDecal Decal, inout DecalSurface Result, VisBufferSurface
 	if (StrengthRoughness + StrengthMetallic + StrengthOcclusion > 0)
 	{
 		// as SampleMaterial reads it
-		const float3 ORM = GPUScene::SampleTextureWithDefault(Material.OrmId, UV, float4(1, Material.Roughness, Material.Metallic, 1)).rgb;
+		const float3 ORM = GPUScene::SampleTextureWithDefault(Material.OrmId(), UV, float4(1, Material.Roughness(), Material.Metallic(), 1)).rgb;
 		Result.Roughness = lerp(Result.Roughness, ORM.g, Coverage * StrengthRoughness);
 		Result.Metallic  = lerp(Result.Metallic,  ORM.b, Coverage * StrengthMetallic);
-		Result.Occlusion = lerp(Result.Occlusion, lerp(1.0, ORM.r, Material.OcclusionStrength), Coverage * StrengthOcclusion);
+		Result.Occlusion = lerp(Result.Occlusion, lerp(1.0, ORM.r, Material.OcclusionStrength()), Coverage * StrengthOcclusion);
 	}
 
 	const float StrengthEmissive = (Channels & DECAL_CHANNEL_EMISSIVE) != 0 ? GetDecalStrength(Material, DECAL_CHANNEL_EMISSIVE) : 0;
 	if (StrengthEmissive > 0)
 	{
-		const float3 Emissive = GPUScene::SampleTextureWithDefault(Material.EmissiveId, UV, float4(1, 1, 1, 1)).rgb * Material.EmissiveFactor.rgb;
+		const float3 Emissive = GPUScene::SampleTextureWithDefault(Material.EmissiveId(), UV, float4(1, 1, 1, 1)).rgb * Material.EmissiveFactor();
 		Result.Emissive = lerp(Result.Emissive, Emissive, Coverage * StrengthEmissive);
 	}
 
@@ -189,14 +188,14 @@ void ApplyDecal(GPUSceneDecal Decal, inout DecalSurface Result, VisBufferSurface
 		const float W = Coverage * StrengthLayers;
 		MaterialLayers L = Result.Layers;
 		const float CoatW = L.CoatWeight > 0 ? W : 1.0;
-		L.CoatRoughness     = lerp(L.CoatRoughness, Material.CoatRoughness, CoatW);
-		L.CoatColour        = lerp(L.CoatColour, Material.CoatColour, CoatW);
-		L.CoatWeight        = lerp(L.CoatWeight, Material.CoatWeight, W);
+		L.CoatRoughness     = lerp(L.CoatRoughness, Material.CoatRoughness(), CoatW);
+		L.CoatColour        = lerp(L.CoatColour, Material.CoatColour(), CoatW);
+		L.CoatWeight        = lerp(L.CoatWeight, Material.CoatWeight(), W);
 		const float FilmW   = L.ThinFilmWeight > 0 ? W : 1.0;
-		L.ThinFilmThickness = lerp(L.ThinFilmThickness, Material.ThinFilmThicknessMax, FilmW);
-		L.ThinFilmIOR       = lerp(L.ThinFilmIOR, Material.ThinFilmIOR, FilmW);
-		L.ThinFilmWeight    = lerp(L.ThinFilmWeight, Material.ThinFilmWeight, W);
-		L.Retroreflectivity = lerp(L.Retroreflectivity, Material.Retroreflectivity, W);
+		L.ThinFilmThickness = lerp(L.ThinFilmThickness, Material.ThinFilmThicknessMax(), FilmW);
+		L.ThinFilmIOR       = lerp(L.ThinFilmIOR, Material.ThinFilmIOR(), FilmW);
+		L.ThinFilmWeight    = lerp(L.ThinFilmWeight, Material.ThinFilmWeight(), W);
+		L.Retroreflectivity = lerp(L.Retroreflectivity, Material.Retroreflectivity(), W);
 		Result.Layers = L;
 	}
 }

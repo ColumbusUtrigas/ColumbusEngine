@@ -94,11 +94,6 @@ namespace Columbus
 		});
 	}
 
-	PathTracingRenderContext::~PathTracingRenderContext()
-	{
-		Device->DestroyTexture(History);
-	}
-
 	RenderGraphTextureRef RenderPathTraced(RenderGraph& Graph, const RenderView& View, PathTracingRenderContext& PathContext)
 	{
 		RENDER_GRAPH_SCOPED_COLOUR(Graph, GI);
@@ -109,15 +104,14 @@ namespace Columbus
 		};
 		RenderGraphTextureRef RTImage = Graph.CreateTexture(PTTextureDesc, "PathTraceTexture");
 
-		Texture2*& HistoryTexture = PathContext.History;
-		if (Graph.CreateHistoryTexture(&HistoryTexture, PTTextureDesc, "PathTraceTexture History"))
+		if (Graph.CreateHistoryTexture(PathContext.History, PTTextureDesc, "PathTraceTexture History"))
 			PathContext.Frame = 0;
 
 		RenderPassParameters Parameters;
 
 		PathTraceShader::Parameters TraceParams;
 		TraceParams.Output = RTImage;
-		TraceParams.History = HistoryTexture;
+		TraceParams.History = PathContext.History;
 		const HOceanGrid& Ocean = Graph.Scene->Ocean;
 		TraceParams.Waves = Ocean.Waves != -1 ? Ocean.Waves : SimulateWaterWaves(Graph);
 		TraceParams.Shape = Ocean.CurrentShape != -1 ? Ocean.CurrentShape : TraceParams.Waves.Ref; // not read without an ocean
@@ -158,7 +152,7 @@ namespace Columbus
 				Context.CommandBuffer->TraceRays(Pipeline, View.OutputSize.X, Math::Min(Strip, Rows - Row), 1);
 			}
 		});
-		Graph.ExtractTexture(RTImage, &HistoryTexture);
+		Graph.ExtractTexture(RTImage, PathContext.History);
 
 		RenderGraphTextureRef TonemappedImage = TonemapPass(Graph, View, RTImage);
 		TransitionImagePass(Graph, TonemappedImage);

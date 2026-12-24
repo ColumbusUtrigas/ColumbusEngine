@@ -66,16 +66,6 @@ namespace Columbus
 	///////////////////////////////////////////////////////////////////////////////////////////////
 	// Persistent shadow resources and allocations
 
-	void RTShadowDenoiserHistory::Destroy(SPtr<DeviceVulkan> Device)
-	{
-		Device->DestroyTextureDeferred(Shadow);
-		Device->DestroyTextureDeferred(Moments);
-
-		Shadow = nullptr;
-		Moments = nullptr;
-		Valid = false;
-	}
-
 	void ShadowRenderState::Destroy(SPtr<DeviceVulkan> Device)
 	{
 		if (!Pages.empty())
@@ -92,11 +82,6 @@ namespace Columbus
 
 		Pages.clear();
 		Allocations.clear();
-
-		for (auto& [Key, History] : RTHistories)
-		{
-			History.Destroy(Device);
-		}
 
 		RTHistories.clear();
 		Frame              = {};
@@ -928,20 +913,9 @@ namespace Columbus
 		return Light;
 	}
 
-	static void ReleaseObsoleteRTHistories(RenderGraph& Graph, ShadowRenderState& State, const std::unordered_set<u64>& RTKeys)
+	static void ReleaseObsoleteRTHistories(ShadowRenderState& State, const std::unordered_set<u64>& RTKeys)
 	{
-		for (auto It = State.RTHistories.begin(); It != State.RTHistories.end();)
-		{
-			if (!RTKeys.contains(It->first))
-			{
-				It->second.Destroy(Graph.Device);
-				It = State.RTHistories.erase(It);
-			}
-			else
-			{
-				++It;
-			}
-		}
+		std::erase_if(State.RTHistories, [&RTKeys](const auto& History) { return !RTKeys.contains(History.first); });
 	}
 
 	void ResolveContactShadowLights(std::vector<GPULightCompact>& Lights); // ContactShadows.cpp
@@ -980,7 +954,7 @@ namespace Columbus
 		}
 
 		ReleaseObsoleteAllocations(State, RasterKeys);
-		ReleaseObsoleteRTHistories(Graph, State, RTKeys);
+		ReleaseObsoleteRTHistories(State, RTKeys);
 
 		ResolveContactShadowLights(Lights);
 	}

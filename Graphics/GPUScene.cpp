@@ -4,6 +4,7 @@
 #include "GPUResources.h"
 #include "BLASSystem.h"
 #include "ShadowMaps.h"
+#include "Lightmaps.h"
 #include "Core/Hash.h"
 #include "Core/Tasks.h"
 #include <cstring>
@@ -283,6 +284,9 @@ namespace Columbus
 		DestroyGPUSceneBuffers(Device, MeshesBuffer);
 		CreateGPUSceneBuffers(Device, u64(Capacity) * sizeof(GPUSceneMeshCompact), "GPUScene.Meshes", MeshesBuffer);
 		Device->UpdateDescriptorSet(SceneSet, 2, 0, MeshesBuffer);
+		DestroyGPUSceneBuffers(Device, PreviousTransformsBuffer);
+		CreateGPUSceneBuffers(Device, u64(Capacity) * sizeof(GPUMatrix3x4), "GPUScene.PreviousTransforms", PreviousTransformsBuffer);
+		Device->UpdateDescriptorSet(SceneSet, 5, 0, PreviousTransformsBuffer);
 		bMeshRecordsLost = true;
 
 		Device->DestroyAccelerationStructure(TLAS);
@@ -300,6 +304,8 @@ namespace Columbus
 			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 2 meshes
 			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 3 materials (GPUResources)
 			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 4 texture streaming feedback (StreamingSystem)
+			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 5 previous transforms
+			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, // 6 waters
 		};
 
 		VkDescriptorSetLayoutBinding Bindings[std::size(Types)];
@@ -512,9 +518,9 @@ namespace Columbus
 			const HGPUMaterial        Handle   = MaterialTable.GetHandleAtDenseIndex(i);
 			hash_combine(MaterialHash, Handle.index);
 			hash_combine(MaterialHash, Handle.generation);
-			hash_combine(MaterialHash, Material.ShadingMode);
+			hash_combine(MaterialHash, Material.ModeAndFlags);
 			hash_combine(MaterialHash, Material.AlphaCutoff);
-			hash_combine(MaterialHash, Material.AlbedoFactor.W);
+			hash_combine(MaterialHash, Material.Albedo[3]);
 			hash_combine(MaterialHash, Material.AlbedoId);
 		}
 
@@ -629,7 +635,7 @@ namespace Columbus
 	MaterialShadingMode GPUScene::GetShadingMode(const GPUSceneMesh& Mesh) const
 	{
 		const GPUMaterialCompact* Material = Device->Resources->GetMaterial(Mesh.MaterialId);
-		return Material != nullptr ? (MaterialShadingMode)Material->ShadingMode : MaterialShadingMode::Opaque;
+		return Material != nullptr ? Material->GetShadingMode() : MaterialShadingMode::Opaque;
 	}
 
 	static bool IsShadowCaster(GPUScene& Scene, const GPUSceneMesh* Mesh)
@@ -752,6 +758,7 @@ namespace Columbus
 		const HStableMeshInstanceId InstanceId = MeshInstances.Add(Instance);
 		GPUSceneMeshInstance* StoredInstance = MeshInstances.Get(InstanceId);
 		assert(StoredInstance != nullptr);
+		StoredInstance->Water = SetWater(0, { State.WaterMap, State.WaterFlow, State.WaterExtent });
 
 		for (size_t PrimitiveIndex = 0; PrimitiveIndex < MeshAsset.Primitives.size(); PrimitiveIndex++)
 		{
@@ -767,10 +774,8 @@ namespace Columbus
 			Mesh.CastShadows = State.CastShadows;
 			Mesh.VisibleInMainView = State.VisibleInMainView;
 			Mesh.DecalLayers = State.DecalLayers;
-			Mesh.WaterFlow = State.WaterFlow;
-			Mesh.WaterExtent = State.WaterExtent;
+			Mesh.Water = StoredInstance->Water;
 			Mesh.Ocean = State.Ocean;
-			Mesh.WaterMap = State.WaterMap;
 
 			Mesh.Deform = CreateSceneMeshDeform(Device, &MeshAsset, Primitive);
 			StoredInstance->Primitives.push_back(Meshes.Add(Mesh));
@@ -811,7 +816,52 @@ namespace Columbus
 
 		if (!Instance->SkinMatrices.empty() || !Instance->MorphWeights.empty())
 			std::erase_if(DeformingInstances, [Id](HStableMeshInstanceId Other) { return Other.index == Id.index; });
+		SetWater(Instance->Water, {});
 		MeshInstances.Remove(Id);
+	}
+
+	u32 GPUScene::SetWater(u32 Number, const GPUWaterCompact& Water)
+	{
+		if (Waters[Number] == Water)
+			return Number;
+
+		if (Water == GPUWaterCompact{})
+		{
+			Waters[Number] = {};
+			FreeWaters.push_back(Number);
+			return 0;
+		}
+
+		if (Number == 0)
+		{
+			if (!FreeWaters.empty())
+			{
+				Number = FreeWaters.back();
+				FreeWaters.pop_back();
+			}
+			else if (Waters.size() < MaxWaters)
+			{
+				Number = (u32)Waters.size();
+				Waters.emplace_back();
+			}
+			else
+			{
+				Log::Error("GPUScene: more than %d waters, one has no waves", MaxWaters - 1);
+				return 0;
+			}
+		}
+		Waters[Number] = Water;
+		bWatersChanged = true;
+		return Number;
+	}
+
+	void PackLightmapPlacement(int TextureId, int AtlasSize, const Vector4& ScaleOffset, u32 (&Out)[2])
+	{
+		assert(TextureId < 0xFFFF && AtlasSize % 4 == 0 && AtlasSize <= MaxLightmapAtlasSize);
+		const auto Texels = [&](float Share) { return (u32)std::lround(Share * AtlasSize); };
+		const u32  Size   = Texels(ScaleOffset.X);
+		Out[0] = u32(TextureId & 0xFFFF) | u32(AtlasSize / 4) << 16 | (Size & 31) << 27;
+		Out[1] = Texels(ScaleOffset.Z) | Texels(ScaleOffset.W) << 12 | (Size >> 5) << 24;
 	}
 
 	void GPUScene::SetMeshInstanceLightmap(HStableMeshInstanceId Id, int Atlas, int AtlasSize, const Vector4& ScaleOffset)
@@ -907,6 +957,7 @@ namespace Columbus
 
 		Instance->SkinMatrices.assign(State.SkinMatrices.begin(), State.SkinMatrices.end());
 		Instance->MorphWeights.assign(State.MorphWeights.begin(), State.MorphWeights.end());
+		Instance->Water = SetWater(Instance->Water, { State.WaterMap, State.WaterFlow, State.WaterExtent });
 
 		for (size_t PrimitiveIndex = 0; PrimitiveIndex < Instance->Primitives.size(); PrimitiveIndex++)
 		{
@@ -916,17 +967,15 @@ namespace Columbus
 			const bool TransformChanged = memcmp(&Mesh->Transform, &State.Transform, sizeof(Matrix)) != 0;
 			const bool MaterialChanged  = Mesh->MaterialId.index != MaterialId.index || Mesh->MaterialId.generation != MaterialId.generation;
 			const bool ShadowsChanged   = Mesh->CastShadows != State.CastShadows;
-			const bool FlagsChanged     = Mesh->VisibleInMainView != State.VisibleInMainView || Mesh->DecalLayers != State.DecalLayers || Mesh->WaterFlow != State.WaterFlow || Mesh->WaterExtent != State.WaterExtent || Mesh->WaterMap != State.WaterMap;
+			const bool FlagsChanged     = Mesh->VisibleInMainView != State.VisibleInMainView || Mesh->DecalLayers != State.DecalLayers || Mesh->Water != Instance->Water;
 
 			Mesh->Transform   = State.Transform;
 			Mesh->MaterialId  = MaterialId;
 			Mesh->CastShadows = State.CastShadows;
 			Mesh->VisibleInMainView = State.VisibleInMainView;
 			Mesh->DecalLayers = State.DecalLayers;
-			Mesh->WaterFlow = State.WaterFlow;
-			Mesh->WaterExtent = State.WaterExtent;
+			Mesh->Water = Instance->Water;
 			Mesh->Ocean = State.Ocean;
-			Mesh->WaterMap = State.WaterMap;
 
 			// not the pose: that isn't in the record
 			if (TransformChanged || MaterialChanged || ShadowsChanged || FlagsChanged)
@@ -1300,6 +1349,8 @@ namespace Columbus
 		CreateGPUSceneBuffers(Device, GPUScene::MaxGPULights * sizeof(GPULightCompact), "GPUScene.Lights", Scene->LightsBuffer);
 		Scene->MeshCapacity = GPUScene::InitialMeshCapacity;
 		CreateGPUSceneBuffers(Device, u64(Scene->MeshCapacity) * sizeof(GPUSceneMeshCompact), "GPUScene.Meshes", Scene->MeshesBuffer);
+		CreateGPUSceneBuffers(Device, u64(Scene->MeshCapacity) * sizeof(GPUMatrix3x4), "GPUScene.PreviousTransforms", Scene->PreviousTransformsBuffer);
+		CreateGPUSceneBuffers(Device, GPUScene::MaxWaters * sizeof(GPUWaterCompact), "GPUScene.Waters", Scene->WatersBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxVisibleDecals * sizeof(GPUDecalCompact), "GPUScene.Decals", Scene->DecalsBuffers);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxSkinMatrices * sizeof(Matrix), "GPUScene.SkinMatrices", Scene->SkinMatricesBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxMorphWeights * sizeof(float), "GPUScene.MorphWeights", Scene->MorphWeightsBuffer);
@@ -1318,6 +1369,8 @@ namespace Columbus
 			Device->UpdateDescriptorSet(Scene->SceneSet, 2, 0, Scene->MeshesBuffer);
 			Device->UpdateDescriptorSet(Scene->SceneSet, 3, 0, Device->Resources->GetMaterialsBuffer());
 			Device->UpdateDescriptorSet(Scene->SceneSet, 4, 0, Device->Streaming->GetFeedbackBuffer());
+			Device->UpdateDescriptorSet(Scene->SceneSet, 5, 0, Scene->PreviousTransformsBuffer);
+			Device->UpdateDescriptorSet(Scene->SceneSet, 6, 0, Scene->WatersBuffer);
 		}
 
 		// populate LTC look up tables
@@ -1406,6 +1459,8 @@ namespace Columbus
 		DestroyGPUSceneBuffers(Device, Scene->SceneBuffer);
 		DestroyGPUSceneBuffers(Device, Scene->LightsBuffer);
 		DestroyGPUSceneBuffers(Device, Scene->MeshesBuffer);
+		DestroyGPUSceneBuffers(Device, Scene->PreviousTransformsBuffer);
+		DestroyGPUSceneBuffers(Device, Scene->WatersBuffer);
 		DestroyGPUSceneBuffers(Device, Scene->DecalsBuffers);
 		RemoveProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->SkinMatricesBuffer->GetSize());
 		RemoveProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->MorphWeightsBuffer->GetSize());
@@ -1444,8 +1499,6 @@ namespace Columbus
 			Device->BLASes->Remove(BLAS);
 		if (Scene->Ocean.Vertices)
 			Device->DestroyBuffer(Scene->Ocean.Vertices);
-		if (Scene->Ocean.Shape)
-			Device->DestroyTexture(Scene->Ocean.Shape);
 		ShaderDebugText::DestroyFontAtlas(Device, Scene->DebugFontAtlas);
 
 		Device->DestroyAccelerationStructure(Scene->TLAS);

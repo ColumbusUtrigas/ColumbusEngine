@@ -380,26 +380,29 @@ namespace Columbus
 		return (HasUploadedSkinning(Mesh, *Instance) || bMorphing) && Mesh.Deform != nullptr && Mesh.Deform->Header != 0;
 	}
 
+	static bool HasMoved(const GPUSceneMesh& Mesh)
+	{
+		return memcmp(&Mesh.PrevTransform, &Mesh.Transform, sizeof(Matrix)) != 0;
+	}
+
 	// What goes in here and can change is marked with GPUScene::MarkMeshChanged where it does
 	static GPUSceneMeshCompact MakeMeshRecord(const GPUScene& Scene, const GPUSceneMesh& Mesh)
 	{
+		const GPUResources& Resources = *Scene.Device->Resources;
 		const bool bUseDeform = UsesDeform(Scene, Mesh);
-		Vector4 LightmapScaleOffset = Mesh.LightmapScaleOffset;
-		if (Mesh.WaterMap != 0)
-			memcpy(&LightmapScaleOffset, &Mesh.WaterMap, sizeof(Mesh.WaterMap));
-		return GPUSceneMeshCompact{
-			.Transform = Mesh.Transform,
-			.PrevTransform = Mesh.PrevTransform,
-			.NormalMatrix = Mesh.Transform.GetInverted().GetTransposed(),
-			.GeometryAddress = bUseDeform ? Mesh.Deform->Header : Mesh.MeshResource->Geometry, // a deformed instance: its own header
-			.MaterialId = Scene.Device->Resources->Slot(Mesh.MaterialId),
-			.LightmapId = Scene.GetLightmapTextureIndex(Mesh.LightmapId), // bindless atlas texture
-			.Flags = (Mesh.MotionHistoryValid ? 1u : 0u) | (bUseDeform ? 2u : 0u) | (Mesh.CastShadows ? 4u : 0u) | (Mesh.VisibleInMainView ? 0u : 8u) | ((Mesh.DecalLayers & 0xFFu) << 8) | (u32(Mesh.OceanSlot) << 16),
-			.LightmapAtlasSize = (u32)Mesh.LightmapAtlasSize,
-			.WaterFlow = Mesh.WaterFlow,
-			.WaterExtent = Mesh.WaterExtent,
-			.LightmapScaleOffset = LightmapScaleOffset,
+		GPUSceneMeshCompact Record{
+			.Transform  = Mesh.Transform,
+			.Geometry   = Resources.GetGeometryOffset(bUseDeform ? Mesh.Deform->Header : Mesh.MeshResource->Geometry), // a deformed instance: its own header
+			.MaterialId = (u16)Resources.Slot(Mesh.MaterialId),
+			.Flags      = u16((Mesh.MotionHistoryValid ? 1u : 0u) | (bUseDeform ? 2u : 0u) | (Mesh.CastShadows ? 4u : 0u) | (Mesh.VisibleInMainView ? 0u : 8u) | (u32(Mesh.OceanSlot) << 4) | (HasMoved(Mesh) ? 128u : 0u) | ((Mesh.DecalLayers & 0xFFu) << 8)),
 		};
+		PackLightmapPlacement(Scene.GetLightmapTextureIndex(Mesh.LightmapId), Mesh.LightmapAtlasSize, Mesh.LightmapScaleOffset, Record.Placement);
+		if (Mesh.Water != 0)
+		{
+			Record.Placement[0] = 0xFFFF;
+			Record.Placement[1] = Mesh.Water;
+		}
+		return Record;
 	}
 
 	// r.Mesh.CheckRecords: Written has just gone to MeshesBuffer, everything else must still be right
@@ -407,11 +410,16 @@ namespace Columbus
 	{
 		PROFILE_SCOPE("Check mesh records", Geometry);
 		std::vector<GPUSceneMeshCompact>& Held = Scene.CheckedMeshRecords;
+		std::vector<GPUMatrix3x4>& HeldPrevious = Scene.CheckedPrevious;
 		Held.resize(Scene.Meshes.Size());
+		HeldPrevious.resize(Scene.Meshes.Size());
 		for (const GPUScene::HMeshRange& Range : Written)
 		{
 			for (u32 i = Range.First; i < Range.First + Range.Count; i++)
-				Held[i] = MakeMeshRecord(Scene, Scene.Meshes[i]);
+			{
+				Held[i]         = MakeMeshRecord(Scene, Scene.Meshes[i]);
+				HeldPrevious[i] = Scene.Meshes[i].PrevTransform;
+			}
 		}
 
 		u32 Wrong = 0;
@@ -419,21 +427,24 @@ namespace Columbus
 		{
 			const GPUSceneMeshCompact Now = MakeMeshRecord(Scene, Scene.Meshes[i]);
 			const GPUSceneMeshCompact Old = Held[i];
-			if (memcmp(&Now, &Old, sizeof(Now)) == 0)
+			const GPUMatrix3x4 Previous = Scene.Meshes[i].PrevTransform;
+			const bool bPrevious = HasMoved(Scene.Meshes[i]) && memcmp(&Previous, &HeldPrevious[i], sizeof(Previous)) != 0;
+			if (memcmp(&Now, &Old, sizeof(Now)) == 0 && !bPrevious)
 				continue;
 
 			if (Wrong++ < 8)
 			{
 				const char* Field =
-					memcmp(&Now.Transform, &Old.Transform, sizeof(Matrix)) != 0         ? "transform" :
-					memcmp(&Now.PrevTransform, &Old.PrevTransform, sizeof(Matrix)) != 0 ? "previous transform" :
-					Now.GeometryAddress != Old.GeometryAddress ? "geometry" :
-					Now.MaterialId != Old.MaterialId           ? "material" :
-					Now.Flags != Old.Flags                     ? "flags" : "lightmap";
-				const Vector4 Position = Now.Transform.GetColumn(3);
+					memcmp(&Now.Transform, &Old.Transform, sizeof(Now.Transform)) != 0 ? "transform" :
+					bPrevious                        ? "previous transform" :
+					Now.Geometry != Old.Geometry     ? "geometry" :
+					Now.MaterialId != Old.MaterialId ? "material" :
+					Now.Flags != Old.Flags           ? "flags" : "lightmap or water";
+				const Vector4 Position = Scene.Meshes[i].Transform.GetColumn(3);
 				Log::Error("Mesh record %u at (%.2f, %.2f, %.2f) wasn't uploaded after its %s changed", i, Position.X, Position.Y, Position.Z, Field);
 			}
-			Held[i] = Now; // reported once
+			Held[i]         = Now; // reported once
+			HeldPrevious[i] = Previous;
 		}
 		if (Wrong > 8)
 			Log::Error("... and %u more mesh records", Wrong - 8);
@@ -446,7 +457,10 @@ namespace Columbus
 		GPUScene& Scene = *Graph.Scene;
 		const bool bCheck = CVar_CheckMeshRecords.GetValue();
 		if (!bCheck)
+		{
 			Scene.CheckedMeshRecords = {};
+			Scene.CheckedPrevious    = {};
+		}
 		else if (Scene.CheckedMeshRecords.empty())
 			Scene.bMeshRecordsLost = true; // from here on it is known what the buffer holds
 
@@ -462,8 +476,21 @@ namespace Columbus
 					Records[i] = MakeMeshRecord(Scene, Scene.Meshes[Range.First + i]); // whole and in order: this memory is slow to read back
 			}, EProfileColour::Geometry);
 			Count += Range.Count;
+
+			// Only where something moved: nothing else reads it
+			const std::span<const GPUSceneMesh> Meshes(&Scene.Meshes[Range.First], Range.Count);
+			if (std::any_of(Meshes.begin(), Meshes.end(), HasMoved))
+			{
+				GPUMatrix3x4* Previous = (GPUMatrix3x4*)Graph.Device->Uploads.MapBuffer(Scene.PreviousTransformsBuffer, u64(Range.First) * sizeof(GPUMatrix3x4), u64(Range.Count) * sizeof(GPUMatrix3x4));
+				for (const GPUSceneMesh& Mesh : Meshes)
+					*Previous++ = Mesh.PrevTransform;
+			}
 		}
 		AddProfilingCount(CountingCounter_GPUScene_MeshRecords, Count);
+
+		if (Scene.bWatersChanged)
+			Graph.Device->Uploads.UploadBuffer(Scene.WatersBuffer, 0, Scene.Waters.data(), Scene.Waters.size() * sizeof(GPUWaterCompact));
+		Scene.bWatersChanged = false;
 		PROFILE_TEXT("%u of %u meshes, %u ranges", Count, (u32)Scene.Meshes.Size(), (u32)Ranges.size());
 
 		if (bCheck)

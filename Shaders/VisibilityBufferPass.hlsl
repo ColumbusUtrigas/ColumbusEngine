@@ -43,13 +43,13 @@ VS_TO_PS VSMain(uint VertexId : SV_VertexID, uint InstanceId : SV_InstanceID)
     const GPUSceneMeshCompact Mesh = GPUScene::LoadSceneMesh(Record.x);
     Out.Slot = InstanceId;
     const GPUScene::ClusterVertexSource Source = GPUScene::LoadClusterVertexSource(Mesh, Record.y);
-    const float4 Position = mul(Mesh.Transform, float4(GPUScene::FetchClusterPosition(Source, VertexId), 1));
+    const float3 Position = mul(Mesh.Transform, float4(GPUScene::FetchClusterPosition(Source, VertexId), 1));
 
-    Out.Pos = mul(GPUScene::GPUSceneScene[0].CameraCur.ViewProjectionMatrix, Position) * float4(1, -1, 1, 1);
+    Out.Pos = mul(GPUScene::GPUSceneScene[0].CameraCur.ViewProjectionMatrix, float4(Position, 1)) * float4(1, -1, 1, 1);
 
 #if ALPHA_MASKED
     Out.Uv1        = GPUScene::FetchClusterUV(Source, VertexId);
-    Out.MaterialId = Mesh.MaterialId;
+    Out.MaterialId = Mesh.MaterialId();
 #endif
 
     return Out;
@@ -59,8 +59,8 @@ VS_TO_PS VSMain(uint VertexId : SV_VertexID, uint InstanceId : SV_InstanceID)
 float SampleAlphaCoverage(VS_TO_PS In)
 {
     const GPUSceneMaterialCompact Material = GPUScene::GPUSceneMaterials[In.MaterialId];
-    const float4 AlbedoSample = GPUScene::SampleTextureWithDefault(Material.AlbedoId, In.Uv1, float4(1, 1, 1, 1));
-    return AlbedoSample.a * Material.AlbedoFactor.a - Material.AlphaCutoff;
+    const float4 AlbedoSample = GPUScene::SampleTextureWithDefault(Material.AlbedoId(), In.Uv1, float4(1, 1, 1, 1));
+    return AlbedoSample.a * Material.AlphaFactor() - Material.AlphaCutoff();
 }
 #endif
 

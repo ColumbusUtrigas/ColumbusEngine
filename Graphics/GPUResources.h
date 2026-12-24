@@ -63,7 +63,7 @@ namespace Columbus
 		// texture info byte, must match GPUTEXTURE_INFO_* in Shaders/GPUScene.hlsli
 		static constexpr u8 TextureInfoAddressMask = 0x3; // TextureAddressMode, the sampler index
 		static constexpr u8 TextureInfoNormalRG    = 0x4; // two channel normal map (BC5): z rebuilt
-		static constexpr int MaxMaterials = 8192;
+		static constexpr int MaxMaterials = 8192; // records hold 16 bit ids of both, 0xFFFF for none
 
 		static constexpr int InvalidSlot = -1;
 
@@ -118,6 +118,7 @@ namespace Columbus
 		void    UploadGeometry(u64 Offset, const void* Data, u64 Size);
 		Buffer* GetGeometryBuffer() const { return GeometryBuffer; }
 		u64     GetGeometryAddress() const { return GeometryAddress; } // of offset 0
+		u32     GetGeometryOffset(u64 Address) const { return Address != 0 ? u32(Address - GeometryAddress) : 0; } // the pool is under 4 GB
 		u64     GetGeometryCapacity() const { return GeometryCapacity; }
 		u64     GetGeometryUsed() const { return GeometryUsed; }
 

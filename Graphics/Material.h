@@ -27,66 +27,83 @@ namespace Columbus
 		return Mode == MaterialShadingMode::Transparent || Mode == MaterialShadingMode::Refractive || Mode == MaterialShadingMode::Water;
 	}
 
-	// Shader-visible packed material, see GPUScene.hlsli. Texture ids are bindless slots.
+	// Shader-visible packed material, GPUSceneMaterialCompact in GPUScene.hlsli: 64 bytes, made by GPUResources::PackMaterial.
+	// Texture ids are bindless slots, 0xFFFF for none. Bytes are 0 to 1; those marked with * hold the square root, so that
+	// small values and dark colours keep their steps.
 	struct GPUMaterialCompact
 	{
-		Vector4 AlbedoFactor;
-		Vector4 EmissiveFactor;
+		u16 Albedo[4]; // halves: the factor's colour and alpha
+		u32 Emissive;  // three 9 bit mantissas and an exponent, PackSharedExponent
 
-		int AlbedoId;
-		int NormalId;
-		int OrmID;
-		int EmissiveId;
+		u16 AlbedoId;
+		u16 NormalId;
+		u16 OrmId;
+		u16 EmissiveId;
 
-		float Roughness;
-		float Metallic;
+		u8 Roughness;
+		u8 Metallic;
+		u8 AlphaCutoff; // of an 8 bit alpha, rounded up: it is cut exactly where the setting says
+		u8 OcclusionStrength;
 
-		int Flags;
-		int ShadingMode;
-		float AlphaCutoff;
+		u8 ModeAndFlags;      // MaterialShadingMode, GPUMATERIAL_FLAG_* from bit 3
+		u8 DecalStrengths[7]; // MaterialDecalSettings: occlusion, emissive, layers, albedo, normal, roughness, metallic
 
-		// Layer parameters, 0 when the layer is absent, see Material
-		float CoatWeight;
-		float CoatRoughness;
-		float Retroreflectivity;
+		// Read only where the flags say that there is something in it
+		struct HLayers
+		{
+			u8  CoatColour[3];         // *
+			u8  CoatWeight;
+			u8  TransmissionColour[3]; // *
+			u8  Transmission;
+			u8  CoatRoughness;         // *
+			u8  Retroreflectivity;
+			u8  Anisotropy;
+			u8  AnisotropyRotation;    // 256 to the circle
+			u16 ThinFilmThickness[2];  // halves: least and most, nm
+			u8  ThinFilmWeight;
+			u8  ThinFilmIOR;           // hundredths over 1
+			u8  GlintWeight;           // *
+			u8  GlintRoughness;        // *
+			u16 GlintDensity;          // half
+			u16 Unused;
+			u16 CoatNormalId;
+			u16 AnisotropyId;
+			u16 TransmissionColourId;
+			u16 ThinFilmId;
+		};
 
-		Vector3 CoatColour;         // 80
-		float   OcclusionStrength;
-		Vector3 TransmissionColour; // 96
-		float   Transmission;
-		float   Anisotropy;         // 112
-		float   AnisotropyRotation; // radians
-		float   ThinFilmWeight;
-		float   ThinFilmIOR;
-		float   ThinFilmThicknessMin; // 128, nm
-		float   ThinFilmThicknessMax;
-		float   GlintWeight;
-		float   GlintDensity;
-		float   GlintRoughness;     // 144
-		int     AnisotropyId;
-		int     TransmissionColourId;
-		int     ThinFilmId;
-		int     CoatNormalId;       // 160
-		u32     DecalStrengths[2];  // MaterialDecalSettings as bytes: albedo, normal, roughness, metallic | occlusion, emissive, layers
-		int     _Pad;
+		// In the Water mode, which has no layers; see LoadWaterMaterial in Water.hlsli. The colour and roughness
+		// are where any material has them: rays that hit water read it as one.
+		struct HWater
+		{
+			float Extinction[3]; // the light lost per metre, of MaterialWaterSettings' Tint and Clarity
+			float Ripples;
+			float ShoreFade;
+			float Smoother;      // the scale of MaxRoughness
+			u32   Unused[2];
+		};
 
-		// Water materials have no layers, their weights stay 0 and these fields hold MaterialWaterSettings
-		// instead: AlbedoFactor Colour, TransmissionColour Tint, ThinFilmThicknessMin Clarity,
-		// ThinFilmThicknessMax Ripples, GlintDensity ShoreFade, GlintRoughness the scale of MaxRoughness. See LoadWaterMaterial in Water.hlsli.
+		union
+		{
+			HLayers Layers;
+			HWater  Water;
+		};
+
+		MaterialShadingMode GetShadingMode() const { return MaterialShadingMode(ModeAndFlags & 7); }
+		u32                 GetFlags() const       { return ModeAndFlags >> 3; }
 	};
 
-	static_assert(sizeof(GPUMaterialCompact) == 176, "GPUMaterialCompact must match GPUSceneMaterialCompact in GPUScene.hlsli");
-	static_assert(offsetof(GPUMaterialCompact, CoatColour) == 80 && offsetof(GPUMaterialCompact, TransmissionColour) == 96 &&
-		offsetof(GPUMaterialCompact, Anisotropy) == 112 && offsetof(GPUMaterialCompact, ThinFilmThicknessMin) == 128 &&
-		offsetof(GPUMaterialCompact, GlintRoughness) == 144 && offsetof(GPUMaterialCompact, CoatNormalId) == 160,
-		"GPUMaterialCompact float3 members must sit on 16 byte boundaries, as in GPUScene.hlsli");
+	static_assert(sizeof(GPUMaterialCompact) == 64 && offsetof(GPUMaterialCompact, Layers) == 32, "GPUMaterialCompact must match GPUSceneMaterialCompact in GPUScene.hlsli");
 
-	// bits 0 and 2 are free (two channel normals moved to the texture info, see GPUResources)
-	static constexpr int GPUMATERIAL_FLAG_TWO_SIDED      = 1 << 1; // back faces are drawn, with flipped normals
-	static constexpr int GPUMATERIAL_FLAG_TRANSMISSION   = 1 << 3; // lit from behind too, see Material::Transmission
+	static constexpr u32 GPUMATERIAL_FLAG_TWO_SIDED    = 1 << 0; // back faces are drawn, with flipped normals
+	static constexpr u32 GPUMATERIAL_FLAG_TRANSMISSION = 1 << 1; // lit from behind too, see Material::Transmission
 	// Shading tiers, see ShadingClassify.hlsl: tier 0 is the base and transmission, these raise it
-	static constexpr int GPUMATERIAL_FLAG_LAYERS         = 1 << 4; // coat, thin film or anisotropy: tier 1
-	static constexpr int GPUMATERIAL_FLAG_GLINTS_RETRO   = 1 << 5; // glints or retroreflection: tier 2
+	static constexpr u32 GPUMATERIAL_FLAG_LAYERS       = 1 << 2; // coat, thin film or anisotropy: tier 1
+	static constexpr u32 GPUMATERIAL_FLAG_GLINTS_RETRO = 1 << 3; // glints or retroreflection: tier 2
+
+	// A colour in 32 bits, any brightness: to 1/512 of its brightest channel. UnpackSharedExponent in GPUScene.hlsli
+	u32     PackSharedExponent(const Vector3& Colour);
+	Vector3 UnpackSharedExponent(u32 Packed);
 
 	// Slot of a material in the shared material table, see GPUResources.
 	using HGPUMaterial = TStableSparseArray<GPUMaterialCompact>::Handle;

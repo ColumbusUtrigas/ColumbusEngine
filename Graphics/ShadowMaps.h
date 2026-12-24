@@ -53,13 +53,11 @@ namespace Columbus
 
 	struct RTShadowDenoiserHistory
 	{
-		Texture2* Shadow = nullptr;
-		Texture2* Moments = nullptr;
+		HRenderGraphHistory Shadow;
+		HRenderGraphHistory Moments;
 		bool Valid = false; // Resources survive skipped frames; temporal contents do not.
 		u32 LastLightIndex = ~0u; // dense light index when last denoised, to find last frame's screen box
 		bool LastPartial = false; // last frame denoised only inside that box
-
-		void Destroy(SPtr<DeviceVulkan> Device);
 	};
 
 	// Owned by a deferred context. Local shadow depth and placement survive frames.

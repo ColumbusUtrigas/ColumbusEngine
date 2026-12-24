@@ -97,7 +97,7 @@ struct _Params
 
 #define BATCH_FLAG_TWO_SIDED 1u // no cone culling
 
-float MaxScale(float4x4 M)
+float MaxScale(float3x4 M)
 {
     return sqrt(max(max(dot(M[0].xyz, M[0].xyz), dot(M[1].xyz, M[1].xyz)), dot(M[2].xyz, M[2].xyz)));
 }
@@ -193,12 +193,12 @@ bool SphereOccluded(GPUCullView View, float3 Center, float Radius)
 // Shadows draw transparent casters as opaque (GetClusterBin in GeometryRG.cpp)
 uint MeshBin(GPUSceneMeshCompact Mesh, bool Shadow)
 {
-    if (Mesh.MaterialId < 0)
+    if (Mesh.MaterialId() < 0)
         return 0;
-    const GPUSceneMaterialCompact Material = GPUScene::GPUSceneMaterials[Mesh.MaterialId];
-    if (!Shadow && (Material.ShadingMode == MATERIAL_SHADING_TRANSPARENT || Material.ShadingMode == MATERIAL_SHADING_REFRACTIVE || Material.ShadingMode == MATERIAL_SHADING_WATER))
+    const GPUSceneMaterialCompact Material = GPUScene::GPUSceneMaterials[Mesh.MaterialId()];
+    if (!Shadow && (Material.ShadingMode() == MATERIAL_SHADING_TRANSPARENT || Material.ShadingMode() == MATERIAL_SHADING_REFRACTIVE || Material.ShadingMode() == MATERIAL_SHADING_WATER))
         return CLUSTER_BIN_NONE;
-    return (Material.ShadingMode == MATERIAL_SHADING_MASKED ? 1u : 0u) | ((Material.Flags & GPUMATERIAL_FLAG_TWO_SIDED) != 0 ? 2u : 0u);
+    return (Material.ShadingMode() == MATERIAL_SHADING_MASKED ? 1u : 0u) | ((Material.Flags() & GPUMATERIAL_FLAG_TWO_SIDED) != 0 ? 2u : 0u);
 }
 
 #if PASS == 0 || PASS == 4
@@ -211,8 +211,8 @@ bool SelectMeshLOD(GPUCullView View, GPUSceneMeshCompact Mesh, out uint LODIndex
     Result   = (MeshLOD)0;
 
     const bool Shadow = (View.Flags & CULL_VIEW_FLAG_SHADOW) != 0;
-    const MeshGeometry Geometry = LoadMeshGeometry(Mesh.Geometry);
-    const float3 Center = mul(Mesh.Transform, float4(Geometry.BoundsSphere.xyz, 1)).xyz;
+    const MeshGeometry Geometry = LoadMeshGeometry(GPUScene::GetMeshGeometry(Mesh));
+    const float3 Center = mul(Mesh.Transform, float4(Geometry.BoundsSphere.xyz, 1));
     const float  Scale  = MaxScale(Mesh.Transform);
     const float  Radius = Geometry.BoundsSphere.w * Scale;
 
@@ -233,7 +233,7 @@ bool SelectMeshLOD(GPUCullView View, GPUSceneMeshCompact Mesh, out uint LODIndex
         const float PixelsPerUnit = View.Direction.w / Distance * Scale;
         for (int i = 1; i < LODCount; i++)
         {
-            if (LoadMeshLOD(Mesh.Geometry, i).Error * PixelsPerUnit > View.LODErrorPixels)
+            if (LoadMeshLOD(GPUScene::GetMeshGeometry(Mesh), i).Error * PixelsPerUnit > View.LODErrorPixels)
                 break;
             LOD = i;
         }
@@ -241,9 +241,9 @@ bool SelectMeshLOD(GPUCullView View, GPUSceneMeshCompact Mesh, out uint LODIndex
     LOD = clamp(LOD + View.LODBias + (Shadow ? Geometry.ShadowLODBias : 0), 0, LODCount - 1);
 
     // not resident: the next coarser one that is (the coarsest always is)
-    Result = LoadMeshLOD(Mesh.Geometry, LOD);
+    Result = LoadMeshLOD(GPUScene::GetMeshGeometry(Mesh), LOD);
     while (Result.Clusters == 0 && LOD + 1 < LODCount)
-        Result = LoadMeshLOD(Mesh.Geometry, ++LOD);
+        Result = LoadMeshLOD(GPUScene::GetMeshGeometry(Mesh), ++LOD);
     LODIndex = LOD;
     return Result.Clusters != 0;
 }
@@ -252,15 +252,10 @@ bool SelectMeshLOD(GPUCullView View, GPUSceneMeshCompact Mesh, out uint LODIndex
 
 #if PASS == 2 || PASS == 3 || PASS == 4
 
-float3 ClusterWorldCenter(GPUSceneMeshCompact Mesh, MeshCluster Cluster, bool Previous)
-{
-    return mul(Previous ? Mesh.PrevTransform : Mesh.Transform, float4(Cluster.Center, 1)).xyz;
-}
-
 // Frustum, exclusion and normal cone
 bool ClusterVisible(GPUCullView View, GPUSceneMeshCompact Mesh, MeshCluster Cluster, bool TwoSided)
 {
-    const float3 Center = ClusterWorldCenter(Mesh, Cluster, false);
+    const float3 Center = mul(Mesh.Transform, float4(Cluster.Center, 1));
     const float  Radius = Cluster.Radius * MaxScale(Mesh.Transform);
 
     if ((View.Flags & CULL_VIEW_FLAG_NO_FRUSTUM) == 0 && !SphereInFrustum(View, Center, Radius))
@@ -273,7 +268,7 @@ bool ClusterVisible(GPUCullView View, GPUSceneMeshCompact Mesh, MeshCluster Clus
     if (!TwoSided && (View.Flags & CULL_VIEW_FLAG_NO_CONE) == 0 && Cluster.ConeCutoff < 1)
     {
         const float Mirror = determinant((float3x3)Mesh.Transform) < 0 ? -1 : 1;
-        const float3 Axis = normalize(mul((float3x3)Mesh.NormalMatrix, Cluster.ConeAxis)) * Mirror;
+        const float3 Axis = normalize(mul(MeshNormalMatrix(Mesh.Transform), Cluster.ConeAxis)) * Mirror;
         if (View.Origin.w > 0)
         {
             const float3 ToCenter = Center - View.Origin.xyz;
@@ -284,13 +279,14 @@ bool ClusterVisible(GPUCullView View, GPUSceneMeshCompact Mesh, MeshCluster Clus
     return true;
 }
 
-bool ClusterOccluded(GPUCullView View, GPUSceneMeshCompact Mesh, MeshCluster Cluster)
+bool ClusterOccluded(GPUCullView View, uint MeshIndex, GPUSceneMeshCompact Mesh, MeshCluster Cluster)
 {
     if ((View.Flags & CULL_VIEW_FLAG_OCCLUSION) == 0)
         return false;
-    const bool Previous = (View.Flags & CULL_VIEW_FLAG_OCCLUSION_PREV) != 0;
-    const float Radius = Cluster.Radius * MaxScale(Previous ? Mesh.PrevTransform : Mesh.Transform);
-    return SphereOccluded(View, ClusterWorldCenter(Mesh, Cluster, Previous), Radius);
+    float3x4 Transform = Mesh.Transform;
+    if ((View.Flags & CULL_VIEW_FLAG_OCCLUSION_PREV) != 0)
+        Transform = GPUScene::LoadPreviousTransform(MeshIndex, Mesh);
+    return SphereOccluded(View, mul(Transform, float4(Cluster.Center, 1)), Cluster.Radius * MaxScale(Transform));
 }
 
 // Phase 1's tests: what last frame's HZB hides goes to the phase two view
@@ -298,7 +294,7 @@ bool ClusterDrawnPhaseOne(GPUCullView View, uint MeshIndex, GPUSceneMeshCompact 
 {
     if (!ClusterVisible(View, Mesh, Cluster, TwoSided))
         return false;
-    if (!ClusterOccluded(View, Mesh, Cluster))
+    if (!ClusterOccluded(View, MeshIndex, Mesh, Cluster))
         return true;
 
     const GPUCullView PhaseTwo = Views[View.PhaseTwoView];
@@ -361,7 +357,7 @@ void main(uint3 Id : SV_DispatchThreadID)
         return;
 
     const bool Shadow = (View.Flags & CULL_VIEW_FLAG_SHADOW) != 0;
-    if (Shadow ? (Mesh.Flags & GPUSCENE_MESH_FLAG_CAST_SHADOWS) == 0 : (Mesh.Flags & GPUSCENE_MESH_FLAG_SHADOW_ONLY) != 0)
+    if (Shadow ? (Mesh.Flags() & GPUSCENE_MESH_FLAG_CAST_SHADOWS) == 0 : (Mesh.Flags() & GPUSCENE_MESH_FLAG_SHADOW_ONLY) != 0)
         return;
 
     const uint Bin = MeshBin(Mesh, Shadow);
@@ -417,7 +413,7 @@ void main(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
 
     const GPUSceneMeshCompact Mesh = GPUScene::GPUSceneMeshes[Batch.x];
     const uint ClusterId = Batch.y + Thread;
-    const MeshLOD LOD = LoadMeshLOD(Mesh.Geometry, ClusterId >> MESH_CLUSTER_LOD_SHIFT);
+    const MeshLOD LOD = LoadMeshLOD(GPUScene::GetMeshGeometry(Mesh), ClusterId >> MESH_CLUSTER_LOD_SHIFT);
     bool Visible = Thread < Count;
 
     MeshCluster Cluster = (MeshCluster)0;
@@ -457,9 +453,9 @@ void main(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
         ClusterId    = Item.y;
         Mesh         = GPUScene::LoadSceneMesh(MeshIndex);
         Bin          = MeshBin(Mesh, false);
-        LOD          = LoadMeshLOD(Mesh.Geometry, ClusterId >> MESH_CLUSTER_LOD_SHIFT);
+        LOD          = LoadMeshLOD(GPUScene::GetMeshGeometry(Mesh), ClusterId >> MESH_CLUSTER_LOD_SHIFT);
         Cluster      = LoadMeshCluster(GPUScene::GPUSceneScene[0].GeometryPool, LOD, ClusterId & MESH_CLUSTER_INDEX_MASK);
-        Visible      = !ClusterOccluded(View, Mesh, Cluster);
+        Visible      = !ClusterOccluded(View, MeshIndex, Mesh, Cluster);
     }
 
     const uint Occluded = WaveActiveCountBits(Valid && !Visible);
@@ -506,7 +502,7 @@ void main(uint3 Id : SV_DispatchThreadID)
     const GPUFoliagePrototype Prototype = GPUScene::LoadFoliagePrototype(MeshIndex & ~MESH_INDEX_FOLIAGE_BIT);
     uint LODDraw = 0;
     for (uint i = 0; i < LODIndex; i++)
-        LODDraw += LoadMeshLOD(Mesh.Geometry, i).ClusterCount;
+        LODDraw += LoadMeshLOD(GPUScene::GetMeshGeometry(Mesh), i).ClusterCount;
 
     for (uint c = 0; c < ClusterCount; c++)
     {

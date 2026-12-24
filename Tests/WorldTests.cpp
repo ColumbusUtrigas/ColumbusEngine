@@ -1944,9 +1944,9 @@ TEST_CASE(World, WaterAndWind)
 		REQUIRE(World.SceneGPU->Meshes.Size() == 1);
 		const GPUSceneMesh& Mesh = World.SceneGPU->Meshes[0];
 		CHECK_MSG(World.SceneGPU->GetShadingMode(Mesh) == MaterialShadingMode::Water, When);
-		CHECK_MSG(Mesh.WaterFlow == 1.5f, When);
+		CHECK_MSG(World.SceneGPU->Waters[Mesh.Water].Flow == 1.5f, When);
 		CHECK_MSG(Thing->Ocean && Mesh.Ocean, When);
-		CHECK_MSG(Float16to32(Float16{ (u16)(Mesh.WaterExtent & 0xFFFF) }).f == 250 && Float16to32(Float16{ (u16)(Mesh.WaterExtent >> 16) }).f == 2, When); // kilometres, metres
+		CHECK_MSG(Float16to32(Float16{ (u16)(World.SceneGPU->Waters[Mesh.Water].Extent & 0xFFFF) }).f == 250 && Float16to32(Float16{ (u16)(World.SceneGPU->Waters[Mesh.Water].Extent >> 16) }).f == 2, When); // kilometres, metres
 		CHECK_MSG(World.SceneGPU->Wind.Swell == 1.25f, When);
 		const HWind& Blowing = World.SceneGPU->Wind;
 		CHECK_MSG(Blowing.Speed == 7.0f && fabsf(Blowing.Direction.X) < 0.01f && fabsf(fabsf(Blowing.Direction.Y) - 1) < 0.01f, When);
@@ -2024,7 +2024,7 @@ TEST_CASE(World, WaterMapFindsShores)
 	AMeshInstance* Pillar = AddCube(Vector3(10, 0, 0), Vector3(4, 10, 4));
 	AddCube(Vector3(-12, 3, 0), Vector3(4, 0.5f, 60));
 	World.UpdateRenderStates();
-	CHECK(World.SceneGPU->Meshes[0].WaterMap == 0);
+	CHECK(World.SceneGPU->Waters[World.SceneGPU->Meshes[0].Water].Map == 0);
 
 	std::string Error;
 	REQUIRE_MSG(World.BakeWaterMap(*Water, Path.string(), &Error), Error);
@@ -2045,7 +2045,7 @@ TEST_CASE(World, WaterMapFindsShores)
 
 	const HWaterMap* Loaded = Water->Map.Get();
 	REQUIRE(Loaded != nullptr);
-	CHECK(Water->IsMapInPlace() && World.SceneGPU->Meshes[0].WaterMap != 0);
+	CHECK(Water->IsMapInPlace() && World.SceneGPU->Waters[World.SceneGPU->Meshes[0].Water].Map != 0);
 	CHECK(GetWaterSurroundings(World, *Water, *Loaded) == Loaded->Surroundings);
 	Pillar->Trans.Position.X += 1;
 	Pillar->MarkTransformDirty();
@@ -2056,7 +2056,7 @@ TEST_CASE(World, WaterMapFindsShores)
 	const std::string MapPath = Water->Map.Path;
 	REQUIRE_MSG(World.BakeWaterMap(*Water, Path.string(), &Error), Error);
 	World.UpdateRenderStates();
-	CHECK(Water->Map.Path == MapPath && World.SceneGPU->Meshes[0].WaterMap == Water->Map.Get()->GetAddress());
+	CHECK(Water->Map.Path == MapPath && World.SceneGPU->Waters[World.SceneGPU->Meshes[0].Water].Map == Water->Map.Get()->GetAddress());
 	CHECK(GetWaterSurroundings(World, *Water, *Water->Map.Get()) == Water->Map.Get()->Surroundings);
 
 	// One that flows goes around the pillar
@@ -2080,7 +2080,7 @@ TEST_CASE(World, WaterMapFindsShores)
 		return Vector2(Float16to32(Float16{ Flow[0] }).f, Float16to32(Float16{ Flow[1] }).f).Length();
 	};
 	const float Beside = std::max(SpeedAt(11, 6), SpeedAt(5, 0)), Before = std::min(SpeedAt(11, 3), SpeedAt(8, 0));
-	CHECK_MSG(Beside > 0.4f && Beside < 3 && Before < Beside && SpeedAt(11, 0) == 0, "flow " + std::to_string(Beside) + " " + std::to_string(Before) + ", most " + std::to_string(World.WaterBake.GetLastResult().Fastest) + ", of " + std::to_string(World.SceneGPU->Meshes[0].WaterFlow));
+	CHECK_MSG(Beside > 0.4f && Beside < 3 && Before < Beside && SpeedAt(11, 0) == 0, "flow " + std::to_string(Beside) + " " + std::to_string(Before) + ", most " + std::to_string(World.WaterBake.GetLastResult().Fastest) + ", of " + std::to_string(World.SceneGPU->Waters[World.SceneGPU->Meshes[0].Water].Flow));
 
 	// It is drawn as the mesh that was made for it, which goes as far as the authored one
 	const Mesh2* Shaped = Water->ShapedMesh.Get();
@@ -2109,7 +2109,7 @@ TEST_CASE(World, WaterMapFindsShores)
 	Water->bRenderStateDirty = true;
 	World.UpdateTransforms();
 	World.UpdateRenderStates();
-	CHECK(!Water->IsMapInPlace() && World.SceneGPU->Meshes[0].WaterMap == 0);
+	CHECK(!Water->IsMapInPlace() && World.SceneGPU->Waters[World.SceneGPU->Meshes[0].Water].Map == 0);
 
 	// One without a shore can't be baked, and has no map after that
 	AWater* Sea = new AWater();

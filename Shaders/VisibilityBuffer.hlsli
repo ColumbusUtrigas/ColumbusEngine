@@ -97,14 +97,15 @@ void SampleLightmapSH(int Texture, uint AtlasSize, float2 AtlasUV, out float3 Ba
 // Lightmap atlas UV of a mesh vertex (affine, so it can be applied before or after interpolation).
 float2 LightmapAtlasUV(GPUSceneMeshCompact Mesh, float2 UV2)
 {
-    return UV2 * Mesh.LightmapScaleOffset.xy + Mesh.LightmapScaleOffset.zw;
+    const float4 ScaleOffset = Mesh.LightmapScaleOffset();
+    return UV2 * ScaleOffset.xy + ScaleOffset.zw;
 }
 
 // Lightmap density view: instances get distinct tints from their square's position in the atlas.
 float3 LightmapDensityTint(GPUSceneMeshCompact Mesh)
 {
-    const uint2 Square = uint2(Mesh.LightmapScaleOffset.zw * Mesh.LightmapAtlasSize);
-    const uint  Hash   = Random::Hash(Square.x * 7919u + Square.y * 104729u + Mesh.LightmapId * 15485863u);
+    const uint2 Square = uint2(Mesh.LightmapScaleOffset().zw * Mesh.LightmapAtlasSize() + 0.5);
+    const uint  Hash   = Random::Hash(Square.x * 7919u + Square.y * 104729u + Mesh.LightmapTexture() * 15485863u);
     return 0.35 + 0.65 * float3(Hash & 255u, (Hash >> 8) & 255u, (Hash >> 16) & 255u) / 255.0;
 }
 
@@ -141,20 +142,18 @@ struct VisBufferSurface
 
 VisBufferSurface LoadVisBufferSurface(uint Id, uint2 Pixel, float2 ViewSize)
 {
+    uint         MeshIndex;
     MeshTriangle Triangle;
-    const GPUSceneMeshCompact Mesh = GPUScene::LoadVisBufferMesh(Id, Triangle);
+    const GPUSceneMeshCompact Mesh = GPUScene::LoadVisBufferMesh(Id, MeshIndex, Triangle);
     const GPUViewCamera CameraCur  = GPUScene::GPUSceneScene[0].CameraCur;
     const GPUViewCamera CameraPrev = GPUScene::GPUSceneScene[0].CameraPrev;
 
-    float3x3 NormalMatrix = (float3x3)0;
-    NormalMatrix[0] = Mesh.NormalMatrix[0].xyz;
-    NormalMatrix[1] = Mesh.NormalMatrix[1].xyz;
-    NormalMatrix[2] = Mesh.NormalMatrix[2].xyz;
+    const float3x3 NormalMatrix      = MeshNormalMatrix(Mesh.Transform);
+    const float3x4 PreviousTransform = GPUScene::LoadPreviousTransform(MeshIndex, Mesh);
 
     float3 World[3];
     float4 Clip[3];
-    float4 ClipPrev[3];
-    float  DepthMotion[3];
+    float3 Motion[3]; // to where it was last frame
     float3 Normal[3];
     float3 Tangent[3];
     float3 Bitangent[3];
@@ -166,13 +165,9 @@ VisBufferSurface LoadVisBufferSurface(uint Id, uint2 Pixel, float2 ViewSize)
     {
         const GPUScene::Vertex Vertex = GPUScene::FetchVertex(Triangle, Corner);
 
-        const float4 Position     = mul(Mesh.Transform, float4(Vertex.Position, 1));
-        const float4 PositionPrev = mul(Mesh.PrevTransform, float4(Vertex.PrevPosition, 1));
-
-        World[Corner]       = Position.xyz;
-        Clip[Corner]        = mul(CameraCur.ViewProjectionMatrix, Position) * float4(1, -1, 1, 1);
-        ClipPrev[Corner]    = mul(CameraPrev.ViewProjectionMatrix, PositionPrev) * float4(1, -1, 1, 1);
-        DepthMotion[Corner] = mul(CameraCur.ViewMatrix, Position).z - mul(CameraPrev.ViewMatrix, PositionPrev).z;
+        World[Corner]       = mul(Mesh.Transform, float4(Vertex.Position, 1));
+        Clip[Corner]        = mul(CameraCur.ViewProjectionMatrix, float4(World[Corner], 1)) * float4(1, -1, 1, 1);
+        Motion[Corner]      = mul(PreviousTransform, float4(Vertex.PrevPosition, 1)) - World[Corner];
         Normal[Corner]      = normalize(mul(NormalMatrix, Vertex.Normal));
         Tangent[Corner]     = normalize(mul(NormalMatrix, Vertex.TangentAndSign.xyz));
         Bitangent[Corner]   = cross(Normal[Corner], Tangent[Corner]) * Vertex.TangentAndSign.w;
@@ -185,7 +180,7 @@ VisBufferSurface LoadVisBufferSurface(uint Id, uint2 Pixel, float2 ViewSize)
     const VisBufferBarycentrics B = ComputeVisBufferBarycentrics(Clip[0], Clip[1], Clip[2], PixelNdc, PixelStepNdc);
 
     VisBufferSurface Result;
-    Result.MaterialId = Mesh.MaterialId;
+    Result.MaterialId = Mesh.MaterialId();
 
     Result.Position    = InterpolateVis(B.Lambda, World[0], World[1], World[2]);
     Result.PositionDdx = InterpolateVis(B.Ddx, World[0], World[1], World[2]);
@@ -207,15 +202,19 @@ VisBufferSurface LoadVisBufferSurface(uint Id, uint2 Pixel, float2 ViewSize)
         InterpolateVis(B.Ddx, Uv1[0], Uv1[1], Uv1[2]),
         InterpolateVis(B.Ddy, Uv1[0], Uv1[1], Uv1[2]));
 
-    Result.ClipspacePos       = InterpolateVis(B.Lambda, Clip[0], Clip[1], Clip[2]);
-    Result.ClipspacePosPrev   = InterpolateVis(B.Lambda, ClipPrev[0], ClipPrev[1], ClipPrev[2]);
-    Result.ViewDepthMotion    = InterpolateVis(B.Lambda, DepthMotion[0], DepthMotion[1], DepthMotion[2]);
-    Result.MotionHistoryValid = (Mesh.Flags & GPUSCENE_MESH_FLAG_MOTION_VALID) != 0;
-    Result.DecalLayers        = (Mesh.Flags >> GPUSCENE_MESH_DECAL_LAYERS_SHIFT) & 0xFF;
+    // Both frames from the one point, so that what rounding does to it far from the origin is no
+    // motion. A mesh that stands still moves by exactly 0.
+    const float4 Position     = float4(Result.Position, 1);
+    const float4 PositionPrev = float4(Result.Position + InterpolateVis(B.Lambda, Motion[0], Motion[1], Motion[2]), 1);
+    Result.ClipspacePos       = mul(CameraCur.ViewProjectionMatrix, Position) * float4(1, -1, 1, 1);
+    Result.ClipspacePosPrev   = mul(CameraPrev.ViewProjectionMatrix, PositionPrev) * float4(1, -1, 1, 1);
+    Result.ViewDepthMotion    = mul(CameraCur.ViewMatrix, Position).z - mul(CameraPrev.ViewMatrix, PositionPrev).z;
+    Result.MotionHistoryValid = (Mesh.Flags() & GPUSCENE_MESH_FLAG_MOTION_VALID) != 0;
+    Result.DecalLayers        = (Mesh.Flags() >> GPUSCENE_MESH_DECAL_LAYERS_SHIFT) & 0xFF;
 
     Result.LightmapUV        = InterpolateVis(B.Lambda, Uv2[0], Uv2[1], Uv2[2]);
-    Result.LightmapAtlasSize = Mesh.LightmapAtlasSize;
-    Result.LightmapTexture   = Mesh.LightmapAtlasSize != 0 ? Mesh.LightmapId : -1;
+    Result.LightmapAtlasSize = Mesh.LightmapAtlasSize();
+    Result.LightmapTexture   = Mesh.LightmapAtlasSize() != 0 ? Mesh.LightmapTexture() : -1;
     Result.LightmapTint      = LightmapDensityTint(Mesh);
 
     return Result;

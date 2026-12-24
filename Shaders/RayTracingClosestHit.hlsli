@@ -37,13 +37,12 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
 
     GPUScene::Vertex vert1, vert2, vert3;
     const uint64_t OceanBuffer = GPUScene::GPUSceneScene[0].OceanBuffer;
-    const bool IsOcean = OCEAN_SLOT(Mesh.Flags) != 0 && OceanBuffer != 0;
+    const bool IsOcean = OCEAN_SLOT(Mesh.Flags()) != 0 && OceanBuffer != 0;
     if (IsOcean)
     {
         // Its waves, in the world already
-        LoadOceanTriangle(OceanBuffer, OCEAN_SLOT(Mesh.Flags), PrimitiveIndex(), vert1, vert2, vert3);
-        Mesh.Transform    = float4x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
-        Mesh.NormalMatrix = Mesh.Transform;
+        LoadOceanTriangle(OceanBuffer, OCEAN_SLOT(Mesh.Flags()), PrimitiveIndex(), vert1, vert2, vert3);
+        Mesh.Transform = float3x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0);
     }
     else
     {
@@ -54,15 +53,15 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
     }
 
     float2 uv = BaryLerp(vert1.UV, vert2.UV, vert3.UV, barycentrics);
-    float3 position1 = mul(Mesh.Transform, float4(vert1.Position, 1)).xyz;
-    float3 position2 = mul(Mesh.Transform, float4(vert2.Position, 1)).xyz;
-    float3 position3 = mul(Mesh.Transform, float4(vert3.Position, 1)).xyz;
+    float3 position1 = mul(Mesh.Transform, float4(vert1.Position, 1));
+    float3 position2 = mul(Mesh.Transform, float4(vert2.Position, 1));
+    float3 position3 = mul(Mesh.Transform, float4(vert3.Position, 1));
 
     float3 geometricNormal = normalize(cross(position2 - position1, position3 - position1));
 
 #if USE_SHARC || defined(CACHE_DIFFUSE_MATERIAL_HIT)
     const float3 Normal = dot(geometricNormal, -WorldRayDirection()) < 0 ? -geometricNormal : geometricNormal;
-    const GPUMaterialDiffuseData Material = GPUScene::SampleDiffuseMaterial(Mesh.MaterialId, uv);
+    const GPUMaterialDiffuseData Material = GPUScene::SampleDiffuseMaterial(Mesh.MaterialId(), uv);
     payload.Colour = Material.Albedo;
 
 #if USE_SHARC
@@ -72,7 +71,7 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
     payload.Colour *= Lighting; // Missing lighting stays black; never invoke hit lighting.
 
     // Water in a reflection. The cache has none on it, light goes through: it is lit by the sky and mirrors it
-    if (Mesh.MaterialId != -1 && GPUScene::GPUSceneMaterials[NonUniformResourceIndex(Mesh.MaterialId)].ShadingMode == MATERIAL_SHADING_WATER)
+    if (Mesh.MaterialId() != -1 && GPUScene::GPUSceneMaterials[NonUniformResourceIndex(Mesh.MaterialId())].ShadingMode() == MATERIAL_SHADING_WATER)
     {
         const float3 Mirrored = Sky::Atmosphere(Position, reflect(WorldRayDirection(), Normal), normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz), GPUScene::GPUSceneScene[0].Sky, false);
         const float  Fresnel  = 0.02 + 0.98 * pow(1 - saturate(dot(Normal, -WorldRayDirection())), 5);
@@ -98,21 +97,16 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
     return;
 #else
 
-    float3x3 normalMatrix = (float3x3)0;
-    // filling the matrix by rows
-    normalMatrix[0] = Mesh.NormalMatrix[0].xyz;
-    normalMatrix[1] = Mesh.NormalMatrix[1].xyz;
-    normalMatrix[2] = Mesh.NormalMatrix[2].xyz;
-    normalMatrix = transpose(normalMatrix);
+    const float3x3 normalMatrix = MeshNormalMatrix(Mesh.Transform);
 
-    float3 normal = normalize(mul(BaryLerp(vert1.Normal, vert2.Normal, vert3.Normal, barycentrics), normalMatrix));
+    float3 normal = normalize(mul(normalMatrix, BaryLerp(vert1.Normal, vert2.Normal, vert3.Normal, barycentrics)));
     float4 tangentAndSign = BaryLerp(vert1.TangentAndSign, vert2.TangentAndSign, vert3.TangentAndSign, barycentrics);
-    float3 tangent = normalize(mul(tangentAndSign.xyz, normalMatrix));
+    float3 tangent = normalize(mul(normalMatrix, tangentAndSign.xyz));
     tangent = normalize(tangent - normal * dot(normal, tangent));
     float tangentSign = tangentAndSign.w >= 0.0 ? 1.0 : -1.0;
     float3 bitangent = normalize(cross(normal, tangent)) * tangentSign;
 
-    int matid = Mesh.MaterialId;
+    int matid = Mesh.MaterialId();
 
 #ifdef PAYLOAD_HAS_RAY_CONE
     // texture detail from the ray's footprint (GPUScene.hlsli MaterialCoordsRayCone); without a cone
