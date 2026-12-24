@@ -30,16 +30,16 @@ struct _Params
 	uint  HasHistory;
 	float Frames;
 	float FramesMoving;
-	float Clamp;    // standard deviations of the neighbourhood that history may be off by
-	float ClampMoving;
 	float Range;    // see CompressReflection
 	float Dark;     // darker differences than this are none
 	uint  Frame;
-	uint  Forget;   // history that is off counts as fewer frames
 	float MaxRoughness;
-	float Around;   // how far the outer texels of the neighbourhood are, in texels of Current
-	float Between;  // how much a frame counts that had no ray at the pixel itself. In motion as much as any: there is little to keep
 } Parameters;
+
+#define CLAMP        4.0  // standard deviations of the neighbourhood that history may be off by. Fewer follow changes sooner and lose small bright lights
+#define CLAMP_MOVING 1.5  // the same where the picture moves
+#define AROUND       5.0  // how far the outer texels of the neighbourhood are, in texels of Current
+#define BETWEEN      0.25 // how much a frame counts that had no ray at the pixel itself. In motion as much as any: there is little to keep
 
 float3 ToYCoCg(float3 C)   { return float3(dot(C, float3(0.25, 0.5, 0.25)), 0.5 * (C.x - C.z), dot(C, float3(-0.25, 0.5, -0.25))); }
 float3 FromYCoCg(float3 C) { return float3(C.x + C.y - C.z, C.x + C.z, C.x - C.y - C.z); }
@@ -159,7 +159,7 @@ void main(uint3 Id : SV_DispatchThreadID)
 	float  Known = 0;
 	for (int i = 0; i < 17; i++)
 	{
-		const int2   Way   = i < 9 ? int2(i % 3, i / 3) - 1 : int2(round(float2(cos((i - 9) * PI / 4 + 0.4), sin((i - 9) * PI / 4 + 0.4)) * Parameters.Around));
+		const int2   Way   = i < 9 ? int2(i % 3, i / 3) - 1 : int2(round(float2(cos((i - 9) * PI / 4 + 0.4), sin((i - 9) * PI / 4 + 0.4)) * AROUND));
 		const float4 Texel = Current[clamp((int2)(Pixel / Parameters.Scale) + Way, 0, Last)];
 		if (Texel.a > 0)
 		{
@@ -214,19 +214,17 @@ void main(uint3 Id : SV_DispatchThreadID)
 	const float Moving = saturate(length(Moved * Size));
 	if (Old.a > 0)
 	{
-		const float3 Reach = Spread * lerp(Parameters.Clamp, Parameters.ClampMoving, Moving);
+		const float3 Reach = Spread * lerp(CLAMP, CLAMP_MOVING, Moving);
 		const float3 Was   = ToYCoCg(Old.rgb);
 		const float3 Kept  = clamp(Was, Mean - Reach, Mean + Reach);
-		if (Parameters.Forget != 0)
-		{
-			// The farther off, the sooner the new light takes over. Never at once: that would let the noise through
-			Old.a = max(Old.a * (0.25 + 0.75 * saturate(1 - length((Was - Kept) / max(Reach, Parameters.Dark)))), 1);
-		}
+
+		// The farther off, the sooner the new light takes over. Never at once: that would let the noise through
+		Old.a   = max(Old.a * (0.25 + 0.75 * saturate(1 - length((Was - Kept) / max(Reach, Parameters.Dark)))), 1);
 		Old.rgb = max(FromYCoCg(Kept), 0);
 	}
 
 	const float  Frames = min(Old.a + 1, lerp(Parameters.Frames, Parameters.FramesMoving, Moving));
-	const float3 Light  = lerp(Old.rgb, Now.rgb, Old.a > 0 ? (Own ? 1 : lerp(Parameters.Between, 1, Moving)) * rcp(Frames) : 1);
+	const float3 Light  = lerp(Old.rgb, Now.rgb, Old.a > 0 ? (Own ? 1 : lerp(BETWEEN, 1, Moving)) * rcp(Frames) : 1);
 	const float  Differ = Spread.x / max(Mean.x, Parameters.Dark);
 	const float  Fresh  = saturate((6 - Frames) / 4) * saturate(Differ * 10); // after few frames it isn't known yet
 	const float  Noise  = max(Differ * rsqrt(Frames), Fresh * 0.5);

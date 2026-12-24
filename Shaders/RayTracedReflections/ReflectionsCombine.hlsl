@@ -21,28 +21,27 @@
 struct _Params
 {
 	uint2 Size;       // of the picture
-	uint  TraceScale; // pixels a ray, each way
-	uint  OutScale;   // pixels an output texel, each way
+	uint  Scale;      // pixels a ray, and an output texel, each way
 	uint  Frame;
-	uint  Rays;       // looked at for a pixel
 	float Radius;     // how far away at roughness 0.5, in pixels
 	float MaxRoughness;
-	float Brightest;  // light a ray may bring, 0 any
+	float Brightest;  // light a ray may bring
 	float Range;      // see CompressReflection
 } Parameters;
 
+#define RAYS            8    // of the neighbourhood, looked at for a texel
 #define ROUGHNESS_FLOOR 0.05 // sharper lobes would fall between the rays
 
 [numthreads(8, 8, 1)]
 void main(uint3 Id : SV_DispatchThreadID)
 {
-	const uint2 OutSize = (Parameters.Size + Parameters.OutScale - 1) / Parameters.OutScale;
+	const uint2 OutSize = (Parameters.Size + Parameters.Scale - 1) / Parameters.Scale;
 	if (any(Id.xy >= OutSize))
 	{
 		return;
 	}
 
-	const uint2 Pixel     = ReflectionPixel(Id.xy, Parameters.OutScale, Parameters.Frame, Parameters.Size);
+	const uint2 Pixel     = ReflectionPixel(Id.xy, Parameters.Scale, Parameters.Frame, Parameters.Size);
 	const float Depth     = FrontDepth[Pixel];
 	const float Roughness = FrontRoughness[Pixel];
 	if (IsSkyDepth(Depth) || Roughness > Parameters.MaxRoughness)
@@ -60,25 +59,22 @@ void main(uint3 Id : SV_DispatchThreadID)
 	const float  A2      = R * R * R * R;
 	const float  OffPlane = rcp(max(GPUScene::PixelFootprint(P, (float)Parameters.Size.y) * 4, 1e-5));
 
-	// The nearest rays first: where there are fewer than pixels, the four around it
-	const bool   Fewer  = Parameters.TraceScale > Parameters.OutScale;
-	const float2 At     = Fewer ? ((float2)Pixel + 0.5) / Parameters.TraceScale - 0.5 : (float2)Id.xy;
-	const uint   Near   = Fewer ? 4 : 1;
-	const uint   Count  = Roughness > ROUGHNESS_FLOOR ? max(Parameters.Rays, Near) : Near;
-	const float  Radius = Parameters.Radius * saturate(Roughness * 2) / Parameters.TraceScale;
+	// Its own ray first
+	const uint   Count  = Roughness > ROUGHNESS_FLOOR ? RAYS : 1;
+	const float  Radius = Parameters.Radius * saturate(Roughness * 2) / Parameters.Scale;
 	const float  Turn   = frac(BlueNoise2(Id.xy + uint2(11, 53)).x + Parameters.Frame * 0.61803399) * TWO_PI;
-	const int2   Last   = (int2)((Parameters.Size - 1) / Parameters.TraceScale);
+	const int2   Last   = (int2)((Parameters.Size - 1) / Parameters.Scale);
 
 	float3 Light   = 0;
 	float  Weights = 0;
 	float  Inverse = 0; // of the distance: the sky among near things would drown them
 	for (uint i = 0; i < Count; i++)
 	{
-		int2 Ray = (int2)floor(At) + int2(i & 1, i >> 1);
-		if (i >= Near)
+		int2 Ray = (int2)Id.xy;
+		if (i > 0)
 		{
 			const float Angle = Turn + i * 2.39996323;
-			Ray = (int2)round(At + float2(cos(Angle), sin(Angle)) * Radius * sqrt((i + 0.5) / Count));
+			Ray = (int2)round(Id.xy + float2(cos(Angle), sin(Angle)) * Radius * sqrt((i + 0.5) / Count));
 		}
 		Ray = clamp(Ray, 0, Last);
 
@@ -88,7 +84,7 @@ void main(uint3 Id : SV_DispatchThreadID)
 			continue;
 		}
 
-		const uint2  From = ReflectionPixel(Ray, Parameters.TraceScale, Parameters.Frame, Parameters.Size);
+		const uint2  From = ReflectionPixel(Ray, Parameters.Scale, Parameters.Frame, Parameters.Size);
 		const float3 Q    = ReconstructWorldPositionFromDepth(From, FrontDepth[From], Parameters.Size, Camera.InverseViewProjectionMatrix);
 		const float4 Lit  = RayLight[Ray];
 		const float3 L    = normalize(Q + Rays[Ray].xyz * Lit.a - P);
@@ -110,7 +106,7 @@ void main(uint3 Id : SV_DispatchThreadID)
 		{
 			continue;
 		}
-		const float  Capped = Parameters.Brightest > 0 ? min(1, Parameters.Brightest / max(ReflectionLuminance(Lit.rgb), 1e-6)) : 1;
+		const float  Capped = min(1, Parameters.Brightest / max(ReflectionLuminance(Lit.rgb), 1e-6));
 		Light   += CompressReflection(Lit.rgb * Capped, Parameters.Range) * Weight;
 		Inverse += Weight / max(Lit.a, 1e-3);
 		Weights += Weight;

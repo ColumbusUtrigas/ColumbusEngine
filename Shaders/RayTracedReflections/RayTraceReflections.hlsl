@@ -49,13 +49,12 @@ struct RayPayload
 struct _Params
 {
 	float4 CameraPosition;
+	uint2  Size;  // of the picture
 	float  MaxRoughness;
 	uint   Random;
 	uint   UseRadianceCache;
 	uint   HasWater; // FrontWater is the frame's
-	uint   BlueNoise;
 	uint   Scale; // pixels a ray, each way
-	uint2  Size;  // of the picture
 	uint   OnlyMisses; // of ScreenTraceReflections.hlsl, the others are done
 	float  LobeBias;   // leaves out this part of the lobe, its faint rim: less noise for a little sharper reflections
 } Params;
@@ -106,7 +105,7 @@ void RayGen()
 	BRDF.Roughness = max(Roughness, 0.001);
 
 	uint RngState = Random::Hash(Random::Hash(pixel.x) + Random::Hash(pixel.y) + Params.Random);
-	BRDFSample Sample = SampleReflection(BRDF, ReflectionSampleSequence(ray, Params.Random, Params.BlueNoise != 0) * float2(1 - Params.LobeBias, 1));
+	BRDFSample Sample = SampleReflection(BRDF, ReflectionSampleSequence(ray, Params.Random) * float2(1 - Params.LobeBias, 1));
 	Direction = Sample.Dir;
 	BRDF.L = Direction;
 	float RayPdf = max(Sample.Pdf, 1e-6);

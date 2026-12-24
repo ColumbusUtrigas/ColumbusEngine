@@ -20,12 +20,12 @@ struct _Params
 	uint2 Size;
 	uint  Frame;
 	float Radius; // in pixels, from roughness 0.125 on
-	float Noisy;  // less noise than this is left alone
 	float Range;  // see CompressReflection
 	float Dark;   // darker differences than this are none
 } Parameters;
 
 #define BLUR_SAMPLES 8
+#define NOISY        0.15 // less noise than this is left alone, a share of the brightness
 
 [numthreads(8, 8, 1)]
 void main(uint3 Id : SV_DispatchThreadID)
@@ -39,12 +39,12 @@ void main(uint3 Id : SV_DispatchThreadID)
 	const float4 Centre = Input[Pixel];
 	const float  Noise  = frac(Centre.a);
 	Output[Pixel] = Centre;
-	if (Centre.a < 1 || Noise < Parameters.Noisy)
+	if (Centre.a < 1 || Noise < NOISY)
 	{
 		return;
 	}
 	const float Roughness = FrontRoughness[Pixel];
-	const float Radius    = Parameters.Radius * saturate(Roughness * 8) * saturate(Noise / Parameters.Noisy - 1);
+	const float Radius    = Parameters.Radius * saturate(Roughness * 8) * saturate(Noise / NOISY - 1);
 	if (Radius < 1)
 	{
 		return;

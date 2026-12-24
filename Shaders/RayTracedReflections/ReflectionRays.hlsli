@@ -7,11 +7,9 @@
 
 // R2 (Roberts 2018), from another start in each pixel: the samples of any few frames in a row are
 // spread evenly over the lobe, so accumulating them converges. With blue noise those of neighbours are too
-float2 ReflectionSampleSequence(uint2 Pixel, uint Frame, bool BlueNoise)
+float2 ReflectionSampleSequence(uint2 Pixel, uint Frame)
 {
-	const uint   Seed  = Random::Hash(Pixel.x ^ Random::Hash(Pixel.y));
-	const float2 Start = BlueNoise ? BlueNoise2(Pixel) : float2(Random::FloatConstruct(Seed), Random::FloatConstruct(Random::Hash(Seed)));
-	return clamp(frac(Start + float2(Frame * uint2(3242174889u, 2447445414u)) * 2.3283064365386963e-10), 1e-4, 0.9999);
+	return clamp(frac(BlueNoise2(Pixel) + float2(Frame * uint2(3242174889u, 2447445414u)) * 2.3283064365386963e-10), 1e-4, 0.9999);
 }
 
 // A direction of the GGX lobe among the normals seen from V, the pdf with it. The few that would go

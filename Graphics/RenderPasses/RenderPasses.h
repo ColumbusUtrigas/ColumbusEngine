@@ -153,12 +153,8 @@ namespace Columbus
 
 		Texture2* TAAHistory = nullptr;
 		Texture2* RTReflectionsRadiance = nullptr;
-		Texture2* RTReflectionsAverageRadiance = nullptr;
-		Texture2* RTReflectionsVariance = nullptr;
-		Texture2* RTReflectionsSampleCount = nullptr;
 		Texture2* SceneColour = nullptr; // lit, with water, without fog: what screen traced reflections see. Null when nothing wants it
-		bool      RTReflectionsReference = false; // they are the average of r.RTReflection.Reference
-		bool      RTReflectionsCombined = false;  // RTReflectionsRadiance is of CombineReflections, else of another denoiser
+		bool      RTReflectionsReference = false; // RTReflectionsRadiance is the average of r.RTReflection.Reference
 
 		RTGIDenoiserHistory RTGI_History;
 

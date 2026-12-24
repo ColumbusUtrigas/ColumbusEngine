@@ -27,18 +27,17 @@ struct _Params
 {
 	uint2 Size;
 	uint  Frame;
-	uint  BlueNoise;
 	uint  HasWater; // FrontWater is the frame's
 	uint  HasLast;  // LastColour is there
-	uint  Steps;    // a multiple of 4
 	float MaxRoughness;
-	float Thickness;
 	uint  Scale;    // pixels a ray, each way
 	float LobeBias; // see RayTraceReflections.hlsl
 	uint  Sure;     // rays that may have hit miss: something better than captures comes after
 } Parameters;
 
-#define LAST_BLOCKS 2 // the last mip
+#define LAST_BLOCKS 2   // the last mip
+#define STEPS       16  // of a ray across the screen, a multiple of 4
+#define THICKNESS   0.1 // how thick things on screen are taken to be, a share of their distance
 
 // Halves the way between two steps until the ray and the scene meet. They don't where it is past the edge of something
 bool FindCrossing(float3 Start, float3 Step, float Begin, float End, out float3 Hit)
@@ -78,16 +77,16 @@ bool TraceScreen(float3 Origin, float3 Direction, float ViewDepth, float Roughne
 	const float3   Start  = float3(ClipToScreenUV(Clip0), Clip0.z / Clip0.w);
 	const float3   Line   = float3(ClipToScreenUV(Clip1), Clip1.z / Clip1.w) - Start;
 	const float3   Edges  = (select(Line >= 0, 1.0, 0.0) - Start) / select(abs(Line) < 1e-9, 1e-9, Line);
-	const float3   Step   = Line * (min(Edges.x, min(Edges.y, Edges.z)) / Parameters.Steps);
-	const float    Behind = max(abs(Step.z), Start.z * Parameters.Thickness) * 2;
+	const float3   Step   = Line * (min(Edges.x, min(Edges.y, Edges.z)) / STEPS);
+	const float    Behind = max(abs(Step.z), Start.z * THICKNESS) * 2;
 
 	const float2 Scale = Parameters.Size * 0.25; // texels of mip 0 on screen
-	const float  Wider = 8.0 * Roughness / Parameters.Steps; // mips each two steps
+	const float  Wider = 8.0 * Roughness / STEPS; // mips each two steps
 
 	float Mip  = 0;
 	float Last = 0;
 	Hit = 0;
-	for (uint i = 0; i < Parameters.Steps; i += 4)
+	for (uint i = 0; i < STEPS; i += 4)
 	{
 		// Four at a time: none waits for what another reads
 		const float4 Times = i + Offset + float4(0, 1, 2, 3);
@@ -152,7 +151,7 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
 	BRDF.V         = normalize(Camera.CameraPosition.xyz - P);
 	BRDF.Roughness = max(Roughness, 0.001);
 
-	const BRDFSample Sample    = SampleReflection(BRDF, ReflectionSampleSequence(Ray, Parameters.Frame, Parameters.BlueNoise != 0) * float2(1 - Parameters.LobeBias, 1));
+	const BRDFSample Sample    = SampleReflection(BRDF, ReflectionSampleSequence(Ray, Parameters.Frame) * float2(1 - Parameters.LobeBias, 1));
 	const float3     Direction = Parameters.HasWater != 0 && FrontWater[Pixel] != 0 ? ReflectionOffWater(Sample.Dir) : Sample.Dir;
 	const float2     Noise     = frac(BlueNoise2(Ray + uint2(23, 41)) + Parameters.Frame * float2(0.61803399, 0.75487767));
 
