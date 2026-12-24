@@ -118,11 +118,6 @@ namespace Columbus
 			Changed |= ImGui::SliderFloat("Render Scale", &Settings.RenderResolution, 0.25f, 1.0f, "%.2f");
 			Changed |= ImGui::SliderFloat("Sharpening", &Settings.FSR1Sharpening, 0.0f, 2.0f, "%.2f");
 			ImGui::Separator();
-			Changed |= ImGui::Checkbox("Reflections Resolve", &Settings.RTReflectionsResolve);
-			Changed |= ImGui::Checkbox("Reflections Temporal", &Settings.RTReflectionsTemporal);
-			Changed |= ImGui::Checkbox("Reflections Radiance Cache", &Settings.RTReflectionsUseRadianceCache);
-			Changed |= ImGui::SliderInt("Reflections Max Samples", &Settings.RTReflectionsTemporalMaxSamples, 1, 64);
-			ImGui::Separator();
 			Changed |= ImGui::Checkbox("RTGI Denoise", &Settings.RTGIUseDenoiser);
 			Changed |= ImGui::Checkbox("RTGI Radiance Cache", &Settings.RTGIUseRadianceCache);
 			Changed |= ImGui::SliderFloat("RTGI Diffuse Boost", &Settings.RTGIDiffuseBoost, 1.0f, 5.0f, "%.2f");

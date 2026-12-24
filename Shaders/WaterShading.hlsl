@@ -7,7 +7,7 @@
 #include "Common.hlsli"
 #include "SkyCommon.hlsli"
 #include "BRDF.hlsli"
-#include "SH.hlsli"
+#include "SkyLight.hlsli"
 #include "Water.hlsli"
 
 #define REFLECTION_CAPTURES_SET 3
@@ -145,15 +145,6 @@ WaterBed FindBed(float2 Uv, float3 Surface, float SurfaceDepth)
 	Result.Depth    = max(SeenWaterDepth(Surface, Bed), 0);
 	Result.Valid    = IsSceneDepth(Device) && Device <= SurfaceDepth;
 	return Result;
-}
-
-// What a surface that looks along N gets from the sky, over pi
-float3 SkyLight(float3 N)
-{
-	const sh2 Red   = shDiffuseConvolution(GPUScene::GPUSceneScene[0].SkySHR);
-	const sh2 Green = shDiffuseConvolution(GPUScene::GPUSceneScene[0].SkySHG);
-	const sh2 Blue  = shDiffuseConvolution(GPUScene::GPUSceneScene[0].SkySHB);
-	return max(float3(shUnproject(Red, N), shUnproject(Green, N), shUnproject(Blue, N)), 0) / PI;
 }
 
 // The light on the water is known by what falls on the bed under it. The side of a rock that the sun can't reach knows
@@ -297,8 +288,11 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
 
 			// Where the sun glints, the reflected ray goes to it: it hit something, so the sun is hidden.
 			// This also works past the reach of the shadow maps.
+			uint2 RaysSize, PictureSize; // there may be fewer rays than pixels
+			ReflectedRays.GetDimensions(RaysSize.x, RaysSize.y);
+			Reflections.GetDimensions(PictureSize.x, PictureSize.y);
 			const float Shine = EvaluateGGXLobe(N, V, L, WATER_F0.xxx, max(Roughness, 0.08)).x * saturate(dot(N, L));
-			[branch] if (Shine > 1e-4 && ReflectedRays[Pixel].w <= 0) // white foam sends back 0.25: less than this isn't seen
+			[branch] if (Shine > 1e-4 && ReflectedRays[Pixel * RaysSize / PictureSize].w <= 0) // white foam sends back 0.25: less than this isn't seen
 			{
 				Glint = Shine * Sun.Color.rgb;
 			}

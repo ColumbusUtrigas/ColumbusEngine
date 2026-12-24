@@ -36,9 +36,9 @@ namespace Columbus::RadianceCache
 	static constexpr u32 ResolvedStride     = 24;
 	static constexpr const char* BufferNames[] = { "SHaRC Hash entries", "SHaRC Accumulation", "SHaRC Resolved", "SHaRC Statistics" };
 
-	bool IsReflectionCacheRequested(const RenderView& View)
+	bool IsReflectionCacheRequested()
 	{
-		return View.DeferredSettings.RTReflectionsUseRadianceCache && std::clamp(CVar_ReflectionLightingMode.GetValue(), 0, 1) == 1;
+		return std::clamp(CVar_ReflectionLightingMode.GetValue(), 0, 1) == 1;
 	}
 
 	void QueryParameters::Bind(ShaderBinder& Binder, int Set) const
@@ -239,7 +239,7 @@ namespace Columbus::RadianceCache
 			Context.CommandBuffer->MemsetBuffer(Buffer.get(), 0, 16, 0);
 		});
 
-		const bool Reflections = IsReflectionCacheRequested(View);
+		const bool Reflections = IsReflectionCacheRequested() && GetReflectionSource(Graph.Device.get()) >= EReflectionSource::ScreenAndRays;
 		const bool GI = View.DeferredSettings.RTGIUseRadianceCache && View.DeferredSettings.GlobalIlluminationMode == EDeferredGlobalIlluminationMode::RTGI;
 		const bool Visualise = View.DeferredSettings.VisualisationMode == EDeferredRenderVisualisationMode::RadianceCache;
 		const bool ValidSize = View.RenderSize.X > 0 && View.RenderSize.Y > 0;

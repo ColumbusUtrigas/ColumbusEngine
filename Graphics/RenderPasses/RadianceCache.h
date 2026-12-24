@@ -62,7 +62,7 @@ namespace Columbus::RadianceCache
 	// Up to one update path per 8x8 input region, capped by the path budget.
 	iVector2 CalculateUpdateGrid(iVector2 RenderSize, u32 PathBudget);
 
-	bool IsReflectionCacheRequested(const RenderView& View);
+	bool IsReflectionCacheRequested();
 
 	void Prepare(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& Context);
 	RenderGraphTextureRef VisualiseRadianceCache(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures);

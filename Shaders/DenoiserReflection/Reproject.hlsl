@@ -40,9 +40,38 @@
 float       FFX_DNSR_Reflections_LoadDepth(int2 pixel_coordinate) { return g_depth_buffer.Load(int3(pixel_coordinate, 0)); }
 float       FFX_DNSR_Reflections_LoadDepthHistory(int2 pixel_coordinate) { return g_depth_buffer_history.Load(int3(pixel_coordinate, 0)); }
 float       FFX_DNSR_Reflections_SampleDepthHistory(float2 uv) { return g_depth_buffer_history.SampleLevel(g_linear_sampler, uv, 0.0f); }
-min16float3 FFX_DNSR_Reflections_LoadRadiance(int2 pixel_coordinate) { return (min16float3)g_in_radiance.Load(int3(pixel_coordinate, 0)).xyz; }
-min16float3 FFX_DNSR_Reflections_LoadRadianceHistory(int2 pixel_coordinate) { return (min16float3)g_radiance_history.Load(int3(pixel_coordinate, 0)).xyz; }
-min16float3 FFX_DNSR_Reflections_SampleRadianceHistory(float2 uv) { return (min16float3)g_radiance_history.SampleLevel(g_linear_sampler, uv, 0.0f).xyz; }
+min16float3 FFX_DNSR_Reflections_LoadRadiance(int2 pixel_coordinate) { return (min16float3)(g_in_radiance.Load(int3(pixel_coordinate, 0)).xyz * g_brightness); }
+min16float3 FFX_DNSR_Reflections_LoadRadianceHistory(int2 pixel_coordinate) { return (min16float3)(g_radiance_history.Load(int3(pixel_coordinate, 0)).xyz * g_brightness); }
+min16float3 FFX_DNSR_Reflections_SampleRadianceHistory(float2 uv)
+{
+    if (g_sharp_history == 0)
+    {
+        return (min16float3)(g_radiance_history.SampleLevel(g_linear_sampler, uv, 0.0f).xyz * g_brightness);
+    }
+
+    // Catmull-Rom: read bilinearly, the history would get softer with every frame it moves
+    const float2 Position = uv * g_buffer_dimensions - 0.5;
+    const float2 Base     = floor(Position);
+    const float2 F        = Position - Base;
+    const float2 W0  = F * (-0.5 + F * (1.0 - 0.5 * F));
+    const float2 W1  = 1.0 + F * F * (-2.5 + 1.5 * F);
+    const float2 W2  = F * (0.5 + F * (2.0 - 1.5 * F));
+    const float2 W3  = F * F * (-0.5 + 0.5 * F);
+    const float2 W12 = W1 + W2;
+    const float2 T0  = (Base - 0.5) * g_inv_buffer_dimensions;
+    const float2 T12 = (Base + 0.5 + W2 / W12) * g_inv_buffer_dimensions;
+    const float2 T3  = (Base + 2.5) * g_inv_buffer_dimensions;
+    const float3 Middle = g_radiance_history.SampleLevel(g_linear_sampler, T12, 0).rgb;
+    const float3 Left   = g_radiance_history.SampleLevel(g_linear_sampler, float2(T0.x, T12.y), 0).rgb;
+    const float3 Right  = g_radiance_history.SampleLevel(g_linear_sampler, float2(T3.x, T12.y), 0).rgb;
+    const float3 Up     = g_radiance_history.SampleLevel(g_linear_sampler, float2(T12.x, T0.y), 0).rgb;
+    const float3 Down   = g_radiance_history.SampleLevel(g_linear_sampler, float2(T12.x, T3.y), 0).rgb;
+    const float  A = W12.x * W12.y, L = W0.x * W12.y, R = W3.x * W12.y, U = W12.x * W0.y, D = W12.x * W3.y;
+    const float3 Sum = (Middle * A + Left * L + Right * R + Up * U + Down * D) / (A + L + R + U + D);
+    // no brighter or darker than what is there: a bright edge would ring
+    const float3 Low = min(Middle, min(min(Left, Right), min(Up, Down))), High = max(Middle, max(max(Left, Right), max(Up, Down)));
+    return (min16float3)(clamp(Sum, Low, High) * g_brightness);
+}
 min16float  FFX_DNSR_Reflections_SampleNumSamplesHistory(float2 uv) { return (min16float)g_sample_count_history.SampleLevel(g_linear_sampler, uv, 0.0f).x; }
 
 min16float3 FFX_DNSR_Reflections_LoadWorldSpaceNormal(int2 pixel_coordinate) { return (min16float3)NormalDecode(g_normal.Load(int3(pixel_coordinate, 0))); }
@@ -83,5 +112,8 @@ void main(int2 group_thread_id : SV_GroupThreadID, uint group_index : SV_GroupIn
     uint2 remapped_group_thread_id    = FFX_DNSR_Reflections_RemapLane8x8(group_index);
     uint2 remapped_dispatch_thread_id = dispatch_group_id * 8 + remapped_group_thread_id;
 
-    FFX_DNSR_Reflections_Reproject(remapped_dispatch_thread_id, remapped_group_thread_id, g_buffer_dimensions, g_temporal_stability_factor, 32);
+    // What moves smears: there old frames are worth less than sharp ones
+    const float Moved     = length(FFX_DNSR_Reflections_LoadMotionVector(remapped_dispatch_thread_id) * g_buffer_dimensions);
+    const int   MaxFrames = (int)lerp((float)g_max_frames, (float)g_max_frames_moving, saturate(Moved));
+    FFX_DNSR_Reflections_Reproject(remapped_dispatch_thread_id, remapped_group_thread_id, g_buffer_dimensions, g_temporal_stability_factor, MaxFrames);
 }

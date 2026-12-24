@@ -14,13 +14,13 @@ static const float g_depth_sigma = 0.02f;
     uint2 g_buffer_dimensions;
     float2 g_inv_buffer_dimensions;
     float g_temporal_stability_factor;
-    float g_depth_buffer_thickness;
+    float g_brightness; // the denoiser weighs light in absolute terms: this brings the scene's to where that works
     float g_roughness_threshold;
-    float g_temporal_variance_threshold;
+    float g_variance_floor; // light darker than this varies less than it is
     uint g_frame_index;
-    uint g_max_traversal_intersections;
-    uint g_min_traversal_occupancy;
-    uint g_most_detailed_mip;
+    uint g_max_frames;        // accumulated where the picture stands
+    uint g_max_frames_moving; // and where it moves by a pixel a frame or more
+    uint g_sharp_history;
     uint g_samples_per_quad;
     uint g_temporal_variance_guided_tracing_enabled;
 };

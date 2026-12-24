@@ -66,7 +66,7 @@ namespace Columbus
 	namespace ReflectionCaptures
 	{
 		ConsoleVariable<bool> CVar_ReflectionCaptures("r.ReflectionCaptures", "Sample baked reflection captures", true);
-		ConsoleVariable<float> CVar_ReflectionCaptureFadeWidth("r.ReflectionCaptures.FadeWidth", "Roughness fade width around RT reflection max roughness", 0.08f);
+		ConsoleVariable<float> CVar_ReflectionCaptureFadeWidth("r.ReflectionCaptures.FadeWidth", "Below r.RTReflection.MaxRoughness, over how much roughness ray traced reflections fade to the captures", 0.08f);
 
 		struct CaptureCandidate
 		{

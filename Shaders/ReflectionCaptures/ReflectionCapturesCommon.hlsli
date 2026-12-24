@@ -209,7 +209,7 @@ float ReflectionCaptureRTBlend(float Roughness, bool RTReflectionsAvailable)
 
 	float MaxRTRoughness = saturate(ReflectionCaptures.Params.x);
 	float FadeWidth = max(ReflectionCaptures.Params.y, 0.0001);
-	return smoothstep(MaxRTRoughness - FadeWidth, MaxRTRoughness + FadeWidth, saturate(Roughness));
+	return smoothstep(MaxRTRoughness - FadeWidth, MaxRTRoughness, saturate(Roughness)); // rougher surfaces are not traced
 }
 
 // Incoming reflected radiance: the denoised ray traced radiance of the traced lobe (ray traced

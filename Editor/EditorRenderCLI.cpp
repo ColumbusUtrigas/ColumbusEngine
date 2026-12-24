@@ -438,7 +438,7 @@ namespace
 	{
 		const auto& D = V.DeferredSettings; const auto& E = V.EffectsSettings;
 		if (D.RenderResolution < 0.25f || D.RenderResolution > 1 || D.FSR1Sharpening < 0 || D.FSR1Sharpening > 2 ||
-			D.RTReflectionsTemporalMaxSamples < 1 || D.RTReflectionsTemporalMaxSamples > 4096 || D.RTGIDownsampleFactor < 1 || D.RTGIDownsampleFactor > 8 || D.RTGIDiffuseBoost < 0)
+			D.RTGIDownsampleFactor < 1 || D.RTGIDownsampleFactor > 8 || D.RTGIDiffuseBoost < 0)
 		{
 			return CLI::Invalid("Invalid deferred settings range; see render-schema constraints.");
 		}
@@ -671,7 +671,7 @@ namespace
 			{"resource_selection", "Actual graph name or #ID. --output captures renderer return value. Captures observe final resource contents."},
 			{"capture_formats", {"png", "exr", "bin"}}, {"buffer_formats", {"bin"}},
 			{"capture_sequence", "Use {frame} in a capture filename for every measured frame, numbered from 0000; ordinary filenames capture only the last frame."},
-			{"constraints", {{"size", "1..8192 per dimension, max 16777216 pixels"}, {"frames", "1..65536"}, {"warmup", "0..65536"}, {"steps", "0..65536"}, {"dt", "(0,1] seconds"}, {"fov", "(0,179) degrees"}, {"near_far", "0 < near < far"}, {"render_scale", "0.25..1; FSR1 required below 1"}, {"RTGIDownsampleFactor", "1..8"}, {"RTReflectionsTemporalMaxSamples", "1..4096"}, {"FSR1Sharpening", "0..2"}, {"path_tracing_bounces", "1..64"}}},
+			{"constraints", {{"size", "1..8192 per dimension, max 16777216 pixels"}, {"frames", "1..65536"}, {"warmup", "0..65536"}, {"steps", "0..65536"}, {"dt", "(0,1] seconds"}, {"fov", "(0,179) degrees"}, {"near_far", "0 < near < far"}, {"render_scale", "0.25..1; FSR1 required below 1"}, {"RTGIDownsampleFactor", "1..8"}, {"FSR1Sharpening", "0..2"}, {"path_tracing_bounces", "1..64"}}},
 			{"debug_primitives", {{"types", Primitives}, {"common", {{"position", {0,0,0}}, {"rotation", {0,0,0}}, {"scale", {1,1,1}}, {"colour", {1,1,1,1}}, {"wireframe", false}, {"ztest", true}}},
 				{"fields", {{"box", "size: [x,y,z]"}, {"sphere", "radius"}, {"cone", "radius,height"}, {"cylinder", "radius,height"}, {"capsule", "radius,height"}, {"line", "from,to,width"}, {"triangle", "a,b,c"}, {"arc", "radius,width,start,end (radians)"}, {"mesh", "asset: project-relative Mesh2 .cas path"}}},
 				{"example", Json::array({Json{{"type", "box"}, {"position", {0,1,0}}, {"size", {2,2,2}}, {"colour", {1,0,0,1}}, {"wireframe", true}}})}}}};

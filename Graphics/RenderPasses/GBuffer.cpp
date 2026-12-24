@@ -486,6 +486,7 @@ namespace Columbus
 		Device->DestroyTexture(RTReflectionsAverageRadiance);
 		Device->DestroyTexture(RTReflectionsVariance);
 		Device->DestroyTexture(RTReflectionsSampleCount);
+		Device->DestroyTexture(SceneColour);
 		RTGI_History.Destroy(Device);
 		Depth = nullptr;
 		Roughness = nullptr;
@@ -499,6 +500,7 @@ namespace Columbus
 		RTReflectionsAverageRadiance = nullptr;
 		RTReflectionsVariance = nullptr;
 		RTReflectionsSampleCount = nullptr;
+		SceneColour = nullptr;
 	}
 
 	// Draws a view's visible clusters (CullClusters): the main view (0) or its phase two view, a pipeline per bin
@@ -1044,14 +1046,14 @@ namespace Columbus
 		RadianceCache::Prepare(Graph, View, Textures, DeferredContext);
 
 		// TODO: use dummy structured buffer instead
-		const bool bRTReflectionsAvailable = Graph.Device->SupportsRayTracing();
+		const EReflectionSource ReflectionSource = GetReflectionSource(Graph.Device.get());
 		DeferredContext.BakedLighting.IrradianceVolumes = IrradianceVolumes::Prepare(Graph, Textures.RadianceCache.DataBuffer, CVar_RayTracingIrradianceVolumes.GetValue());
-		DeferredContext.BakedLighting.ReflectionCaptures = ReflectionCaptures::Prepare(Graph, View, true, bRTReflectionsAvailable);
+		DeferredContext.BakedLighting.ReflectionCaptures = ReflectionCaptures::Prepare(Graph, View, true, ReflectionSource != EReflectionSource::Captures);
 
 		RayTracedShadowsPass(Graph, View, Textures, DeferredContext);
-		if (bRTReflectionsAvailable)
+		if (ReflectionSource != EReflectionSource::Captures)
 		{
-			RayTracedReflectionsPass(Graph, View, Textures, DeferredContext);
+			RenderReflections(Graph, View, Textures, DeferredContext, ReflectionSource);
 		}
 		else
 		{
@@ -1097,6 +1099,7 @@ namespace Columbus
 		Textures.FinalBeforeTonemap = RenderShadingPass(Graph, View, Textures, DeferredContext);
 		RenderDeferredSky(Graph, View, Textures, DeferredContext, Textures.FinalBeforeTonemap);
 		RenderWater(Graph, View, Textures, DeferredContext);
+		KeepSceneForReflections(Graph, Textures, ReflectionSource);
 		Textures.FinalBeforeTonemap = RenderVolumetricFog(Graph, View, Textures, Textures.FinalBeforeTonemap);
 		RenderDeferredTransparency(Graph, View, Textures, DeferredContext);
 

@@ -55,7 +55,7 @@ min16float FFX_DNSR_Reflections_Luminance(min16float3 color) { return max(dot(co
 min16float FFX_DNSR_Reflections_ComputeTemporalVariance(min16float3 history_radiance, min16float3 radiance) {
     min16float history_luminance = FFX_DNSR_Reflections_Luminance(history_radiance);
     min16float luminance         = FFX_DNSR_Reflections_Luminance(radiance);
-    min16float diff              = abs(history_luminance - luminance) / max(max(history_luminance, luminance), 0.5);
+    min16float diff              = abs(history_luminance - luminance) / max(max(history_luminance, luminance), (min16float)g_variance_floor); // ours, was 0.5
     return diff * diff;
 }
 

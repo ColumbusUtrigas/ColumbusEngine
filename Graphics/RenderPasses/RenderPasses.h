@@ -156,6 +156,9 @@ namespace Columbus
 		Texture2* RTReflectionsAverageRadiance = nullptr;
 		Texture2* RTReflectionsVariance = nullptr;
 		Texture2* RTReflectionsSampleCount = nullptr;
+		Texture2* SceneColour = nullptr; // lit, with water, without fog: what screen traced reflections see. Null when nothing wants it
+		bool      RTReflectionsReference = false; // they are the average of r.RTReflection.Reference
+		bool      RTReflectionsCombined = false;  // RTReflectionsRadiance is of CombineReflections, else of another denoiser
 
 		RTGIDenoiserHistory RTGI_History;
 
@@ -263,7 +266,7 @@ namespace Columbus
 		RenderGraphTextureRef MaterialDebug;
 
 		RenderGraphTextureRef RTReflections;    // of the front surface
-		RenderGraphTextureRef RTReflectionRays = -1; // direction, and how far this frame's ray went, -1 to the sky; -1 without ray tracing
+		RenderGraphTextureRef RTReflectionRays = -1; // direction, and how far this frame's ray went, -1 to the sky; -1 with captures only
 		RenderGraphTextureRef RTGI;
 		RenderGraphTextureRef WaterGI = -1; // what of it falls on level water, a texel per probe, see Spatial.hlsl; -1 without water or without the denoiser
 		RenderGraphTextureRef ContactShadowsSun = -1; // R8, see ContactShadows.cpp; -1 without a contact shadowed sun
@@ -309,10 +312,7 @@ namespace Columbus
 
 		RenderGraphTextureRef DispatchDepthOfFieldRG(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, FidelityFXContext* Context);
 
-		RenderGraphTextureRef DispatchReflectionsDenoiserRG(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, FidelityFXContext* Context);
-
 		// TODO: shadow denoiser
-		// TODO: reflections denoiser
 		// TODO: SSR
 	}
 
@@ -360,7 +360,16 @@ namespace Columbus
 	// Real-time raytracing
 	//
 	void RayTracedShadowsPass(RenderGraph& Graph, const RenderView& View, const SceneTextures& Textures, DeferredRenderContext& DeferredContext);
-	void RayTracedReflectionsPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& DeferredContext);
+	enum class EReflectionSource
+	{
+		Captures,
+		Screen, // and where that misses the captures, or the sky
+		ScreenAndRays, // where that misses rays
+		Rays,
+	};
+	EReflectionSource GetReflectionSource(const DeviceVulkan* Device); // by r.Reflections.Mode and what the device can
+	void RenderReflections(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& DeferredContext, EReflectionSource Source); // Textures.RTReflections, from rays or the screen
+	void KeepSceneForReflections(RenderGraph& Graph, SceneTextures& Textures, EReflectionSource Source); // before fog
 	void RayTracedGlobalIlluminationPass(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, DeferredRenderContext& DeferredContext);
 
 	// Light baking

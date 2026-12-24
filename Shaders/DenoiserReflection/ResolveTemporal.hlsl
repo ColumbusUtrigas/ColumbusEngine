@@ -34,7 +34,7 @@ min16float FFX_DNSR_Reflections_LoadRoughness(int2 pixel_coordinate) {
 min16float FFX_DNSR_Reflections_LoadVariance(int2 pixel_coordinate) { return (min16float)g_in_variance.Load(int3(pixel_coordinate, 0)).x; }
 min16float FFX_DNSR_Reflections_LoadNumSamples(int2 pixel_coordinate) { return (min16float)g_in_sample_count.Load(int3(pixel_coordinate, 0)).x; }
 void FFX_DNSR_Reflections_StoreTemporalAccumulation(int2 pixel_coordinate, min16float3 radiance, min16float variance) {
-    g_out_radiance[pixel_coordinate] = radiance.xyzz;
+    g_out_radiance[pixel_coordinate] = radiance.xyzz / g_brightness; // the history too: it stays right when the brightness changes
     g_out_variance[pixel_coordinate] = variance.x;
     g_out_sample_count[pixel_coordinate] = g_in_sample_count[pixel_coordinate];
 }

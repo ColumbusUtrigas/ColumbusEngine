@@ -34,6 +34,7 @@ struct RayPayload
 #define SET 2
 
 #include "../RayTracingIrradianceVolumes.hlsli"
+#include "ReflectionRays.hlsli"
 
 [[vk::binding(0, SET)]] RaytracingAccelerationStructure                     AccelerationStructure;
 [[vk::binding(1, SET)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> Output;
@@ -52,38 +53,32 @@ struct _Params
 	uint   Random;
 	uint   UseRadianceCache;
 	uint   HasWater; // FrontWater is the frame's
+	uint   BlueNoise;
+	uint   Scale; // pixels a ray, each way
+	uint2  Size;  // of the picture
+	uint   OnlyMisses; // of ScreenTraceReflections.hlsl, the others are done
+	float  LobeBias;   // leaves out this part of the lobe, its faint rim: less noise for a little sharper reflections
 } Params;
-
-float RadicalInverseVdC(uint bits)
-{
-	bits = (bits << 16u) | (bits >> 16u);
-	bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
-	bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
-	bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
-	bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
-	return float(bits) * 2.3283064365386963e-10;
-}
-
-float2 ReflectionSampleSequence(uint2 pixel, uint frameIndex)
-{
-	uint pixelSeed = Random::Hash(pixel.x ^ Random::Hash(pixel.y));
-	float2 sequence = float2(frac((frameIndex & 1023u) / 1024.0 + Random::FloatConstruct(pixelSeed)), RadicalInverseVdC(frameIndex ^ pixelSeed));
-	return clamp(sequence, 1e-4, 0.9999);
-}
 
 [shader("raygeneration")]
 void RayGen()
 {
-	const uint2 pixel = DispatchRaysIndex().xy;
-	const uint2 launchDim = DispatchRaysDimensions().xy;
+	const uint2 ray = DispatchRaysIndex().xy;
+	const uint2 pixel = ReflectionPixel(ray, Params.Scale, Params.Random, Params.Size);
+	const uint2 launchDim = Params.Size;
+
+	if (Params.OnlyMisses != 0 && Output[ray].a != REFLECTION_MISSED)
+	{
+		return;
+	}
 
 	float depth = GBufferDepth[pixel].x;
 	// do not trace from sky, early exit
 	if (IsSkyDepth(depth))
 	{
-		Output[pixel] = float4(0,0,0,-1);
-		ResultDirectionDistance[pixel] = float4(0,0,0,-1);
-		ResultRayPdf[pixel] = 0;
+		Output[ray] = float4(0,0,0,-1);
+		ResultDirectionDistance[ray] = float4(0,0,0,-1);
+		ResultRayPdf[ray] = 0;
 		return;
 	}
 
@@ -92,9 +87,9 @@ void RayGen()
 	// roughness cut, early exit
 	if (Roughness > Params.MaxRoughness)
 	{
-		Output[pixel] = float4(0,0,0,-1);
-		ResultDirectionDistance[pixel] = float4(0,0,0,-1);
-		ResultRayPdf[pixel] = 0;
+		Output[ray] = float4(0,0,0,-1);
+		ResultDirectionDistance[ray] = float4(0,0,0,-1);
+		ResultRayPdf[ray] = 0;
 		return;
 	}
 
@@ -111,7 +106,7 @@ void RayGen()
 	BRDF.Roughness = max(Roughness, 0.001);
 
 	uint RngState = Random::Hash(Random::Hash(pixel.x) + Random::Hash(pixel.y) + Params.Random);
-	BRDFSample Sample = SampleBRDF_GGX(BRDF, ReflectionSampleSequence(pixel, Params.Random));
+	BRDFSample Sample = SampleReflection(BRDF, ReflectionSampleSequence(ray, Params.Random, Params.BlueNoise != 0) * float2(1 - Params.LobeBias, 1));
 	Direction = Sample.Dir;
 	BRDF.L = Direction;
 	float RayPdf = max(Sample.Pdf, 1e-6);
@@ -124,7 +119,7 @@ void RayGen()
 	payload.ConeSpread = GPUScene::PixelSpreadAngle((float)launchDim.y);
 	payload.Feedback   = GPUScene::TextureFeedbackActive() ? 1u : 0u;
 
-	// Water adds the sun's glint itself, and is about level: no ray goes down into it
+	// Water adds the sun's glint itself
 	uint Mask = RT_INSTANCE_MASK_VISIBLE | RT_INSTANCE_MASK_WATER;
 	if (Params.HasWater != 0 && FrontWater[pixel] != 0)
 	{
@@ -133,7 +128,7 @@ void RayGen()
 			Mask = RT_INSTANCE_MASK_VISIBLE; // by waves, but to rays it is flat: from a trough they would see it from below
 		}
 		payload.Feedback |= 2u;
-		Direction = normalize(float3(Direction.x, max(abs(Direction.y), 0.005), Direction.z));
+		Direction = ReflectionOffWater(Direction);
 	}
 	
 	const float3 RayOrigin = WP + Normal * 0.03f;
@@ -179,10 +174,10 @@ void RayGen()
 
 	// write results
 	{
-		float denoiserRayLength        = max(payload.HitDistance, 0.0);
-		Output[pixel]                  = float4(ColourResult, denoiserRayLength);
-		ResultDirectionDistance[pixel] = float4(Direction, payload.HitDistance);
-		ResultRayPdf[pixel]            = RayPdf;
+		float denoiserRayLength        = payload.HitDistance > 0.0 ? min(payload.HitDistance, REFLECTION_SKY_DISTANCE) : REFLECTION_SKY_DISTANCE;
+		Output[ray]                  = float4(ColourResult, denoiserRayLength);
+		ResultDirectionDistance[ray] = float4(Direction, payload.HitDistance);
+		ResultRayPdf[ray]            = RayPdf;
 	}
 }
 

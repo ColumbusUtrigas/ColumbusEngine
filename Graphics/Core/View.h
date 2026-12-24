@@ -176,11 +176,6 @@ namespace Columbus
 		EDeferredRenderVisualisationMode VisualisationMode = EDeferredRenderVisualisationMode::Final;
 		int ForceMeshLOD = -1; // draw every mesh at this LOD, clamped to its last; -1 picks by error. r.Mesh.ForceLOD goes first
 
-		bool RTReflectionsResolve = true;
-		bool RTReflectionsTemporal = true;
-		bool RTReflectionsUseRadianceCache = true;
-		int RTReflectionsTemporalMaxSamples = 16;
-
 		bool RTGIUseDenoiser = true;
 		bool RTGIUseRadianceCache = true;
 		float RTGIDiffuseBoost = 1.0f;

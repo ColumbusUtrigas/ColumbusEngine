@@ -43,7 +43,7 @@ void FFX_DNSR_Reflections_LoadNeighborhood(
     out float depth,
     int2 screen_size) {
     
-    radiance = (min16float3)g_in_radiance.Load(int3(pixel_coordinate, 0)).xyz;
+    radiance = (min16float3)(g_in_radiance.Load(int3(pixel_coordinate, 0)).xyz * g_brightness);
     variance = (min16float)g_in_variance.Load(int3(pixel_coordinate, 0)).x;
 
     normal = (min16float3)NormalDecode(g_normal.Load(int3(pixel_coordinate, 0)));

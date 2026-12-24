@@ -26,7 +26,7 @@ struct _Params
 {
     int2 Size;
     int MaxSamples;
-    int _Padding;
+    int Reference; // average all frames where they are, nothing moves: 1 add this one, 2 begin with it
 } Params;
 
 #define CLAMP_SCREEN_COORDS(a) clamp(a, int2(0, 0), Params.Size - 1)
@@ -111,6 +111,15 @@ void main(int2 dtid : SV_DispatchThreadID)
     {
         OutRadiance[dtid] = current;
         OutSampleCount[dtid] = 1.0;
+        return;
+    }
+
+    if (Params.Reference != 0)
+    {
+        const float before = InHistorySampleCount[dtid];
+        const float samples = Params.Reference == 1 && isfinite(before) ? min(before + 1.0, (float)Params.MaxSamples) : 1.0;
+        OutRadiance[dtid] = float4(samples > 1.0 ? lerp(InHistory[dtid].rgb, current.rgb, 1.0 / samples) : current.rgb, current.a);
+        OutSampleCount[dtid] = samples;
         return;
     }
 
