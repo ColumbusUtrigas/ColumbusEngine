@@ -3541,6 +3541,7 @@ CREFLECT_STRUCT_BEGIN(MaterialWaterSettings, "")
 	CREFLECT_STRUCT_FIELD(float,   Clarity,    "Min(0.01) SliderMin(0.1) SliderMax(30.0) Units(m) Tooltip(How far light goes until it has the Tint: lower is murkier)")
 	CREFLECT_STRUCT_FIELD(float,   Ripples,    "SliderMin(0.0) SliderMax(2.0) Tooltip(Scales the waves the wind and the flow make; 1 is open water)")
 	CREFLECT_STRUCT_FIELD(float,   ShoreFade,  "Min(0.0) SliderMin(0.0) SliderMax(1.0) Units(m) Tooltip(How deep the water is where it has fully come in at the shore: more is softer, 0 is a hard edge)")
+	CREFLECT_STRUCT_FIELD(float,   MaxRoughness, "Min(0.0) Max(0.45) SliderMin(0.0) SliderMax(0.45) Tooltip(How rough reflections see the roughest water, all other is scaled with it: lower is sharper and calmer, 0.45 is real. Glints stay as they are)")
 CREFLECT_STRUCT_END()
 
 CREFLECT_STRUCT_BEGIN(MaterialDecalSettings, "")

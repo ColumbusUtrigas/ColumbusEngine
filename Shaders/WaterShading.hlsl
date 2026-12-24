@@ -212,7 +212,8 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
 	const float3        P         = ReconstructWorldPositionFromDepth(Pixel, Depth, Parameters.Size, Camera.InverseViewProjectionMatrix);
 	const float3        V         = normalize(Camera.CameraPosition.xyz - P);
 	const float3        N         = NormalDecode(FrontNormal[Pixel]);
-	const float         Roughness = FrontRoughness[Pixel];
+	const float         Mirrored  = FrontRoughness[Pixel]; // the roughness that reflections see
+	const float         Roughness = Mirrored / Material.Smoother;
 	const float         NoV       = saturate(dot(N, V));
 
 	// The bed, moved by the ripples: a tilted surface bends the view by about a quarter of its slope
@@ -304,7 +305,7 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
 #endif
 
 	// What it reflects: the shared trace, or without ray tracing the captures, or the sky
-	float3 Reflected = BlendReflectionRadiance(Reflections[Pixel].rgb, P, N, V, Roughness, ReflectionCapturesRuntimeRTAvailable());
+	float3 Reflected = BlendReflectionRadiance(Reflections[Pixel].rgb, P, N, V, Mirrored, ReflectionCapturesRuntimeRTAvailable());
 	if (!ReflectionCapturesRuntimeRTAvailable() && !HasCapture)
 	{
 		Reflected = Sky::Atmosphere(P, reflect(-V, N), normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz), GPUScene::GPUSceneScene[0].Sky, false);

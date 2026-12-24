@@ -598,6 +598,7 @@ namespace Columbus
 			Packed.ThinFilmThicknessMin = Math::Max(Water.Clarity, 0.01f);
 			Packed.ThinFilmThicknessMax = Math::Clamp(Water.Ripples, 0.0f, 4.0f);
 			Packed.GlintDensity         = Math::Max(Water.ShoreFade, 0.0f);
+			Packed.GlintRoughness       = Math::Clamp(Water.MaxRoughness / MaterialWaterSettings::Roughest, 0.1f, 1.0f); // at a tenth it is a mirror already, and the shading has to get back from it
 			return Packed;
 		}
 

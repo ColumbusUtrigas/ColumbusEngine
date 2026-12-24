@@ -72,7 +72,7 @@ namespace Columbus
 
 		// Water materials have no layers, their weights stay 0 and these fields hold MaterialWaterSettings
 		// instead: AlbedoFactor Colour, TransmissionColour Tint, ThinFilmThicknessMin Clarity,
-		// ThinFilmThicknessMax Ripples, GlintDensity ShoreFade. See LoadWaterMaterial in Water.hlsli.
+		// ThinFilmThicknessMax Ripples, GlintDensity ShoreFade, GlintRoughness the scale of MaxRoughness. See LoadWaterMaterial in Water.hlsli.
 	};
 
 	static_assert(sizeof(GPUMaterialCompact) == 176, "GPUMaterialCompact must match GPUSceneMaterialCompact in GPUScene.hlsli");
@@ -118,6 +118,11 @@ namespace Columbus
 		float Ripples    = 1.0f; // scales them, 1 is what the wind and flow make on open water
 
 		float ShoreFade  = 0.2f; // metres of depth over which it comes in at the shore
+
+		// Ripples finer than a pixel make water rough, up to Roughest. Its reflections see all of that scaled
+		// down, so that it is at most this. Glints and how much it reflects keep the real one.
+		static constexpr float Roughest = 0.45f;
+		float MaxRoughness = Roughest;
 
 		// The colours of water that absorbs and scatters this much of red, green and blue light per metre
 		void SetColour(const Vector3& Absorption, const Vector3& Scattering);

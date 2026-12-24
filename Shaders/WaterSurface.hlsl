@@ -85,7 +85,7 @@ FrontSurface PSMain(float4 Pos : SV_POSITION)
 
 	FrontSurface Result;
 	Result.Normal    = NormalEncode(normalize(float3(-Slope.x, 1, -Slope.y)));
-	Result.Roughness = lerp(0.3, 0.06, saturate(Left * 1.5));
+	Result.Roughness = lerp(0.3, 0.06, saturate(Left * 1.5)) * LoadWaterMaterial(Mesh.MaterialId).Smoother;
 	Result.Velocity  = float4(Clip.xy / Clip.w - Scene.CameraCur.Jittering * float2(1, -1) - ClipPrev.xy / ClipPrev.w + Scene.CameraPrev.Jittering * float2(1, -1), clamp(ClipPrev.w - Clip.w, -MOTION_DEPTH_INVALID, MOTION_DEPTH_INVALID), 0);
 	Result.Water     = PackFrontWater(Mesh.MaterialId, 0, true, Edge, 1, Dither);
 	return Result;
@@ -284,9 +284,9 @@ FrontSurface PSMain(VS_TO_PS In)
 
 	FrontSurface Result;
 	Result.Normal    = NormalEncode(N);
-	Result.Roughness = clamp(pow(Ripple.Lost, 0.25), 0.03, 0.45); // alpha squared is the mean square slope; the most that reflections trace
+	Result.Roughness = clamp(pow(Ripple.Lost, 0.25), 0.03, WATER_ROUGHEST); // alpha squared is the mean square slope
 	Result.Velocity  = float4(0, 0, MOTION_DEPTH_INVALID, 0);
-	Result.Roughness = lerp(Result.Roughness, 0.45, Foam);
+	Result.Roughness = lerp(Result.Roughness, WATER_ROUGHEST, Foam) * Material.Smoother; // what reflections see, WaterShading.hlsl gets the real one back
 	const float Dither = frac(52.9829189 * frac(dot(In.Pos.xy, float2(0.06711056, 0.00583715))));
 	// Rays may find an ocean flat: from a surface that is above or below that they would see it
 	Result.Water     = PackFrontWater(Mesh.MaterialId, Foam, FRONT_PASS == 1, Edge, Bright, Dither);

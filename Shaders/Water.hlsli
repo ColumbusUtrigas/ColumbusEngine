@@ -5,6 +5,7 @@
 
 #define WATER_IOR 1.33
 #define WATER_F0  0.02
+#define WATER_ROUGHEST 0.45 // MaterialWaterSettings::Roughest
 
 struct WaterMaterial // MaterialWaterSettings
 {
@@ -12,6 +13,7 @@ struct WaterMaterial // MaterialWaterSettings
 	float3 Extinction; // of light per metre
 	float  Ripples;
 	float  ShoreFade; // metres of depth
+	float  Smoother;  // the roughness that reflections see, a share of the real one
 };
 
 // Water keeps its settings in layer fields, see GPUMaterialCompact
@@ -23,6 +25,7 @@ WaterMaterial LoadWaterMaterial(uint MaterialId)
 	Result.Extinction = -log(clamp(Material.TransmissionColour, 0.001, 0.999)) / Material.ThinFilmThicknessMin;
 	Result.Ripples    = Material.ThinFilmThicknessMax;
 	Result.ShoreFade  = Material.GlintDensity;
+	Result.Smoother   = Material.GlintRoughness;
 	return Result;
 }
 
