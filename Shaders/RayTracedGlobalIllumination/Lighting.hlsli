@@ -98,6 +98,22 @@ float3 RTGIEvaluateProbe(RTGIProbeSH Probe, float3 Normal)
     return max(Result, 0);
 }
 
+// What a rough surface reflects
+float3 RTGIEvaluateProbeReflection(RTGIProbeSH Probe, float3 GeometricNormal, float3 Normal, float3 View, float Roughness)
+{
+    const float3 Direction = shRoughLobeDirection(Normal, View, Roughness);
+    const float2 Bands     = shRoughLobeBands(Roughness);
+    const sh3    Basis     = shEvaluate3(Direction);
+    const float3 First     = float3(Probe.RedLow.x, Probe.GreenLow.x, Probe.BlueLow.x) * Basis.Low.x;
+    const float3 Second    = float3(dot(Probe.RedLow.yzw, Basis.Low.yzw), dot(Probe.GreenLow.yzw, Basis.Low.yzw), dot(Probe.BlueLow.yzw, Basis.Low.yzw));
+    const float3 Third     = float3(dot(Probe.RedQuadratic, Basis.Quadratic), dot(Probe.GreenQuadratic, Basis.Quadratic), dot(Probe.BlueQuadratic, Basis.Quadratic)) + Probe.Last.rgb * Basis.Last;
+
+    const float3 Light = shLiftOvershoot(First + Second * Bands.x + Third * Bands.y, First + Second * (2.0 / 3.0) + Third * 0.25);
+
+    // The probe is empty under its surface, the lobe isn't cut there: how much of it is above
+    return Light / max(0.5 + 0.75 * Bands.x * dot(Direction, GeometricNormal), 0.3);
+}
+
 float3 RTGISampleHemisphere(float3 Normal, float2 Xi)
 {
     const float Radius = sqrt(max(0, 1 - Xi.x * Xi.x));

@@ -49,6 +49,22 @@ namespace Columbus
 		// 128
 	};
 
+	// A layer of clouds, see Clouds.hlsl. The same weather all over the sky: changing the numbers slowly changes it
+	struct HCloudSettings
+	{
+		bool  EnableClouds = false;
+		float Coverage   = 0.5f;    // 0 clear to 1 overcast
+		float Density    = 0.03f;   // extinction per metre inside
+		float Height     = 1500.0f; // metres to their flat bottom
+		float Thickness  = 1200.0f; // metres from there to the highest tops
+		float Size       = 2200.0f; // metres across a cloud
+		float Detail     = 0.6f;    // how much lumps and wisps eat into their edges
+		float HighClouds = 0.25f;   // thin ice clouds far above
+		float Speed      = 12.0f;   // m/s they move, where AWind blows
+		float Churn      = 2.0f;    // m/s they change their shape
+		float ShadowStrength = 1.0f; // of their shadows, 0 none
+	};
+
 	struct HDepthOfFieldSettings
 	{
 		bool  EnableDoF = false;
@@ -122,6 +138,7 @@ namespace Columbus
 		HSkySettings                 Sky;
 		HColourCorrectionSettings    ColourCorrection;
 		HVolumetricFogSettings       VolumetricFog;
+		HCloudSettings               Clouds;
 		HDepthOfFieldSettings        DepthOfField;
 		HFilmGrainSettings           FilmGrain;
 		HChromaticAberrationSettings ChromaticAberration;
@@ -153,6 +170,7 @@ namespace Columbus
 		ShadingTiles,     // shading pass version per 8x8 tile, see ShadingClassify.hlsl
 		MeshLODs,         // the LOD each mesh is drawn at, see VisBufferLODColour
 		MeshClusters,     // a colour per drawn cluster
+		RTGIReflection,   // what rough surfaces reflect, see SceneTextures::RTGIReflection
 	};
 
 	enum class EDeferredGlobalIlluminationMode
@@ -204,6 +222,7 @@ namespace Columbus
 CREFLECT_DECLARE_STRUCT(Columbus::HSkySettings,                 1, "C8CD8A8A-05D2-4428-B6C5-324C0333964F");
 CREFLECT_DECLARE_STRUCT(Columbus::HColourCorrectionSettings,    1, "2AB3A87D-9012-4627-8F00-4634A5614EC0");
 CREFLECT_DECLARE_STRUCT(Columbus::HVolumetricFogSettings,       1, "D8EE08F3-4CB4-4E1B-8D2B-FD2EC2D3EE1B");
+CREFLECT_DECLARE_STRUCT(Columbus::HCloudSettings,               1, "6B0F3C51-92E7-4D1A-8A35-7C41D9E2B608");
 CREFLECT_DECLARE_STRUCT(Columbus::HDepthOfFieldSettings,        1, "C222F247-7DF5-4CD9-B515-DA23DC1CD9EB");
 CREFLECT_DECLARE_STRUCT(Columbus::HFilmGrainSettings,           1, "9B03BC30-0A0B-4AED-96A8-278DEFDB81F0");
 CREFLECT_DECLARE_STRUCT(Columbus::HChromaticAberrationSettings, 1, "98F10CDD-9535-4138-9F9A-5A0414B805F4");

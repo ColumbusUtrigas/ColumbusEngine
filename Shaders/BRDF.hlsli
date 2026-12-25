@@ -149,7 +149,7 @@ float3 AnisotropicBentNormal(BRDFData Data)
 }
 
 // The single lobe that ray traced reflections trace and denoise: the coat when there is one
-// (the base then reflects from captures only), the base specular otherwise. Anisotropy is
+// (the base then reflects its surroundings only blurred, see ReflectsSurroundings), the base specular otherwise. Anisotropy is
 // approximated by an isotropic lobe about the bent normal.
 BRDFData GetReflectionLobe(BRDFData Data)
 {

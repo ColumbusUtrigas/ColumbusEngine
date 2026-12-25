@@ -16,6 +16,8 @@
 [[vk::binding(12, 0)]] Texture2D<float4> RayInput;
 [[vk::binding(13, 0)]] Texture2D<float4> RayDirection;
 [[vk::binding(14, 0)]] Texture2D<float> SampleCount;
+[[vk::binding(15, 0)]] Texture2D<float> Roughness; // of the reflection lobe
+[[vk::binding(16, 0)]] [[vk::image_format("r11g11b10f")]] RWTexture2D<float3> OutputReflection; // what rough surfaces reflect
 
 [[vk::push_constant]]
 struct _Params
@@ -146,6 +148,7 @@ void main(int2 Pixel : SV_DispatchThreadID)
     if (IsSkyDepth(Depth[Pixel]))
     {
         Output[Pixel] = 0;
+        OutputReflection[Pixel] = 0;
         return;
     }
 
@@ -184,13 +187,21 @@ void main(int2 Pixel : SV_DispatchThreadID)
     }
 
     const bool Supported = WeightSum > 1e-8;
-    float3 Current = 0;
+    float3 Current    = 0;
+    float3 Reflection = 0;
 
     if (Supported)
     {
         const float3 LightingNormal = NormalDecode(ShadingNormals[Pixel]);
-        Current = RTGIFiniteRadiance(RTGIEvaluateProbe(RTGIScaleProbe(Result, 1 / WeightSum), LightingNormal));
+        const RTGIProbeSH Probe = RTGIScaleProbe(Result, 1 / WeightSum);
+        Current = RTGIFiniteRadiance(RTGIEvaluateProbe(Probe, LightingNormal));
+        // Smooth lobes are traced. This is then for the base under a coat, whose roughness isn't known here
+        const float3 View = normalize(Geometry.CameraPositionPixelSize.xyz - Surface.Position);
+        Reflection = RTGIFiniteRadiance(RTGIEvaluateProbeReflection(Probe, Surface.GeometricNormal, LightingNormal, View, max(Roughness[Pixel], 0.5)));
     }
 
-    Output[Pixel] = StabilizeReceiver(Surface, Current, Supported);
+    const float4 Stable = StabilizeReceiver(Surface, Current, Supported);
+    Output[Pixel] = Stable;
+    // It wavers with the probes as the diffuse light does, which has a history: what that corrects is corrected here
+    OutputReflection[Pixel] = Supported ? Reflection * min(RTGILuminance(Stable.rgb) / max(RTGILuminance(Current), 1e-6), 4) : Stable.rgb;
 }

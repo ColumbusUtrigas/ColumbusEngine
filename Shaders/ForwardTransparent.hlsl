@@ -72,7 +72,7 @@ float3 EvaluateUnshadowedDirectLighting(BRDFData BRDF, float3 WorldPos)
         {
         case GPULIGHT_DIRECTIONAL:
             BRDF.L = LightDir;
-            LightingSum += EvaluateBRDFCos(BRDF) * Light.Color.rgb;
+            LightingSum += EvaluateBRDFCos(BRDF) * Light.Color.rgb * GPUScene::CloudShadow(WorldPos);
             break;
 
         case GPULIGHT_POINT:
@@ -206,7 +206,7 @@ float4 PSMain(VS_TO_PS In) : SV_Target
 
     float3 DiffuseScale;
     float3 Lighting = EvaluateUnshadowedDirectLighting(BRDF, In.WorldPos);
-    Lighting += ApplyReflectionCapturesToSurface(0.0.xxx, In.WorldPos, BRDF, false, DiffuseScale) * SpecularOcclusion(saturate(dot(BRDF.N, BRDF.V)), Material.Occlusion, BRDF.Roughness);
+    Lighting += ApplyReflectionCapturesToSurface(0.0.xxx, 0.0.xxx, In.WorldPos, BRDF, false, DiffuseScale) * SpecularOcclusion(saturate(dot(BRDF.N, BRDF.V)), Material.Occlusion, BRDF.Roughness);
     Lighting += Material.Emissive;
 
     // The fog in front of it; what is behind it has its own already

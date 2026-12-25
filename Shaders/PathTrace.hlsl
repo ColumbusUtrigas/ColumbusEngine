@@ -230,7 +230,7 @@ float3 TracePath(float3 Origin, float3 Direction, int MaxBounces, inout uint Rng
 		if (!Hit)
 		{
 			const float3 Sun = normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz);
-			Radiance += SanitizeRadiance(Attenuation * (SunTaken ? Sky::Atmosphere(Origin, Direction, Sun, GPUScene::GPUSceneScene[0].Sky, false) : Payload.Colour));
+			Radiance += SanitizeRadiance(Attenuation * (SunTaken ? GPUScene::SkyRadiance(Origin, Direction, false) : Payload.Colour));
 			break;
 		}
 
@@ -436,7 +436,7 @@ void Miss(inout RayPayload payload)
 
     float3 Sun = normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz);
 	
-	payload.Colour = Sky::Atmosphere(WorldRayOrigin(), WorldRayDirection(), Sun, GPUScene::GPUSceneScene[0].Sky);
+	payload.Colour = GPUScene::SkyRadiance(WorldRayOrigin(), WorldRayDirection());
 	payload.Emissive = 0.0.xxx;
 	payload.HitDistance = -1.0;
 }

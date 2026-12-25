@@ -1,3 +1,5 @@
+#define BAKES_CLEAR_SKY
+
 struct RayPayload
 {
 	float3 Colour;

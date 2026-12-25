@@ -82,6 +82,7 @@ compile_shader_hlsl_permutation_ranges(RefractionBlur.hlsl main:cs SHADER_BINARI
 compile_shader_hlsl(Particles.hlsl Vertex:vs,Pixel:ps SHADER_BINARIES)
 compile_shader_hlsl(Sky.hlsl Vertex:vs,Pixel:ps SHADER_BINARIES)
 compile_shader_hlsl(SkyLut.hlsl main:cs SHADER_BINARIES)
+compile_shader_hlsl_permutation_ranges(Clouds.hlsl main:cs SHADER_BINARIES CLOUD_PASS 0 2)
 compile_shader_hlsl_permutation_ranges(VolumetricFog/FogGrid.hlsl main:cs SHADER_BINARIES FOG_PASS 0 5)
 compile_shader_hlsl(VolumetricFog/FogAirSun.hlsl RayGen:rgen,Miss:rmiss,ClosestHit:rchit SHADER_BINARIES)
 compile_shader_hlsl(VolumetricFog/FogLight.hlsl RayGen:rgen,Miss:rmiss,ClosestHit:rchit SHADER_BINARIES)

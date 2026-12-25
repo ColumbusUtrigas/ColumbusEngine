@@ -230,6 +230,7 @@ namespace Columbus
 		u32 TileListOffset = ~0u; // in ShadingTiles; ~0u: the dispatch covers the screen
 		u32 Bin = ~0u;            // for the ShadingTiles view
 		u32 HasWater = 0;
+		u32 HasGIReflection = 0;
 	};
 
 	// Tile classification, mirrored in ShadingTiles.hlsli
@@ -343,6 +344,7 @@ namespace Columbus
 			ShaderReadBuffer     ShadingTiles;
 			ShaderSampledTexture ContactShadowsSun;
 			ShaderSampledTexture FrontWater;
+			ShaderSampledTexture GIReflection;
 
 			ReflectionCaptures::ShaderResources ReflectionCaptures;
 
@@ -377,6 +379,7 @@ namespace Columbus
 			Binder.Bind(Params.ShadingTiles, 2, 12);
 			Binder.Bind(Params.ContactShadowsSun, 2, 13);
 			Binder.Bind(Params.FrontWater, 2, 15);
+			Binder.Bind(Params.GIReflection, 2, 16);
 
 			Binder.Bind(Params.ShadowTextures, 3, 0);
 			ReflectionCaptures::BindReflectionCaptureResources(Binder, Params.ReflectionCaptures, 4);
@@ -784,7 +787,9 @@ namespace Columbus
 		PassData.Params.Constants.Value          = {
 			.DebugMode  = (u32)GetShadingPassDebug(View.DeferredSettings.VisualisationMode),
 			.HasWater   = Textures.Front.HasWater() ? 1u : 0u,
+			.HasGIReflection = Textures.RTGIReflection != -1 ? 1u : 0u,
 		};
+		PassData.Params.GIReflection             = Textures.RTGIReflection != -1 ? Textures.RTGIReflection : Textures.RTGI; // not read
 		if (Textures.Front.HasWater())
 			PassData.Params.FrontWater           = Textures.Front.Water;
 		else

@@ -503,6 +503,7 @@ namespace Columbus
 		RENDER_GRAPH_SCOPED_COLOUR(Graph, Geometry);
 		// shared textures and materials changed since the last upload; the ring flush below sends them
 		GPUResources& Resources = *Graph.Device->Resources;
+		CreateSkyMaps(Graph, View);
 		Resources.Flush();
 
 		Graph.Scene->Update();
@@ -537,6 +538,7 @@ namespace Columbus
 			{
 				PrepareFog(Graph, View, Compact.VolumetricFog);
 			}
+			PrepareClouds(Graph, View, Compact.Clouds);
 			Compact.OceanBuffer  = Graph.Scene->Ocean.Traced ? Graph.Scene->Ocean.Vertices->GetDeviceAddress() : 0;
 			Graph.Device->Uploads.UploadBuffer(Graph.Scene->SceneBuffer, 0, &Compact, sizeof(Compact));
 		}
@@ -689,6 +691,7 @@ namespace Columbus
 
 		DeformMeshesRG(Graph);
 		MoveOcean(Graph);
+		DrawClouds(Graph);
 
 		RenderPassParameters Parameters;
 		RenderPassDependencies Dependencies(Graph.Allocator);

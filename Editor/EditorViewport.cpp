@@ -44,8 +44,9 @@ namespace Columbus
 		"Shading Tiles",
 		"Mesh LODs",
 		"Mesh Clusters",
+		"RTGI Reflection",
 	};
-	static_assert(std::size(GVisualisationModes) == (size_t)EDeferredRenderVisualisationMode::MeshClusters + 1,
+	static_assert(std::size(GVisualisationModes) == (size_t)EDeferredRenderVisualisationMode::RTGIReflection + 1,
 		"GVisualisationModes must name every EDeferredRenderVisualisationMode, in order");
 
 	static const char* const GGlobalIlluminationModes[] = { "None", "RTGI", "Irradiance Volumes" };

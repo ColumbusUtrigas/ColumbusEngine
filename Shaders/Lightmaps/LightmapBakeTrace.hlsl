@@ -1,4 +1,5 @@
 #pragma pack_matrix(row_major)
+#define BAKES_CLEAR_SKY
 
 // Progressive lightmap bake: every covered atlas texel traces SampleCount hemisphere paths
 // (stratified, with density (1/2 + cos) / 2pi, plus next-event estimation of Baked lights at

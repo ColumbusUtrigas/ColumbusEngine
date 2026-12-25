@@ -435,7 +435,8 @@ void main(uint3 Id : SV_DispatchThreadID)
 		const float Edge = float(z + 1) / Size.z;
 		const float Far  = Edge * Edge * FOG_AIR_RANGE * Scene.VolumetricFog.AirHaze; // thicker air is as air that is farther
 		const float Step = (Far - Near) / Steps;
-		const float Seen = SunVisible[uint3(Id.xy, z)];
+		const float Middle = (z + 0.5) / Size.z;
+		const float Seen = SunVisible[uint3(Id.xy, z)] * GPUScene::CloudShadow(Scene.CameraCur.CameraPosition.xyz + Ray * (Middle * Middle * FOG_AIR_RANGE));
 		for (uint i = 0; i < Steps; i++)
 		{
 			float3 At = Origin + Ray * (Near + (i + 0.5) * Step);

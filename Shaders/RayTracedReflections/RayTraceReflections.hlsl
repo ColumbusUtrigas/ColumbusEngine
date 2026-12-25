@@ -191,9 +191,7 @@ void Miss(inout RayPayload payload)
 		return;
 	}
 
-	float3 Sun = normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz);
-	
-	payload.Colour = Sky::Atmosphere(WorldRayOrigin(), WorldRayDirection(), Sun, GPUScene::GPUSceneScene[0].Sky, (payload.Feedback & 2u) == 0);
+	payload.Colour = GPUScene::SkyRadiance(WorldRayOrigin(), WorldRayDirection(), (payload.Feedback & 2u) == 0);
 	payload.Emissive = 0.0.xxx;
 	payload.HitDistance = -1.0;
 }

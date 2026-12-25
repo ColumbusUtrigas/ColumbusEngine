@@ -73,7 +73,11 @@ void ClosestHit(inout RayPayload payload, BuiltInTriangleIntersectionAttributes 
     // Water in a reflection. The cache has none on it, light goes through: it is lit by the sky and mirrors it
     if (Mesh.MaterialId() != -1 && GPUScene::GPUSceneMaterials[NonUniformResourceIndex(Mesh.MaterialId())].ShadingMode() == MATERIAL_SHADING_WATER)
     {
-        const float3 Mirrored = Sky::Atmosphere(Position, reflect(WorldRayDirection(), Normal), normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz), GPUScene::GPUSceneScene[0].Sky, false);
+#ifdef SMOOTH_SKY_HITS
+        const float3 Mirrored = SkyRadianceSmooth(reflect(WorldRayDirection(), Normal));
+#else
+        const float3 Mirrored = GPUScene::SkyRadiance(Position, reflect(WorldRayDirection(), Normal), false);
+#endif
         const float  Fresnel  = 0.02 + 0.98 * pow(1 - saturate(dot(Normal, -WorldRayDirection())), 5);
         payload.Colour = Mirrored * lerp(Material.Albedo, 1.0.xxx, Fresnel);
     }

@@ -18,7 +18,7 @@ struct RayPayload
 // GI hit lighting retains the miss fast path; cached GI casts no visibility rays.
 #include "../RayTracingShadowVisibility.hlsli"
 #include "../Common.hlsli"
-#include "../SkyCommon.hlsli"
+#include "../SkyLight.hlsli"
 #include "Lighting.hlsli"
 
 #ifdef RAYGEN_SHADER
@@ -162,11 +162,10 @@ void Miss(inout RayPayload payload)
 		return;
 	}
 
-	float3 Sun = normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz);
-	
-	payload.Colour = Sky::Atmosphere(WorldRayOrigin(), WorldRayDirection(), Sun, GPUScene::GPUSceneScene[0].Sky);
+	payload.Colour = SkyRadianceSmooth(WorldRayDirection());
 	payload.Emissive = 0.0.xxx;
 	payload.HitDistance = -1.0;
 }
 
+#define SMOOTH_SKY_HITS // water that is hit mirrors the sky as the misses see it
 #include "../RayTracingClosestHit.hlsli"

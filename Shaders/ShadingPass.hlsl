@@ -33,7 +33,7 @@
 #include "GPUScene.hlsli"
 #include "Common.hlsli"
 #include "BRDF.hlsli"
-#include "SH.hlsli"
+#include "SkyLight.hlsli"
 #include "Lightmaps/LightmapSH.hlsli"
 #include "VisibilityBuffer.hlsli"
 #include "TiledLightsCommon.hlsli"
@@ -65,6 +65,8 @@
 
 [[vk::binding(15, 2)]] Texture2D<uint> FrontWater;          // not 0 where water covers the pixel, see Water.cpp
 
+[[vk::binding(16, 2)]] Texture2D<float3> GIReflection;       // what rough surfaces reflect as RTGI sees it, with HasGIReflection
+
 [[vk::binding(0, 3)]] RWTexture2D<float> ShadowTextures[1000];
 
 // Values match EShadingPassDebug in GBuffer.cpp
@@ -85,6 +87,7 @@ struct _Params
 	uint TileListOffset; // first entry of this version's list in ShadingTiles, ~0u: whole screen
 	uint Bin;            // of this version, for the tiles view; ~0u when not classified
 	uint HasWater;       // FrontWater is the frame's
+	uint HasGIReflection;
 } Parameters;
 
 static const float LTC_LUT_SIZE = 64.0;
@@ -477,7 +480,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint3 Grou
 	// from the C++ Bind description) instead of per permutation, then remove this.
 	if (Parameters.DebugMode == ~0u)
 	{
-		LightingOutput[dtid.xy] = LTC_1.Load(0) + LTC_2.SampleLevel(LTC_Sampler, 0, 0) + GlintNoiseMap.Load(0) + ContactShadowsSun.Load(0) + FrontWater.Load(0);
+		LightingOutput[dtid.xy] = LTC_1.Load(0) + LTC_2.SampleLevel(LTC_Sampler, 0, 0) + GlintNoiseMap.Load(0) + ContactShadowsSun.Load(0) + FrontWater.Load(0) + GIReflection.Load(0).x;
 	}
 
 	// Classified: a group per tile of this version's list. Otherwise the groups cover the screen.
@@ -598,7 +601,13 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint3 Grou
 		// resolve at that scale, is occluded by it. Direct light has its shadows.
 		const float AO = Material.Occlusion;
 		float3 DiffuseScale;
-		LightingSum += ApplyReflectionCapturesToSurface((UnderWater ? GBufferGI[Pixel].rgb * (1 - WaterShare) : GBufferReflections[Pixel].rgb), WP, BRDF, ReflectionCapturesRuntimeRTAvailable(), DiffuseScale) * SpecularOcclusion(NdotV, AO, BRDF.Roughness);
+		const float3 Reflected = UnderWater ? GBufferGI[Pixel].rgb * (1 - WaterShare) : GBufferReflections[Pixel].rgb;
+		float3 Around = Reflected;
+		[branch] if (!UnderWater && ReflectsSurroundings(BRDF, ReflectionCapturesRuntimeRTAvailable()))
+		{
+			Around = Parameters.HasGIReflection != 0 ? GIReflection[Pixel] : SkyReflection(BRDF.N, BRDF.V, max(BRDF.Roughness, 0.4));
+		}
+		LightingSum += ApplyReflectionCapturesToSurface(Reflected, Around, WP, BRDF, ReflectionCapturesRuntimeRTAvailable(), DiffuseScale) * SpecularOcclusion(NdotV, AO, BRDF.Roughness);
 
 		const float3 Irradiance = Lightmapped ? LightmapIrradiance : GBufferGI[Pixel].rgb;
 		LightingSum += BRDF.Albedo * Irradiance * (MetalFactor * (1.0 - BRDF.Transmission)) * DiffuseScale * AO;
@@ -719,7 +728,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint3 Group : SV_GroupID, uint3 Grou
 			case GPULIGHT_DIRECTIONAL:
 				Attenuation = 1; // directional light doesn't attenuate
 
-				LightValue = Shadow * Attenuation * Light.Color.rgb;
+				LightValue = Shadow * Attenuation * GPUScene::CloudShadow(WP) * Light.Color.rgb;
 				BRDF.L = LightDir;
 				LightingSum += EvaluateBRDFCos(BRDF) * LightValue;
 				break;

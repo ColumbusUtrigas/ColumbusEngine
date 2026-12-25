@@ -305,7 +305,8 @@ static void TestSecondaryShadowShaders(const std::filesystem::path& ShaderDirect
 				if (Shader.Stage == ShaderType::ClosestHit)
 				{
 					const u32 Samples = CountSpirvInstructions(Shader.Bytecode, SpvOpImageSampleExplicitLod);
-					REQUIRE_MSG(UsesSharc ? Samples <= 2 : Samples >= 4, "Cached material hits must sample only albedo/emission; full hits must retain normal and ORM maps");
+					const u32 SkyMaps = Path == Paths[0] ? 4 : 0; // the module has the miss as well: two maps of the sky there, and for water that is hit. GI reads none
+					REQUIRE_MSG(UsesSharc ? Samples <= 2 + SkyMaps : Samples >= 4 + SkyMaps, "Cached material hits must sample only albedo/emission; full hits must retain normal and ORM maps");
 				}
 
 				if (Shader.Stage != ShaderType::Miss && Shader.Stage != ShaderType::ClosestHit)

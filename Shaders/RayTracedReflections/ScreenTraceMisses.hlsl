@@ -35,7 +35,7 @@ float3 OpenSurroundings(float3 P, float3 Direction, bool SunDisc)
 	const float3 Up     = float3(0, 1, 0);
 	const float  Above  = smoothstep(-0.1, 0, Direction.y);
 	const float3 Ground = Above < 1 ? 0.2 * SkyLight(Up) : 0;
-	const float3 Sky    = Above > 0 ? Sky::Atmosphere(P, normalize(float3(Direction.x, max(Direction.y, 0), Direction.z)), normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz), GPUScene::GPUSceneScene[0].Sky, SunDisc) : 0;
+	const float3 Sky    = Above > 0 ? GPUScene::SkyRadiance(P, normalize(float3(Direction.x, max(Direction.y, 0), Direction.z)), SunDisc) : 0;
 	return lerp(Ground, Sky, Above);
 }
 

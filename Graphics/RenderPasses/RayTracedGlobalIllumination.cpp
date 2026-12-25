@@ -209,6 +209,8 @@ namespace Columbus
 			ShaderSampledTexture RayInput;
 			ShaderSampledTexture RayDirection;
 			ShaderSampledTexture SampleCount;
+			ShaderSampledTexture Roughness;
+			ShaderStorageTexture OutputReflection;
 			ShaderConstants<RTGIGeometryConstants> Geometry;
 			ShaderPushConstants<RTGIUpsampleConstants> Constants { {}, ShaderType::Compute };
 		};
@@ -230,6 +232,8 @@ namespace Columbus
 			Binder.Bind(Params.RayInput, 0, 12);
 			Binder.Bind(Params.RayDirection, 0, 13);
 			Binder.Bind(Params.SampleCount, 0, 14);
+			Binder.Bind(Params.Roughness, 0, 15);
+			Binder.Bind(Params.OutputReflection, 0, 16);
 			Binder.Bind(Params.Geometry, 0, 20);
 			Binder.Bind(Params.Constants);
 		}
@@ -481,6 +485,7 @@ namespace Columbus
 	{
 		const iVector2 Size(Geometry.Sizes.X, Geometry.Sizes.Y);
 		RenderGraphTextureRef Result = Current != nullptr ? ImportHistoryTexture(Graph, Current->UpsampledRadiance, "RTGI_Upsampled") : Graph.CreateTexture(MakeRTGITextureDesc(Size, TextureFormat::RGBA16F), "RTGI_Upsampled");
+		Textures.RTGIReflection = Graph.CreateTexture(MakeRTGITextureDesc(Size, TextureFormat::R11G11B10F), "RTGI Reflection");
 		RTGIUpsampleShader::Parameters Integrate;
 		Integrate.InputSH          = SH;
 		Integrate.Depth            = Textures.GBufferDS;
@@ -497,6 +502,8 @@ namespace Columbus
 		Integrate.RayInput         = Rays.Radiance;
 		Integrate.RayDirection     = Rays.Direction;
 		Integrate.SampleCount      = Count;
+		Integrate.Roughness        = Textures.GBufferRoughness;
+		Integrate.OutputReflection = Textures.RTGIReflection;
 		Integrate.Geometry.Value   = Geometry;
 		Integrate.Constants.Value  = Constants;
 

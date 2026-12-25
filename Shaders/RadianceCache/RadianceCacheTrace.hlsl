@@ -17,7 +17,7 @@ struct RayPayload
 #include "../RayTracingShadowVisibility.hlsli"
 #include "../GPUScene.hlsli"
 #include "../CommonRayTracing.hlsli"
-#include "../SkyCommon.hlsli"
+#include "../SkyLight.hlsli"
 #include "RadianceCache.hlsli"
 
 [[vk::binding(0, 2)]] RaytracingAccelerationStructure AccelerationStructure;
@@ -146,8 +146,7 @@ void Miss(inout RayPayload Payload)
 		return;
 	}
 
-	const float3 Sun = normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz);
-	Payload.Colour = Sky::Atmosphere(WorldRayOrigin(), WorldRayDirection(), Sun, GPUScene::GPUSceneScene[0].Sky);
+	Payload.Colour = SkyRadianceSmooth(WorldRayDirection());
 }
 
 #include "../RayTracingClosestHit.hlsli"

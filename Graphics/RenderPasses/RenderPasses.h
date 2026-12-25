@@ -256,6 +256,7 @@ namespace Columbus
 		RenderGraphTextureRef RTReflections;    // of the front surface
 		RenderGraphTextureRef RTReflectionRays = -1; // direction, and how far this frame's ray went, -1 to the sky; -1 with captures only
 		RenderGraphTextureRef RTGI;
+		RenderGraphTextureRef RTGIReflection = -1; // what rough surfaces and those under a coat reflect; -1 without RTGI
 		RenderGraphTextureRef WaterGI = -1; // what of it falls on level water, a texel per probe, see Spatial.hlsl; -1 without water or without the denoiser
 		RenderGraphTextureRef ContactShadowsSun = -1; // R8, see ContactShadows.cpp; -1 without a contact shadowed sun
 		RenderGraphTextureRef VolumetricFog = -1; // the fog over black, only for its debug view
@@ -333,6 +334,12 @@ namespace Columbus
 
 	void RenderPrepareSkyLut(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, DeferredRenderContext& Context);
 	void RenderDeferredSky(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, DeferredRenderContext& Context, RenderGraphTextureRef OverTexture);
+
+	// Clouds, see Sky.cpp. CreateSkyMaps makes or drops their textures, PrepareClouds says what of them this frame draws and
+	// where they are seen, DrawClouds draws it. All in UploadGPUSceneRG
+	void CreateSkyMaps(RenderGraph& Graph, const RenderView& View);
+	void PrepareClouds(RenderGraph& Graph, const RenderView& View, GPUCloudsCompact& Clouds);
+	void DrawClouds(RenderGraph& Graph);
 
 	// Fog, see VolumetricFog.cpp. PrepareFog picks the view's grid, volumes and lights; RenderVolumetricFog makes it and
 	// puts it over the lit scene; RenderFogGlow blurs what is behind it, from the refraction pyramid

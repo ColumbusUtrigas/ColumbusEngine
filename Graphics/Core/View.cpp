@@ -66,6 +66,18 @@ namespace Columbus
 		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.MaxDistance);
 		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.AirHaze);
 
+		// Clouds
+		BLEND_IF_ENABLED(Clouds.EnableClouds, Clouds.Coverage);
+		BLEND_IF_ENABLED(Clouds.EnableClouds, Clouds.Density);
+		BLEND_IF_ENABLED(Clouds.EnableClouds, Clouds.Height);
+		BLEND_IF_ENABLED(Clouds.EnableClouds, Clouds.Thickness);
+		BLEND_IF_ENABLED(Clouds.EnableClouds, Clouds.Size);
+		BLEND_IF_ENABLED(Clouds.EnableClouds, Clouds.Detail);
+		BLEND_IF_ENABLED(Clouds.EnableClouds, Clouds.HighClouds);
+		BLEND_IF_ENABLED(Clouds.EnableClouds, Clouds.Speed);
+		BLEND_IF_ENABLED(Clouds.EnableClouds, Clouds.Churn);
+		BLEND_IF_ENABLED(Clouds.EnableClouds, Clouds.ShadowStrength);
+
 		// Depth of Field
 		BLEND_IF_ENABLED(DepthOfField.EnableDoF, DepthOfField.FStop);
 		BLEND_IF_ENABLED(DepthOfField.EnableDoF, DepthOfField.FocusDistance);
@@ -177,10 +189,25 @@ CREFLECT_STRUCT_BEGIN(HVolumetricFogSettings)
 	CREFLECT_STRUCT_FIELD(float, AirHaze,     "Min(0) SliderMin(0.0) SliderMax(5.0) Tooltip(The air that makes far mountains blue: 1 as in the sky, 0 none)")
 CREFLECT_STRUCT_END()
 
+CREFLECT_STRUCT_BEGIN(HCloudSettings)
+	CREFLECT_STRUCT_FIELD(bool,  EnableClouds, "")
+	CREFLECT_STRUCT_FIELD(float, Coverage,   "SliderMin(0.0) SliderMax(1.0) Tooltip(0 clear, 0.3 a few clouds, 0.5 half the sky, 1 overcast)")
+	CREFLECT_STRUCT_FIELD(float, Density,    "Min(0) SliderMin(0.0) SliderMax(0.1) Logarithmic Units(1/m) Tooltip(Light lost per metre inside: 0.01 thin and soft, 0.03 white with grey bottoms, 0.08 dark and heavy)")
+	CREFLECT_STRUCT_FIELD(float, Height,     "Min(100) SliderMin(300.0) SliderMax(5000.0) Units(m) Tooltip(To their flat bottom)")
+	CREFLECT_STRUCT_FIELD(float, Thickness,  "Min(50) SliderMin(100.0) SliderMax(5000.0) Units(m) Tooltip(From their bottom to the highest tops: 300 flat, 1200 heaps, 4000 towers)")
+	CREFLECT_STRUCT_FIELD(float, Size,       "Min(100) SliderMin(500.0) SliderMax(8000.0) Units(m) Tooltip(Across a cloud)")
+	CREFLECT_STRUCT_FIELD(float, Detail,     "SliderMin(0.0) SliderMax(1.0) Tooltip(How much lumps and wisps eat into their edges)")
+	CREFLECT_STRUCT_FIELD(float, HighClouds, "SliderMin(0.0) SliderMax(1.0) Tooltip(Thin ice clouds far above)")
+	CREFLECT_STRUCT_FIELD(float, Speed,      "Min(0) SliderMin(0.0) SliderMax(60.0) Units(m/s) Tooltip(They go where AWind blows)")
+	CREFLECT_STRUCT_FIELD(float, Churn,      "Min(0) SliderMin(0.0) SliderMax(20.0) Units(m/s) Tooltip(How fast they change their shape)")
+	CREFLECT_STRUCT_FIELD(float, ShadowStrength, "SliderMin(0.0) SliderMax(1.0) Tooltip(How dark their shadows are on all that the sun lights: 1 as in nature, 0 none)")
+CREFLECT_STRUCT_END()
+
 CREFLECT_STRUCT_BEGIN(HEffectsSettings)
 	CREFLECT_STRUCT_FIELD(HSkySettings, Sky, "")
 	CREFLECT_STRUCT_FIELD(HColourCorrectionSettings, ColourCorrection, "")
 	CREFLECT_STRUCT_FIELD(HVolumetricFogSettings, VolumetricFog, "")
+	CREFLECT_STRUCT_FIELD(HCloudSettings, Clouds, "")
 	CREFLECT_STRUCT_FIELD(HDepthOfFieldSettings, DepthOfField, "")
 	CREFLECT_STRUCT_FIELD(HFilmGrainSettings, FilmGrain, "")
 	CREFLECT_STRUCT_FIELD(HChromaticAberrationSettings, ChromaticAberration, "")
@@ -209,6 +236,7 @@ CREFLECT_ENUM_BEGIN(EDeferredRenderVisualisationMode, "")
     CREFLECT_ENUM_FIELD(EDeferredRenderVisualisationMode::ShadingTiles, 18)
     CREFLECT_ENUM_FIELD(EDeferredRenderVisualisationMode::MeshLODs, 19)
     CREFLECT_ENUM_FIELD(EDeferredRenderVisualisationMode::MeshClusters, 20)
+    CREFLECT_ENUM_FIELD(EDeferredRenderVisualisationMode::RTGIReflection, 21)
 CREFLECT_ENUM_END()
 CREFLECT_ENUM_BEGIN(EDeferredGlobalIlluminationMode, "")
     CREFLECT_ENUM_FIELD(EDeferredGlobalIlluminationMode::None, 0)

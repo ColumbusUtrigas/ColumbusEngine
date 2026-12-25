@@ -88,7 +88,7 @@ RayTracedLightSample SampleRayTracedLight(GPULight Light, float3 Origin, float2 
 	case GPULIGHT_DIRECTIONAL:
 	{
 		float3 Direction = RayTracedLightConeDirection(Light.Direction.xyz, Light.SourceRadius, Xi);
-		return MakeRayTracedLightSample(Direction, 5000.0f, Light.Color.rgb);
+		return MakeRayTracedLightSample(Direction, 5000.0f, Light.Color.rgb * GPUScene::CloudShadow(Origin));
 	}
 	case GPULIGHT_POINT:
 	case GPULIGHT_SPOT:

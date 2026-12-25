@@ -57,7 +57,8 @@ bool LightFog(GPULight Light, float3 Position, float3 Ray, float Extinction, flo
 
 	if (Light.Type == GPULIGHT_DIRECTIONAL)
 	{
-		Here.Cone = Light.SourceRadius;
+		Here.Cone   = Light.SourceRadius;
+		Attenuation = GPUScene::CloudShadow(Position);
 	}
 	else
 	{

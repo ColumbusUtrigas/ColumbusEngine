@@ -1366,6 +1366,30 @@ namespace Columbus
 		Capture.Radiance = nullptr;
 	}
 
+	void GPUScene::ReleaseSkyMaps(bool bDeferred)
+	{
+		const auto Destroy = [&](Texture2* Texture)
+		{
+			if (Texture == nullptr)
+				return;
+			if (bDeferred)
+				Device->DestroyTextureDeferred(Texture);
+			else
+				Device->DestroyTexture(Texture);
+		};
+		for (HSkyMaps::HMap& Map : SkyMaps.Maps)
+		{
+			if (Map.Texture != nullptr)
+				Device->Resources->RemoveTexture(Map.Id);
+			if (Map.Shadow != nullptr)
+				Device->Resources->RemoveTexture(Map.ShadowId);
+			Destroy(Map.Texture);
+			Destroy(Map.Shadow);
+		}
+		Destroy(SkyMaps.Noise);
+		SkyMaps = {};
+	}
+
 	GPUSceneCompact GPUScene::CreateCompact(const RenderView& View) const
 	{
 		Vector4 SHR(1, 0, 0, 0);
@@ -1580,6 +1604,7 @@ namespace Columbus
 		Device->Resources->RemoveTexture(Scene->WaterNoiseId);
 		Device->DestroyTexture(Scene->WaterNoise);
 		Device->DestroyTexture(Scene->FogNoise);
+		Scene->ReleaseSkyMaps(false);
 		for (HGPUBLAS& BLAS : Scene->Ocean.BLAS)
 			Device->BLASes->Remove(BLAS);
 		if (Scene->Ocean.Vertices)

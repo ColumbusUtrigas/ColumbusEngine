@@ -250,6 +250,63 @@ namespace Columbus
 	};
 	static_assert(sizeof(GPUFogCompact) == 128, "GPUFogCompact must match GPUFog in GPUScene.hlsli");
 
+	// The view's clouds, GPUClouds in GPUScene.hlsli: HCloudSettings and where their maps are, see PrepareClouds
+	struct GPUCloudsCompact
+	{
+		float   Coverage  = 0;
+		float   Density   = 0;
+		float   Bottom    = 0;
+		float   Thickness = 1;
+		float   Size      = 1;
+		float   Detail    = 0;
+		float   High      = 0;
+		float   Churn     = 0;
+		float   ShadowStrength = 0;
+		float   ShadowRange    = 1;
+		float   MapHeight = 1;
+		float   MapBlend  = 1;
+		Vector4 MapShift  = Vector4(0);
+		i32     OlderMap  = -1;
+		i32     NewerMap  = -1;
+		i32     OlderShadow = -1;
+		i32     NewerShadow = -1;
+		Vector4 ShadowSlope  = Vector4(0);
+		Vector4 ShadowOffset = Vector4(0);
+	};
+	static_assert(sizeof(GPUCloudsCompact) == 112, "GPUCloudsCompact must match GPUClouds in GPUScene.hlsli");
+
+	// The sky with its clouds, drawn a few rows a frame into one map while the last two are seen. See RenderPasses/Sky.cpp
+	struct HSkyMaps
+	{
+		static constexpr int Count = 3;
+
+		struct HMap
+		{
+			Texture2*   Texture = nullptr;
+			HGPUTexture Id;
+			Texture2*   Shadow  = nullptr; // what of the sun gets through the clouds, drawn along with it
+			HGPUTexture ShadowId;
+			Vector3     Eye;    // the camera when it was begun
+			Vector3     Sun;
+			Vector2     Travel; // and how far the clouds had moved
+		};
+		HMap       Maps[Count];
+		Texture2*  Noise     = nullptr;
+		bool       HasNoise  = false;
+		bool       HasMap    = false; // else nothing of them is drawn yet
+		int        Older     = 0;
+		int        Newer     = 0;
+		int        Drawn     = 1;     // the one being drawn...
+		int        Row       = 0;     // ...from here on
+		Vector2    Travel;
+		float      Churn     = 0;
+		float      Time      = -1;
+		u64        LastFrame = ~0ull;
+
+		// This frame, from PrepareClouds on
+		int FirstRow = 0, Rows = 0;
+	};
+
 	enum class EFogVolumeShape : u32
 	{
 		Box    = 0,
@@ -473,6 +530,7 @@ namespace Columbus
 
 		HSkySettings Sky;
 		GPUFogCompact VolumetricFog;
+		GPUCloudsCompact Clouds;
 
 		// Foliage placed this frame, see GPUFoliageFrame; 0 without
 		u64 FoliageInstances  = 0; // GPUFoliageInstanceCompact[]
@@ -780,6 +838,8 @@ namespace Columbus
 		Texture2* FogNoise = nullptr;
 
 		HOceanGrid Ocean;
+		HSkyMaps   SkyMaps;
+		void ReleaseSkyMaps(bool bDeferred);
 
 		// Shared by shader-side diagnostics; independent of the editor UI font.
 		Texture2* DebugFontAtlas = nullptr;

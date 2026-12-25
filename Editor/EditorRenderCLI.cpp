@@ -460,6 +460,11 @@ namespace
 		{
 			return CLI::Invalid("Invalid volumetric fog settings.");
 		}
+		const auto& C = E.Clouds;
+		if (C.Coverage < 0 || C.Coverage > 1 || C.Density < 0 || C.Height <= 0 || C.Thickness <= 0 || C.Size <= 0 || C.ShadowStrength < 0 || C.ShadowStrength > 1)
+		{
+			return CLI::Invalid("Invalid cloud settings.");
+		}
 		return {};
 	}
 	Json CVarValue(const CVarData& D)

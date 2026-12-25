@@ -1,10 +1,7 @@
 #include "Common.hlsli"
 #include "SkyCommon.hlsli"
 
-#define GPU_SCENE_NO_BINDINGS
 #include "GPUScene.hlsli"
-
-[[vk::binding(0, 0)]] StructuredBuffer<GPUSceneStruct> GPUSceneScene;
 
 struct VS_TO_PS
 {
@@ -29,14 +26,13 @@ VS_TO_PS Vertex(uint VertexID : SV_VertexID)
 float4 Pixel(VS_TO_PS In) : SV_TARGET
 {   
     float4 ViewDirectionCameraSpace = float4(ScreenUVToNDC(In.Pos2d.xy * 0.5 + 0.5), DEVICE_DEPTH_FAR, 1);
-    float4 ViewDirectionWorldSpace = mul(GPUSceneScene[0].CameraCur.InverseViewProjectionMatrix, ViewDirectionCameraSpace);
+    float4 ViewDirectionWorldSpace = mul(GPUScene::GPUSceneScene[0].CameraCur.InverseViewProjectionMatrix, ViewDirectionCameraSpace);
     ViewDirectionWorldSpace /= ViewDirectionWorldSpace.w; // perspective divide
 
-    float3 CameraPosition = GPUSceneScene[0].CameraCur.CameraPosition;
+    float3 CameraPosition = GPUScene::GPUSceneScene[0].CameraCur.CameraPosition;
     float3 ViewDirection = normalize(ViewDirectionWorldSpace.xyz - CameraPosition);
-    float3 SunDirection = normalize(GPUSceneScene[0].SunDirection.xyz);
 
-    return float4(Sky::Atmosphere(CameraPosition, ViewDirection, SunDirection, GPUSceneScene[0].Sky), 1);
+    return float4(GPUScene::SkyRadiance(CameraPosition, ViewDirection), 1);
 
     //return float4(0.412, 0.796, 1.0, 1);
 }

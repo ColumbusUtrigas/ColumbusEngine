@@ -167,8 +167,7 @@ void ApplyDecal(GPUSceneDecal Decal, inout DecalSurface Result, VisBufferSurface
 	const float StrengthOcclusion = (Channels & DECAL_CHANNEL_OCCLUSION) != 0 ? GetDecalStrength(Material, DECAL_CHANNEL_OCCLUSION) : 0;
 	if (StrengthRoughness + StrengthMetallic + StrengthOcclusion > 0)
 	{
-		// as SampleMaterial reads it
-		const float3 ORM = GPUScene::SampleTextureWithDefault(Material.OrmId(), UV, float4(1, Material.Roughness(), Material.Metallic(), 1)).rgb;
+		const float3 ORM = GPUScene::SampleMaterialORM(Material, UV);
 		Result.Roughness = lerp(Result.Roughness, ORM.g, Coverage * StrengthRoughness);
 		Result.Metallic  = lerp(Result.Metallic,  ORM.b, Coverage * StrengthMetallic);
 		Result.Occlusion = lerp(Result.Occlusion, lerp(1.0, ORM.r, Material.OcclusionStrength()), Coverage * StrengthOcclusion);

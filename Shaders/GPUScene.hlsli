@@ -57,6 +57,30 @@ struct GPUFog
 	uint   _Pad;
 };
 
+// GPUCloudsCompact in GPUScene.h, for Clouds.hlsl and SkyRadiance
+struct GPUClouds
+{
+	float  Coverage;
+	float  Density;   // extinction per metre
+	float  Bottom;    // metres
+	float  Thickness;
+	float  Size;      // metres across a cloud
+	float  Detail;
+	float  High;      // thin ice clouds
+	float  Churn;     // metres their insides have moved against their shape
+	float  ShadowStrength;
+	float  ShadowRange; // metres the shadow's maps are wide
+	float  MapHeight; // of the clouds over the camera
+	float  MapBlend;  // from the older to the newer map
+	float4 MapShift;  // how far the camera has moved past the clouds since the older map (xy) and the newer (zw)
+	int    OlderMap;  // bindless, -1 without clouds
+	int    NewerMap;
+	int    OlderShadow;
+	int    NewerShadow;
+	float4 ShadowSlope;  // metres to the side for each up to the sun, for the older map (xy) and the newer (zw)
+	float4 ShadowOffset; // the middle of the maps, where the way to the sun crosses height 0
+};
+
 struct GPUSceneStruct
 {
 	// view description
@@ -87,6 +111,7 @@ struct GPUSceneStruct
 	
     SkySettings Sky;
 	GPUFog VolumetricFog;
+	GPUClouds Clouds;
 
 	// Foliage placed this frame, see GPUScene::LoadFoliageMesh; 0 without
 	uint64_t FoliageInstances;  // GPUFoliageInstanceCompact, 32 bytes each
@@ -787,6 +812,12 @@ namespace GPUScene
         return Result;
     }
 
+    // Occlusion, roughness and metal: the texture times the material's values, as glTF defines it
+    float3 SampleMaterialORM(GPUSceneMaterialCompact Material, MaterialCoords UV)
+    {
+        return SampleTextureWithDefault(Material.OrmId(), UV, float4(1, 1, 1, 1)).rgb * float3(1, Material.Roughness(), Material.Metallic());
+    }
+
     // Reuse an albedo sample when a raster pass has already tested its alpha.
     GPUMaterialSampledData SampleMaterial(GPUSceneMaterialCompact Material, MaterialCoords UV, float4 AlbedoSample)
     {
@@ -797,7 +828,7 @@ namespace GPUScene
 
         Result.Normal = DecodeMaterialNormal(SampleTextureWithDefault(Material.NormalId(), UV, float4(0.5, 0.5, 1, 0)), IsTextureNormalRG(Material.NormalId()));
 
-        float3 ORM = SampleTextureWithDefault(Material.OrmId(), UV, float4(1, Material.Roughness(), Material.Metallic(), 1)).rgb;
+        const float3 ORM = SampleMaterialORM(Material, UV);
 
         Result.Occlusion   = lerp(1.0, ORM.r, Material.OcclusionStrength());
         Result.Roughness   = ORM.g;
@@ -941,6 +972,80 @@ namespace GPUScene
         float AlphaCutoff;
         SampleAlphaMaskHit(ObjectId, PrimitiveIndexValue, Barycentrics, ConeWidth, RayDirection, Alpha, ShadingMode, AlphaCutoff);
         return ShadingMode == MATERIAL_SHADING_MASKED && Alpha < AlphaCutoff;
+    }
+    // The sky's map (Clouds.hlsl): the upper half of what is around the camera, the horizon along the map's border
+    float2 SkyMapUV(float3 Direction)
+    {
+        const float2 P = Direction.xz / (abs(Direction.x) + abs(Direction.z) + max(Direction.y, 0));
+        return float2(P.x + P.y, P.x - P.y) * 0.5 + 0.5;
+    }
+
+    float3 SkyMapDirection(float2 UV)
+    {
+        const float2 E = UV * 2 - 1;
+        const float2 P = float2(E.x + E.y, E.x - E.y) * 0.5;
+        return normalize(float3(P.x, max(1 - abs(P.x) - abs(P.y), 0), P.y));
+    }
+
+    // The sky with its clouds as the last two maps have it, each from where the camera and the clouds were then.
+    // a: what gets through of the sun and the stars
+    float4 SampleSkyMap(GPUClouds Clouds, float3 Direction)
+    {
+        const float  Distance = Clouds.MapHeight / sqrt(Direction.y * Direction.y + 0.0005); // of the clouds, about
+        const float3 Older = float3(Direction.xz * Distance + Clouds.MapShift.xy, Direction.y * Distance).xzy;
+        const float3 Newer = float3(Direction.xz * Distance + Clouds.MapShift.zw, Direction.y * Distance).xzy;
+        const float4 A = Textures[Clouds.OlderMap].SampleLevel(TextureSamplers[2], SkyMapUV(Older), 0);
+        const float4 B = Textures[Clouds.NewerMap].SampleLevel(TextureSamplers[2], SkyMapUV(Newer), 0);
+        return lerp(A, B, Clouds.MapBlend);
+    }
+
+    // What comes from the sky. Without clouds, and under the horizon, the model of the clear one
+    float3 SkyRadiance(float3 Position, float3 Direction, bool SunDisc = true)
+    {
+        const GPUClouds   Clouds   = GPUSceneScene[0].Clouds;
+        const SkySettings Settings = GPUSceneScene[0].Sky;
+        const float3      Sun      = normalize(GPUSceneScene[0].SunDirection.xyz);
+        [branch] if (Clouds.NewerMap < 0 || Direction.y <= 0)
+        {
+            return Sky::Atmosphere(Position, Direction, Sun, Settings, SunDisc);
+        }
+
+        const float4 Map = SampleSkyMap(Clouds, Direction);
+        float3 Result = Map.rgb;
+        if (SunDisc)
+        {
+            Result += Map.a * Sky::SunDisc(Direction, Sun, Settings);
+        }
+        if (Settings.StarsBrightness > 0.01)
+        {
+            Result += Map.a * Sky::ProceduralStars(Direction, Sun, Settings);
+        }
+        return Result;
+    }
+
+    float SampleCloudShadow(int Map, float2 Place, float Range)
+    {
+        // Past its edge it goes on mirrored: that far nobody can tell which cloud a shadow is of
+        const float2 UV = 1 - abs(frac(Place / Range * 0.5 + 0.25) * 2 - 1);
+        return Textures[Map].SampleLevel(TextureSamplers[2], UV, 0).r;
+    }
+
+    // What of the sun gets through the clouds to a place (Clouds.hlsl). For all that the sun lights, but bakes: they are of a clear day
+    float CloudShadow(float3 Position)
+    {
+#ifdef BAKES_CLEAR_SKY
+        return 1;
+#else
+        const GPUClouds Clouds = GPUSceneScene[0].Clouds;
+        [branch] if (Clouds.NewerShadow < 0 || Clouds.ShadowStrength <= 0)
+        {
+            return 1;
+        }
+        const float Older  = SampleCloudShadow(Clouds.OlderShadow, Position.xz - Clouds.ShadowSlope.xy * Position.y - Clouds.ShadowOffset.xy, Clouds.ShadowRange);
+        const float Newer  = SampleCloudShadow(Clouds.NewerShadow, Position.xz - Clouds.ShadowSlope.zw * Position.y - Clouds.ShadowOffset.zw, Clouds.ShadowRange);
+        const float Above  = smoothstep(0, 1, (Position.y - Clouds.Bottom) / Clouds.Thickness); // among them there is less over it
+        return lerp(1, lerp(Older, Newer, Clouds.MapBlend), Clouds.ShadowStrength * (1 - Above));
+#endif
     }
 #endif // GPU_SCENE_NO_BINDINGS
 

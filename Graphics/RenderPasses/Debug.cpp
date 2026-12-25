@@ -628,6 +628,10 @@ namespace Columbus
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
 			ImagesParams[0].Texture = Textures.RTGI;
 			break;
+		case EDeferredRenderVisualisationMode::RTGIReflection:
+			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
+			ImagesParams[0].Texture = Textures.RTGIReflection != -1 ? Textures.RTGIReflection : Textures.RTGI;
+			break;
 		case EDeferredRenderVisualisationMode::VolumetricFog:
 			ImagesParams.push_back(DebugVisualisationShader::Parameters {});
 			ImagesParams[0].Texture = Textures.VolumetricFog;

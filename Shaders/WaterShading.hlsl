@@ -261,6 +261,7 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
 	{
 		const GPULight Sun = GPUScene::GPUSceneLights[Parameters.Sun];
 		const float3   L   = Sun.Direction.xyz;
+		const float3   SunColour = Sun.Color.rgb * GPUScene::CloudShadow(P);
 		if (L.y > 0)
 		{
 			float Shadow = 1;
@@ -281,11 +282,11 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
 			{
 				// only the sun's part of it: the bed is lit already
 				const float  BedShadow = (Sun.Flags & GPULIGHT_FLAG_SHADOW) != 0 && (Sun.Flags & GPULIGHT_FLAG_RAYTRACED_SHADOW) != 0 ? SunMask[Bed.Pixel] : Shadow;
-				const float3 FromSun   = Sun.Color.rgb * saturate(dot(NormalDecode(SceneNormal[Bed.Pixel]), L)) * BedShadow / PI;
+				const float3 FromSun   = SunColour * saturate(dot(NormalDecode(SceneNormal[Bed.Pixel]), L)) * BedShadow / PI;
 				BedSun = 1 + FromSun / max(FromSun + Light, 1e-5) * (SunOnBed(Bed.Uv) - 1);
 			}
-			Light += Sun.Color.rgb * L.y * Shadow / PI;
-			Foam  += Sun.Color.rgb * saturate(dot(N, L)) * Shadow / PI;
+			Light += SunColour * L.y * Shadow / PI;
+			Foam  += SunColour * saturate(dot(N, L)) * Shadow / PI;
 
 			// Where the sun glints, the reflected ray goes to it: it hit something, so the sun is hidden.
 			// This also works past the reach of the shadow maps.
@@ -295,7 +296,7 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
 			const float Shine = EvaluateGGXLobe(N, V, L, WATER_F0.xxx, max(Roughness, 0.08)).x * saturate(dot(N, L));
 			[branch] if (Shine > 1e-4 && ReflectedRays[Pixel * RaysSize / PictureSize].w <= 0) // white foam sends back 0.25: less than this isn't seen
 			{
-				Glint = Shine * Sun.Color.rgb;
+				Glint = Shine * SunColour;
 			}
 		}
 	}
@@ -305,10 +306,10 @@ void main(uint3 DispatchId : SV_DispatchThreadID)
 #endif
 
 	// What it reflects: the shared trace, or without ray tracing the captures, or the sky
-	float3 Reflected = BlendReflectionRadiance(Reflections[Pixel].rgb, P, N, V, Mirrored, ReflectionCapturesRuntimeRTAvailable());
+	float3 Reflected = BlendReflectionRadiance(Reflections[Pixel].rgb, Reflections[Pixel].rgb, P, N, V, Mirrored, ReflectionCapturesRuntimeRTAvailable());
 	if (!ReflectionCapturesRuntimeRTAvailable() && !HasCapture)
 	{
-		Reflected = Sky::Atmosphere(P, reflect(-V, N), normalize(GPUScene::GPUSceneScene[0].SunDirection.xyz), GPUScene::GPUSceneScene[0].Sky, false);
+		Reflected = GPUScene::SkyRadiance(P, reflect(-V, N), false);
 	}
 	const float  Fresnel    = SampleEnvBRDF(ReflectionCaptureBRDFLUT, ReflectionCaptureSampler, WATER_F0.xxx, Roughness, NoV).x;
 	float3       Behind     = Bed.Valid ? SceneColour.SampleLevel(LinearSampler, Bed.Uv, 0).rgb * BedSun : 0;

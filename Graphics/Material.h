@@ -167,7 +167,7 @@ namespace Columbus
 		AssetRef<Texture2> Orm; // r - occlusion, g - roughness, b - metallic, a - unused
 		AssetRef<Texture2> Emissive;
 
-		// used when no Orm
+		// times the Orm texture when there is one, as in glTF
 		float Roughness = 1;
 		float Metallic = 0;
 

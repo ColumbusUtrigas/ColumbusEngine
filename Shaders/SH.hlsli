@@ -244,4 +244,25 @@ float shDot3(sh3 A, sh3 B)
     return dot(A.Low, B.Low) + dot(A.Quadratic, B.Quadratic) + A.Last * B.Last;
 }
 
+// Reflections of rough surfaces from SH: the GGX lobe, NoL weighted, as fits for roughness .4 to 1.
+// What is left of the second and third band of light seen through it, 2/3 and 1/4 for a cosine
+float2 shRoughLobeBands(float Roughness)
+{
+    return float2(1.1 - 0.42 * Roughness, 1.405 + (0.544 * Roughness - 1.672) * Roughness);
+}
+
+// and its middle, which turns from the mirrored direction to the normal
+float3 shRoughLobeDirection(float3 N, float3 V, float Roughness)
+{
+    return normalize(lerp(N, reflect(-V, N), saturate(1.32 - 1.05 * Roughness)));
+}
+
+// The bands overshoot opposite to bright light, below 0 even. What is darker than Wide, the average of
+// all around it, comes smoothly closer to that: 0 to half of it
+float3 shLiftOvershoot(float3 Lobe, float3 Wide)
+{
+    Wide = max(Wide, 1e-6);
+    return select(Lobe < Wide, Wide * Wide / (2 * Wide - min(Lobe, Wide)), Lobe);
+}
+
 #endif // SPHERICAL_HARMONICS_HLSL
