@@ -135,20 +135,13 @@ namespace Columbus
 		HRenderGraphHistory FrontRoughness;
 		HRenderGraphHistory FrontNormals;
 		iVector2 FrontSize = iVector2(0, 0);
-		HRenderGraphHistory VolumetricFogFroxels;
 
-		// The fog settings the froxel history was made with: other settings drop it. Per view, so
-		// views with different fog (the level, previews, thumbnails) don't reset each other's.
-		struct
-		{
-			int      ShadowSamples    = -1;
-			float    ShadowJitter     = -1.0f;
-			float    FroxelJitter     = -1.0f;
-			float    TemporalBlend    = -1.0f;
-			float    HistoryClip      = -1.0f;
-			iVector3 FroxelResolution = iVector3(0, 0, 0);
-			bool     bEnabled         = false;
-		} VolumetricFogSettings;
+		// Of the fog, see VolumetricFog.cpp, and the grid they were made for
+		HRenderGraphHistory FogLight;
+		HRenderGraphHistory FogSky;
+		HRenderGraphHistory FogAirSun;
+		float FogSliceStart = 0; // 0: the last frame had no fog
+		float FogSliceScale = 0;
 
 		HRenderGraphHistory TAAHistory;
 		HRenderGraphHistory RTReflectionsRadiance;
@@ -265,7 +258,9 @@ namespace Columbus
 		RenderGraphTextureRef RTGI;
 		RenderGraphTextureRef WaterGI = -1; // what of it falls on level water, a texel per probe, see Spatial.hlsl; -1 without water or without the denoiser
 		RenderGraphTextureRef ContactShadowsSun = -1; // R8, see ContactShadows.cpp; -1 without a contact shadowed sun
-		RenderGraphTextureRef VolumetricFog;
+		RenderGraphTextureRef VolumetricFog = -1; // the fog over black, only for its debug view
+		RenderGraphTextureRef Fogged = -1; // the fog up to each cell of its grid, see Fog.hlsli; -1 without fog
+		RenderGraphTextureRef Air    = -1; // the air in front of far things, with it
 
 		RenderGraphTextureRef FinalBeforeTonemap;
 		RenderGraphTextureRef FinalAfterTonemap;
@@ -338,7 +333,14 @@ namespace Columbus
 
 	void RenderPrepareSkyLut(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, DeferredRenderContext& Context);
 	void RenderDeferredSky(RenderGraph& Graph, RenderView& View, SceneTextures& Textures, DeferredRenderContext& Context, RenderGraphTextureRef OverTexture);
-	RenderGraphTextureRef RenderVolumetricFog(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, RenderGraphTextureRef SceneTexture);
+
+	// Fog, see VolumetricFog.cpp. PrepareFog picks the view's grid, volumes and lights; RenderVolumetricFog makes it and
+	// puts it over the lit scene; RenderFogGlow blurs what is behind it, from the refraction pyramid
+	void PrepareFog(RenderGraph& Graph, const RenderView& View, GPUFogCompact& Fog);
+	void RenderVolumetricFog(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures);
+	void RenderFogGlow(RenderGraph& Graph, const RenderView& View, SceneTextures& Textures, RenderGraphTextureRef Pyramid);
+	constexpr u32 FogGlowMips = 6; // of the pyramid
+	bool HasFogGlow(const SceneTextures& Textures, const RenderView& View);
 
 	// Water, see Water.cpp. PrepareOcean picks this frame's oceans, MoveOcean makes their waves and vertices.
 	// PrepareFrontSurface and RenderFrontSurface make Textures.Front, before anything reads it; RenderWater

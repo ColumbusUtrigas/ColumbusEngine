@@ -55,7 +55,9 @@ void main(uint3 DispatchThreadId : SV_DispatchThreadID, uint3 GroupId : SV_Group
     }
 
     float2 UV = (float2(DispatchThreadId.xy) + 0.5) * InvSize;
-    Output[DispatchThreadId.xy] = Source.SampleLevel(SourceSampler, UV, 0);
+    const float4 Colour = Source.SampleLevel(SourceSampler, UV, 0);
+    // A single broken pixel would spread over a quarter of the screen in the coarse levels
+    Output[DispatchThreadId.xy] = all(isfinite(Colour)) ? Colour : float4(0, 0, 0, isfinite(Colour.a) ? Colour.a : 1);
 #else
     int2 TileOrigin = int2(GroupId.xy) * int2(TileWidth, TileHeight);
 

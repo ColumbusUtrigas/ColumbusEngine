@@ -2669,6 +2669,7 @@ namespace Columbus
 	static ImVec4 GetThingTypeColour(AThing* Thing)
 	{
 		if (Reflection::Cast<AReverbVolume>(Thing))   return DebugUI::Srgb(0xF0876A);
+		if (Reflection::Cast<AFogVolume>(Thing))      return DebugUI::Srgb(0xB9C6D6);
 		if (Reflection::Cast<AVolume>(Thing))         return DebugUI::Srgb(0x5DB55F);
 		if (Reflection::Cast<ALight>(Thing))          return DebugUI::Srgb(0xE0A43A);
 		if (Reflection::Cast<ADecal>(Thing))          return DebugUI::Srgb(0xE57BB0);

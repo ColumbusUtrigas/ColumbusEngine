@@ -27,13 +27,34 @@ struct GPUViewCamera
 	int _pad[14]; // 512
 };
 
-struct GPUVolumetricFogSettings
+// GPUFogCompact in GPUScene.h, for VolumetricFog/Fog.hlsli
+struct GPUFog
 {
-	float4 AlbedoDensity; // rgb albedo, a density
-	float4 Params0; // x height falloff, y height offset, z max distance, w anisotropy
-	float4 Params1; // x noise scale, y noise amount, z shadow strength, w unused
-	int4 Control; // x enabled, y froxel pixel size, z froxel slices, w integration steps
-	int4 Control2; // x max lights
+	float4 AlbedoDensity; // of the height fog: rgb albedo, a extinction per metre at HeightOffset
+	float  HeightFalloff;
+	float  HeightOffset;
+	float  TopVariation;
+	float  Anisotropy;
+	float  NoiseSize;
+	float  NoiseAmount;
+	float  ShadowStrength;
+	float  SkyLight;
+	float3 Travel;        // how far the wind has blown it, metres
+	float  GlowStrength;
+	float  Range;         // metres to the end of the grid
+	float  SliceStart;    // see FogDistance
+	float  SliceScale;
+	float  AirHaze;
+	int3   Grid;          // cells
+	uint   Enabled;
+	uint   VolumeCount;
+	uint   LightCount;
+	uint   Smooth;
+	float  Churn;
+	uint   SkyRays;       // how much sky fog sees is traced; 0: all of it is SkyLight
+	uint   VolumesLit;    // some volume changes the light in it
+	uint   SunSteps;      // through a volume towards the sun, 0: by its shape alone
+	uint   _Pad;
 };
 
 struct GPUSceneStruct
@@ -52,6 +73,7 @@ struct GPUSceneStruct
     float4 SkySHR; // sky SH2 red
     float4 SkySHG; // sky SH2 green
     float4 SkySHB; // sky SH2 blue
+    float4 SkyAverage; // of the sky over the horizon, without the glow around the sun: what shade gets
 	
 	uint MeshesCount;
 	uint MaterialsCount;
@@ -64,7 +86,7 @@ struct GPUSceneStruct
     uint TextureFeedbackAnisotropy; // 0: no feedback, else the scene sampler's anisotropy
 	
     SkySettings Sky;
-	GPUVolumetricFogSettings VolumetricFog;
+	GPUFog VolumetricFog;
 
 	// Foliage placed this frame, see GPUScene::LoadFoliageMesh; 0 without
 	uint64_t FoliageInstances;  // GPUFoliageInstanceCompact, 32 bytes each

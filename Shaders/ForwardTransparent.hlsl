@@ -4,6 +4,7 @@
 
 #include "BRDF.hlsli"
 #include "GPUScene.hlsli"
+#include "VolumetricFog/Fog.hlsli"
 
 #define REFLECTION_CAPTURES_SET 3
 #include "ReflectionCaptures/ReflectionCapturesCommon.hlsli"
@@ -16,6 +17,8 @@ struct _Params
 
 [[vk::binding(0, 2)]] Texture2D RefractionPyramid;
 [[vk::binding(1, 2)]] SamplerState RefractionSampler;
+[[vk::binding(2, 2)]] Texture3D<float4> Fogged;
+[[vk::binding(3, 2)]] Texture3D<float4> Air;
 
 struct VS_TO_PS
 {
@@ -175,6 +178,7 @@ float3 SampleRoughRefraction(float2 ScreenUV, float3 TangentNormal, float Roughn
     uint Height;
     uint MipCount;
     RefractionPyramid.GetDimensions(0, Width, Height, MipCount);
+    MipCount = min(MipCount, 4u); // the others are for the glow of fog
 
     float Level  = saturate(Roughness) * 3.0;
     uint  Level0 = min((uint)floor(Level), MipCount - 1);
@@ -204,6 +208,14 @@ float4 PSMain(VS_TO_PS In) : SV_Target
     float3 Lighting = EvaluateUnshadowedDirectLighting(BRDF, In.WorldPos);
     Lighting += ApplyReflectionCapturesToSurface(0.0.xxx, In.WorldPos, BRDF, false, DiffuseScale) * SpecularOcclusion(saturate(dot(BRDF.N, BRDF.V)), Material.Occlusion, BRDF.Roughness);
     Lighting += Material.Emissive;
+
+    // The fog in front of it; what is behind it has its own already
+    const GPUFog Fog = GPUScene::GPUSceneScene[0].VolumetricFog;
+    [branch] if (Fog.Enabled != 0)
+    {
+        const float4 Over = FogOver(Fogged, Air, RefractionSampler, Fog, In.Pos.xy / float2(GPUScene::GPUSceneScene[0].RenderSize), distance(In.WorldPos, GPUScene::GPUSceneScene[0].CameraCur.CameraPosition.xyz));
+        Lighting = Lighting * Over.a + Over.rgb;
+    }
 
     if (Material.ShadingMode == MATERIAL_SHADING_REFRACTIVE)
     {

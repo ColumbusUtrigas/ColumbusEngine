@@ -1969,6 +1969,57 @@ TEST_CASE(World, WaterAndWind)
 	DeleteLoadedLevelShellAfterWorldClear(Level);
 }
 
+TEST_CASE(World, FogVolumes)
+{
+	EngineWorld& World = GetTestWorld();
+	CloseCurrentLevelDocument();
+	World.ClearWorld();
+	const std::filesystem::path Path = GetPrefabTestDirectory() / "fog.clvl";
+	const int Before = (int)World.SceneGPU->FogVolumes.Size();
+
+	AFogVolume* Mist = new AFogVolume();
+	Mist->Trans.Position = Vector3(10, 2, -4);
+	Mist->Trans.Scale    = Vector3(8, 4, 20);
+	Mist->Shape          = EFogVolumeShape::Sphere;
+	Mist->Density        = 0.25f;
+	Mist->ReplaceOther   = 1.0f;
+	Mist->Priority       = 3;
+	Mist->NoiseSize      = 2.5f;
+	Mist->SkyLight       = 0.25f;
+	Mist->Ambient        = 0.5f;
+	Mist->AmbientColour  = Vector3(1, 0.5f, 0);
+	Mist->World = &World;
+	Mist->OnLoad();
+	World.AddThing(Mist);
+	World.UpdateRenderStates();
+	const u64 Guid = Mist->Guid;
+
+	const auto Check = [&](const char* When)
+	{
+		AFogVolume* Thing = World.FindThingByGuid<AFogVolume>(Guid);
+		REQUIRE(Thing != nullptr);
+		const GPUFogVolume* Volume = World.SceneGPU->FogVolumes.Get(Thing->FogVolumeHandle);
+		REQUIRE(Volume != nullptr);
+		CHECK_MSG(Volume->Compact.Shape == (u32)EFogVolumeShape::Sphere && Volume->Compact.Density == 0.25f, When);
+		CHECK_MSG(Volume->Compact.Replace == 1.0f && Volume->Compact.NoiseSize == 2.5f && Volume->Priority == 3, When);
+		CHECK_MSG(Volume->Compact.SkyLight == 0.25f && (Volume->Compact.Ambient - Vector3(0.5f, 0.25f, 0)).Length() < 0.001f, When);
+		CHECK_MSG((Volume->WorldBounds.Min - Vector3(6, 0, -14)).Length() < 0.01f && (Volume->WorldBounds.Max - Vector3(14, 4, 6)).Length() < 0.01f, When);
+	};
+	Check("made");
+
+	World.SaveWorldLevel(Path.string().c_str());
+	World.ClearWorld();
+	CHECK_MSG((int)World.SceneGPU->FogVolumes.Size() == Before, "a volume goes with its thing");
+
+	HLevel* Level = World.LoadLevelCLVL(Path.string().c_str());
+	REQUIRE(Level != nullptr && Level->Things.size() == 1);
+	World.AddLevel(Level);
+	World.UpdateRenderStates();
+	Check("saved and loaded");
+	World.ClearWorld();
+	DeleteLoadedLevelShellAfterWorldClear(Level);
+}
+
 // A pool of 40 m, 2 m deep, with a pillar in it and a bridge over it
 TEST_CASE(World, WaterMapFindsShores)
 {

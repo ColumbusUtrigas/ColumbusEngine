@@ -245,6 +245,106 @@ namespace Columbus
 		return Texture;
 	}
 
+	// Gradient noise that repeats after Period cells, sampled Size times along each side: about -1 to 1
+	static std::vector<float> CreatePeriodicNoise(int Size, int Period, u32 Seed)
+	{
+		std::vector<Vector3> Gradients(Period * Period * Period);
+		u32 State = GlintWangHash(Seed);
+		for (Vector3& Gradient : Gradients)
+		{
+			do
+			{
+				Gradient = Vector3(GlintXorshiftFloat(State), GlintXorshiftFloat(State), GlintXorshiftFloat(State)) * 2.0f - Vector3(1.0f);
+			} while (Gradient.Length() > 1 || Gradient.Length() < 0.1f);
+			Gradient = Gradient.Normalized();
+		}
+
+		// Along an axis all rows are alike
+		struct HAxis { int Cell[2]; float Offset, Weight; };
+		std::vector<HAxis> Axis(Size);
+		for (int i = 0; i < Size; i++)
+		{
+			const float P = (i + 0.5f) * Period / Size;
+			const int   C = (int)P;
+			const float F = P - C;
+			Axis[i] = { { C % Period, (C + 1) % Period }, F, F * F * F * (F * (F * 6 - 15) + 10) };
+		}
+
+		std::vector<float> Values(Size * Size * Size);
+		for (int z = 0; z < Size; z++)
+		{
+			for (int y = 0; y < Size; y++)
+			{
+				for (int x = 0; x < Size; x++)
+				{
+					float Sum = 0;
+					for (int i = 0; i < 8; i++)
+					{
+						const int X = i & 1, Y = (i >> 1) & 1, Z = i >> 2;
+						const Vector3& G = Gradients[(Axis[z].Cell[Z] * Period + Axis[y].Cell[Y]) * Period + Axis[x].Cell[X]];
+						const float Along = G.X * (Axis[x].Offset - X) + G.Y * (Axis[y].Offset - Y) + G.Z * (Axis[z].Offset - Z);
+						Sum += Along * (X ? Axis[x].Weight : 1 - Axis[x].Weight) * (Y ? Axis[y].Weight : 1 - Axis[y].Weight) * (Z ? Axis[z].Weight : 1 - Axis[z].Weight);
+					}
+					Values[(z * Size + y) * Size + x] = Sum * 1.5f;
+				}
+			}
+		}
+		return Values;
+	}
+
+	// For fog (VolumetricFog/Fog.hlsli), a tile of 8 features: red has wisps, three octaves of noise, green and blue the
+	// first one alone, two that differ. All around 0.5
+	static Texture2* CreateFogNoise(DeviceVulkan* Device)
+	{
+		constexpr int Size = 64, Period = 8;
+		const std::vector<float> Base = CreatePeriodicNoise(Size, Period, 7);
+		const auto At = [&](int x, int y, int z) { return Base[((z & (Size - 1)) * Size + (y & (Size - 1))) * Size + (x & (Size - 1))]; };
+		const auto Pack = [](float Value) { return (u8)Math::Clamp((Value * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f); };
+
+		std::vector<u8> Texels(Size * Size * Size * 4);
+		for (int z = 0; z < Size; z++)
+		{
+			for (int y = 0; y < Size; y++)
+			{
+				for (int x = 0; x < Size; x++)
+				{
+					u8* Texel = &Texels[((z * Size + y) * Size + x) * 4];
+					// The finer octaves are the first one, read faster and from elsewhere
+					Texel[0] = Pack((At(x, y, z) + 0.5f * At(x * 2 + 11, y * 2 + 23, z * 2 + 37) + 0.25f * At(x * 4 + 41, y * 4 + 5, z * 4 + 17)) / 1.3f);
+					Texel[1] = Pack(At(x + 29, y + 13, z + 43));
+					Texel[2] = Pack(At(z + 7, x + 47, y + 19));
+					Texel[3] = 255;
+				}
+			}
+		}
+
+		TextureDesc2 Desc;
+		Desc.Type   = TextureType::Texture3D;
+		Desc.Width  = Desc.Height = Desc.Depth = Size;
+		Desc.Mips   = 7;
+		Desc.Format = TextureFormat::RGBA8;
+		Texture2* Texture = Device->CreateTexture(Desc);
+		Device->SetDebugName(Texture, "Fog Noise");
+
+		std::vector<u8> Mips = Texels; // one after the other
+		for (int Next = Size / 2; Next > 0; Next /= 2)
+		{
+			std::vector<u8> Smaller(Next * Next * Next * 4);
+			for (int i = 0; i < (int)Smaller.size(); i++)
+			{
+				const int x = i / 4 % Next, y = i / 4 / Next % Next, z = i / 4 / Next / Next;
+				int Sum = 4;
+				for (int j = 0; j < 8; j++)
+					Sum += Texels[(((z * 2 + (j >> 2)) * Next * 2 + y * 2 + ((j >> 1) & 1)) * Next * 2 + x * 2 + (j & 1)) * 4 + i % 4];
+				Smaller[i] = u8(Sum / 8);
+			}
+			Texels = std::move(Smaller);
+			Mips.insert(Mips.end(), Texels.begin(), Texels.end());
+		}
+		Device->UploadTextureMipData(Texture, 0, 0, Mips.data());
+		return Texture;
+	}
+
 	static void CreateGPUSceneBuffers(SPtr<DeviceVulkan> Device, u64 Size, const char* Name, Buffer*& Buf)
 	{
 		BufferDesc Desc;
@@ -1273,7 +1373,6 @@ namespace Columbus
 		Vector4 SHB(1, 0, 0, 0);
 
 		HSkySettings SkyConverted = Sky;
-		HVolumetricFogSettings FogConverted = VolumetricFog;
 		// convert units
 		{
 			SkyConverted.SunAngularRadius = Math::Radians(SkyConverted.SunAngularRadius);
@@ -1285,27 +1384,7 @@ namespace Columbus
 			SkyConverted.MieHeight          *= 1000;
 			SkyConverted.OzonePeak          *= 1000;
 			SkyConverted.OzoneFalloff       *= 1000;
-
-			FogConverted.Density = Math::Max(0.0f, FogConverted.Density);
-			FogConverted.HeightFalloff = Math::Max(0.0f, FogConverted.HeightFalloff);
-			FogConverted.MaxDistance = Math::Max(1.0f, FogConverted.MaxDistance);
-			FogConverted.Anisotropy = Math::Clamp(FogConverted.Anisotropy, -0.95f, 0.95f);
-			FogConverted.NoiseScale = Math::Max(0.0001f, FogConverted.NoiseScale);
-			FogConverted.NoiseAmount = Math::Clamp(FogConverted.NoiseAmount, 0.0f, 1.0f);
-			FogConverted.ShadowStrength = Math::Clamp(FogConverted.ShadowStrength, 0.0f, 2.0f);
-			FogConverted.FroxelPixelSize = Math::Clamp(FogConverted.FroxelPixelSize, 4, 64);
-			FogConverted.FroxelSlices = Math::Clamp(FogConverted.FroxelSlices, 8, 256);
-			FogConverted.IntegrationSteps = Math::Clamp(FogConverted.IntegrationSteps, 4, 256);
-			FogConverted.MaxLights = Math::Clamp(FogConverted.MaxLights, 1, 256);
 		}
-
-		GPUVolumetricFogSettings FogGPU{
-			.AlbedoDensity = Vector4(FogConverted.Albedo.X, FogConverted.Albedo.Y, FogConverted.Albedo.Z, FogConverted.Density),
-			.Params0 = Vector4(FogConverted.HeightFalloff, FogConverted.HeightOffset, FogConverted.MaxDistance, FogConverted.Anisotropy),
-			.Params1 = Vector4(FogConverted.NoiseScale, FogConverted.NoiseAmount, FogConverted.ShadowStrength, 0.0f),
-			.Control = iVector4(FogConverted.EnableVolumetricFog ? 1 : 0, FogConverted.FroxelPixelSize, FogConverted.FroxelSlices, FogConverted.IntegrationSteps),
-			.Control2 = iVector4(FogConverted.MaxLights, 0, 0, 0),
-		};
 
 		return GPUSceneCompact
 		{
@@ -1319,6 +1398,7 @@ namespace Columbus
 			.SkySHR       = SHR,
 			.SkySHG       = SHG,
 			.SkySHB       = SHB,
+			.SkyAverage   = Vector4(0),
 
 			.MeshesCount    = (u32)Meshes.Size(),
 			.MaterialsCount = (u32)Device->Resources->GetMaterialTable().Size(),
@@ -1329,7 +1409,6 @@ namespace Columbus
 			.DebugFlags = 0u,
 
 			.Sky = SkyConverted,
-			.VolumetricFog = FogGPU,
 
 			.WindDirection = Wind.Direction,
 			.WindSpeed     = Wind.Speed,
@@ -1352,6 +1431,8 @@ namespace Columbus
 		CreateGPUSceneBuffers(Device, u64(Scene->MeshCapacity) * sizeof(GPUMatrix3x4), "GPUScene.PreviousTransforms", Scene->PreviousTransformsBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxWaters * sizeof(GPUWaterCompact), "GPUScene.Waters", Scene->WatersBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxVisibleDecals * sizeof(GPUDecalCompact), "GPUScene.Decals", Scene->DecalsBuffers);
+		CreateGPUSceneBuffers(Device, GPUScene::MaxFogVolumes * sizeof(GPUFogVolumeCompact), "GPUScene.FogVolumes", Scene->FogVolumesBuffer);
+		CreateGPUSceneBuffers(Device, GPUScene::MaxFogVolumes * sizeof(u32), "GPUScene.FogLights", Scene->FogLightsBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxSkinMatrices * sizeof(Matrix), "GPUScene.SkinMatrices", Scene->SkinMatricesBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxMorphWeights * sizeof(float), "GPUScene.MorphWeights", Scene->MorphWeightsBuffer);
 		CreateGPUSceneBuffers(Device, GPUScene::MaxFoliageVolumes * sizeof(GPUFoliageVolumeCompact), "GPUScene.FoliageVolumes", Scene->FoliageVolumesBuffer);
@@ -1413,6 +1494,7 @@ namespace Columbus
 		}
 
 		Scene->FoamPattern  = CreateFoamPattern(Device.get());
+		Scene->FogNoise     = CreateFogNoise(Device.get());
 		Scene->WaterNoise   = CreateWaterNoise(Device.get());
 		Scene->WaterNoiseId = Device->Resources->AddTexture(Scene->WaterNoise);
 
@@ -1462,6 +1544,8 @@ namespace Columbus
 		DestroyGPUSceneBuffers(Device, Scene->PreviousTransformsBuffer);
 		DestroyGPUSceneBuffers(Device, Scene->WatersBuffer);
 		DestroyGPUSceneBuffers(Device, Scene->DecalsBuffers);
+		DestroyGPUSceneBuffers(Device, Scene->FogVolumesBuffer);
+		DestroyGPUSceneBuffers(Device, Scene->FogLightsBuffer);
 		RemoveProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->SkinMatricesBuffer->GetSize());
 		RemoveProfilingMemory(MemoryCounter_SceneAnimationDeform, Scene->MorphWeightsBuffer->GetSize());
 		DestroyGPUSceneBuffers(Device, Scene->SkinMatricesBuffer);
@@ -1495,6 +1579,7 @@ namespace Columbus
 		Device->DestroyTexture(Scene->FoamPattern);
 		Device->Resources->RemoveTexture(Scene->WaterNoiseId);
 		Device->DestroyTexture(Scene->WaterNoise);
+		Device->DestroyTexture(Scene->FogNoise);
 		for (HGPUBLAS& BLAS : Scene->Ocean.BLAS)
 			Device->BLASes->Remove(BLAS);
 		if (Scene->Ocean.Vertices)

@@ -219,13 +219,67 @@ namespace Columbus
 
 	GPULightCompact CreateCompact(const GPULight& Light);
 
-	struct GPUVolumetricFogSettings
+	// The view's fog, GPUFog in GPUScene.hlsli: HVolumetricFogSettings and the grid made for it, see PrepareFog
+	struct GPUFogCompact
 	{
-		Vector4 AlbedoDensity; // rgb albedo, a density
-		Vector4 Params0; // x height falloff, y height offset, z max distance, w anisotropy
-		Vector4 Params1; // x noise scale, y noise amount, z shadow strength, w unused
-		iVector4 Control; // x enabled, y froxel pixel size, z froxel slices, w integration steps
-		iVector4 Control2; // x max lights
+		Vector4 AlbedoDensity;
+		float   HeightFalloff  = 0;
+		float   HeightOffset   = 0;
+		float   TopVariation   = 0;
+		float   Anisotropy     = 0;
+		float   NoiseSize      = 1;
+		float   NoiseAmount    = 0;
+		float   ShadowStrength = 1;
+		float   SkyLight       = 1;
+		Vector3 Travel;
+		float   GlowStrength   = 0;
+		float   Range          = 1;
+		float   SliceStart     = 1;
+		float   SliceScale     = 1;
+		float   AirHaze        = 0;
+		int     Grid[3]        = { 1, 1, 1 };
+		u32     Enabled        = 0;
+		u32     VolumeCount    = 0;
+		u32     LightCount     = 0;
+		u32     Smooth         = 0;
+		float   Churn          = 0;
+		u32     SkyRays        = 0;
+		u32     VolumesLit     = 0;
+		u32     SunSteps       = 0;
+		u32     _Pad           = 0;
+	};
+	static_assert(sizeof(GPUFogCompact) == 128, "GPUFogCompact must match GPUFog in GPUScene.hlsli");
+
+	enum class EFogVolumeShape : u32
+	{
+		Box    = 0,
+		Sphere = 1,
+	};
+
+	// Shader-visible fog volume, see Fog.hlsli
+	struct GPUFogVolumeCompact
+	{
+		GPUMatrix3x4 WorldToLocal;
+		Vector3 Albedo;
+		float   Density       = 0;
+		float   Softness      = 0;
+		float   NoiseAmount   = 0;
+		float   NoiseSize     = 1;
+		float   WindAmount    = 0;
+		float   Churn         = 0;
+		float   Replace       = 0;
+		u32     Shape         = 0; // EFogVolumeShape
+		float   HeightFalloff = 0;
+		Vector3 Ambient;
+		float   SkyLight      = 1;
+	};
+	static_assert(sizeof(GPUFogVolumeCompact) == 112, "GPUFogVolumeCompact must match GPUFogVolume in Fog.hlsli");
+
+	struct GPUFogVolume
+	{
+		GPUFogVolumeCompact Compact;
+		Box WorldBounds;
+		int Priority = 0;
 	};
 
 	struct GPUDecal
@@ -405,6 +459,7 @@ namespace Columbus
 		Vector4 SkySHR; // SH2 Red
 		Vector4 SkySHG; // SH2 Green
 		Vector4 SkySHB; // SH2 Blue
+		Vector4 SkyAverage; // written by SkyLut.hlsl, as they are
 
 		u32 MeshesCount;
 		u32 MaterialsCount;
@@ -417,7 +472,7 @@ namespace Columbus
 		u32 TextureFeedbackAnisotropy = 0; // 0: no feedback, else the material sampler's anisotropy; 1136
 
 		HSkySettings Sky;
-		GPUVolumetricFogSettings VolumetricFog;
+		GPUFogCompact VolumetricFog;
 
 		// Foliage placed this frame, see GPUFoliageFrame; 0 without
 		u64 FoliageInstances  = 0; // GPUFoliageInstanceCompact[]
@@ -604,6 +659,7 @@ namespace Columbus
 
 	using HStableLightId     = TStableSparseArray<GPULight>::Handle;
 	using HStableDecalId     = TStableSparseArray<GPUDecal>::Handle;
+	using HStableFogVolumeId = TStableSparseArray<GPUFogVolume>::Handle;
 	using HStableParticlesId = TStableSparseArray<GPUSceneParticles>::Handle;
 	using HStableIrradianceVolumeId  = TStableSparseArray<GPUIrradianceVolume>::Handle;
 	using HStableReflectionCaptureId = TStableSparseArray<GPUReflectionCapture>::Handle;
@@ -620,6 +676,7 @@ namespace Columbus
 		static constexpr int MaxFoliageVolumes    = 256;
 		static constexpr int MaxFoliagePrototypes = 4096; // primitives of all layers in view
 		static constexpr int MaxWaters            = 4096;
+		static constexpr int MaxFogVolumes        = 128; // in view, and as many lights in the fog: a bit each in FogBlock, Fog.hlsli
 
 		AccelerationStructure* TLAS = nullptr;
 
@@ -627,6 +684,7 @@ namespace Columbus
 		TStableSparseArray<GPUSceneMesh> Meshes;
 		TStableSparseArray<GPULight>     Lights;
 		TStableSparseArray<GPUDecal>     Decals;
+		TStableSparseArray<GPUFogVolume> FogVolumes;
 		TStableSparseArray<GPUSceneParticles> Particles;
 
 		// static GI
@@ -654,6 +712,7 @@ namespace Columbus
 		HVolumetricFogSettings VolumetricFog;
 		HWind Wind;
 		float Time = 0; // EngineWorld::GetGlobalTime
+		Vector2 WindTravel; // how far the wind has blown so far, x and z: what drifts goes by it, or it would jump when the wind changes
 
 		Vector4 SunDirection = Vector4(1,1,1,0);
 
@@ -664,6 +723,8 @@ namespace Columbus
 		Buffer* PreviousTransformsBuffer = nullptr; // GPUMatrix3x4 per mesh, as MeshesBuffer
 		Buffer* WatersBuffer = nullptr;
 		Buffer* DecalsBuffers = nullptr;
+		Buffer* FogVolumesBuffer = nullptr; // of the view, see PrepareFog
+		Buffer* FogLightsBuffer = nullptr;  // dense light indices
 		Buffer* SkinMatricesBuffer = nullptr;
 		Buffer* MorphWeightsBuffer = nullptr;
 		Buffer* FoliageVolumesBuffer = nullptr;
@@ -714,6 +775,9 @@ namespace Columbus
 		// Random numbers that every smooth noise of the water is made of, see CreateWaterNoise
 		Texture2*   WaterNoise = nullptr;
 		HGPUTexture WaterNoiseId;
+
+		// Wisps of fog in a tile, see CreateFogNoise
+		Texture2* FogNoise = nullptr;
 
 		HOceanGrid Ocean;
 

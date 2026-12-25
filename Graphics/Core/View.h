@@ -94,29 +94,27 @@ namespace Columbus
 	struct HVolumetricFogSettings
 	{
 		bool EnableVolumetricFog = false;
-		float Density = 0.02f;
-		float HeightFalloff = 0.1f;
-		float HeightOffset = 0.0f;
 
-		float MaxDistance = 200.0f;
-		float Anisotropy = 0.2f;
-		float NoiseScale = 0.03f; // world-space density noise frequency
-		float NoiseAmount = 0.25f; // world-space density noise amplitude
+		// The fog that lies over the level and thins out upwards
+		float   Density       = 0.02f;  // extinction per metre at HeightOffset
+		float   HeightFalloff = 0.1f;   // 1 / metres in which it gets e times thinner
+		float   HeightOffset  = 0.0f;
+		Vector4 Albedo        = Vector4(0.95f, 0.97f, 1.0f, 0.0f);
 
+		// Its shape. The wind (AWind) blows it along
+		float NoiseSize    = 40.0f; // metres across a wisp
+		float NoiseAmount  = 0.25f; // 0 even, 1 with clear gaps
+		float TopVariation = 0.0f;  // metres its top rises and falls by, in swathes four wisps wide
+		float Churn        = 0.3f;  // m/s its wisps move against each other, also without wind
+
+		// How light goes through it and AFogVolumes
+		float Anisotropy     = 0.2f;
 		float ShadowStrength = 1.0f;
-		int FroxelPixelSize = 16;
-		int FroxelSlices = 128;
-		int IntegrationSteps = 32;
-		int SampleFilter = 1; // 0 linear, 1 stochastic, 2 bicubic fast, 3 tricubic
+		float SkyLight       = 1.0f;
+		float Glow           = 0.5f; // how much of the scene behind is blurred, 0 to 1
 
-		int MaxLights = 4;
-		int ShadowSamples = 1;
-		float TemporalBlend = 0.97f;
-		float SkyTransmittance = 0.25f;
-		float ShadowJitter = 1.0f;
-		float FroxelJitter = 1.0f; // temporal froxel sampling jitter (not density noise)
-		float HistoryClip = 0.2f;
-		Vector4 Albedo = Vector4(0.95f, 0.97f, 1.0f, 0.0f);
+		float MaxDistance = 4000.0f; // metres; nearer in rooms makes finer cells
+		float AirHaze     = 1.0f;    // how much air of the sky's model lies in front of far things
 	};
 
 	struct HEffectsSettings

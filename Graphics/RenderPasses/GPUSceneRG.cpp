@@ -533,6 +533,10 @@ namespace Columbus
 			}
 			Compact.VisibleClusters = Graph.Scene->VisibleClustersBuffer->GetDeviceAddress();
 			Compact.GeometryPool = Resources.GetGeometryAddress();
+			if (DeferredContext)
+			{
+				PrepareFog(Graph, View, Compact.VolumetricFog);
+			}
 			Compact.OceanBuffer  = Graph.Scene->Ocean.Traced ? Graph.Scene->Ocean.Vertices->GetDeviceAddress() : 0;
 			Graph.Device->Uploads.UploadBuffer(Graph.Scene->SceneBuffer, 0, &Compact, sizeof(Compact));
 		}

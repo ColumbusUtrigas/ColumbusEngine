@@ -22,6 +22,7 @@ namespace Columbus
 		iVector2 SubImages {};
 		float SubImagesSpeed = 0.0f;
 		float MotionVectorStrength = -1.0f; // < 0 if no motion vectors
+		u32 Additive = 0;
 	};
 
 	struct TransparentMeshParameters
@@ -111,6 +112,8 @@ namespace Columbus
 			ShaderGPUScene Scene;
 			ShaderSampledTexture RefractionPyramid;
 			ShaderStaticSampler RefractionSampler { SamplerDesc::Create<TextureFilter2::Linear, TextureAddressMode::ClampToEdge>() };
+			ShaderSampledTexture Fogged; // see FogOver in Fog.hlsli
+			ShaderSampledTexture Air;
 			ReflectionCaptures::ShaderResources ReflectionCaptures;
 		};
 
@@ -124,6 +127,8 @@ namespace Columbus
 			Binder.Bind(Params.Scene);
 			Binder.Bind(Params.RefractionPyramid, 2, 0);
 			Binder.Bind(Params.RefractionSampler, 2, 1);
+			Binder.Bind(Params.Fogged, 2, 2);
+			Binder.Bind(Params.Air, 2, 3);
 			ReflectionCaptures::BindReflectionCaptureResources(Binder, Params.ReflectionCaptures, 3);
 		}
 
@@ -184,6 +189,9 @@ namespace Columbus
 			ShaderSampledTexture Texture;
 			ShaderSampledTexture MotionVectors;
 			ShaderStaticSampler Sampler { SamplerDesc::Create<TextureFilter2::Linear, TextureAddressMode::ClampToEdge>() };
+			ShaderReadBuffer Scene;
+			ShaderSampledTexture Fogged;
+			ShaderSampledTexture Air;
 			ShaderPushConstants<ParticlesParameters> Constants { {}, ShaderType::Vertex | ShaderType::Pixel };
 		};
 
@@ -193,6 +201,9 @@ namespace Columbus
 			Binder.Bind(Params.Texture, 0, 1);
 			Binder.Bind(Params.MotionVectors, 0, 2);
 			Binder.Bind(Params.Sampler, 0, 3);
+			Binder.Bind(Params.Scene, 0, 4);
+			Binder.Bind(Params.Fogged, 0, 5);
+			Binder.Bind(Params.Air, 0, 6);
 			Binder.Bind(Params.Constants);
 		}
 	};
@@ -291,7 +302,7 @@ namespace Columbus
 		}
 	}
 
-	static void RenderParticles(RenderGraphContext& Context, const RenderView& View)
+	static void RenderParticles(RenderGraphContext& Context, const RenderView& View, const ShaderSampledTexture& Fogged, const ShaderSampledTexture& Air)
 	{
 		for (const auto& ParticleSystem : Context.Scene->Particles)
 		{
@@ -316,6 +327,10 @@ namespace Columbus
 			Params.Particles = ParticleSystem.DataBuffer;
 			Params.Texture = ParticleTexture;
 			Params.MotionVectors = MotionVectorsTexture;
+			Params.Scene  = Context.Scene->SceneBuffer;
+			Params.Fogged = Fogged;
+			Params.Air    = Air;
+			Params.Constants.Value.Additive = ParticleSystem.ParticleInstance->Settings->Blend == EParticleBlendMode::Add ? 1 : 0;
 			Params.Constants.Value.ViewProjection = View.CameraCur.GetViewProjection();
 			Params.Constants.Value.BillboardMatrix = GetParticleBillboardRotation(View, ParticleSystem.ParticleInstance->Settings->Billboard).ToMatrix();
 			Params.Constants.Value.SubImages = iVector2(ParticleSystem.ParticleInstance->Settings->SubUV.Horizontal, ParticleSystem.ParticleInstance->Settings->SubUV.Vertical);
@@ -342,7 +357,9 @@ namespace Columbus
 		PyramidDesc.Format = TextureFormat::RGBA16F;
 		PyramidDesc.Mips   = 1;
 
-		for (u32 Dimension = std::max(PyramidDesc.Width, PyramidDesc.Height); Dimension > 1 && PyramidDesc.Mips < 4; Dimension >>= 1)
+		const bool bGlow   = HasFogGlow(Textures, View);
+		const u32  MaxMips = bGlow ? FogGlowMips : 4; // glass uses 4
+		for (u32 Dimension = std::max(PyramidDesc.Width, PyramidDesc.Height); Dimension > 1 && PyramidDesc.Mips < MaxMips; Dimension >>= 1)
 		{
 			++PyramidDesc.Mips;
 		}
@@ -355,8 +372,12 @@ namespace Columbus
 			const auto Output = Graph.CreateTextureView(Pyramid, { .BaseMip = Mip, .MipCount = 1 });
 			char Name[32];
 			snprintf(Name, sizeof(Name), "Refraction Level %u", Mip);
-			AddRefractionBlurPass(Graph, Source, Output, Name, int(Mip));
+			AddRefractionBlurPass(Graph, Source, Output, Name, std::min(int(Mip), 3));
 			Source = Output;
+		}
+		if (bGlow)
+		{
+			RenderFogGlow(Graph, View, Textures, Pyramid);
 		}
 
 		RenderPassParameters Parameters;
@@ -375,6 +396,16 @@ namespace Columbus
 		TransparencyPassData PassData;
 		PassData.ReflectionCaptures = Context.BakedLighting.ReflectionCaptures;
 		PassData.MeshPassParams.RefractionPyramid = Pyramid;
+		if (Textures.Fogged != -1)
+		{
+			PassData.MeshPassParams.Fogged = Textures.Fogged;
+			PassData.MeshPassParams.Air    = Textures.Air;
+		}
+		else // not read
+		{
+			PassData.MeshPassParams.Fogged = Graph.Scene->FogNoise;
+			PassData.MeshPassParams.Air    = Graph.Scene->FogNoise;
+		}
 		ReflectionCaptures::SetShaderResources(PassData.MeshPassParams.ReflectionCaptures, PassData.ReflectionCaptures, Graph.Scene->BRDF_LUT);
 		Dependencies.Bind<ForwardTransparentShader>(PassData.MeshPassParams);
 
@@ -383,7 +414,7 @@ namespace Columbus
 			RENDER_GRAPH_PROFILE_GPU_SCOPED(GpuCounterTransparency, Context);
 			ReflectionCaptures::SetShaderResources(PassData.MeshPassParams.ReflectionCaptures, PassData.ReflectionCaptures, Context.Scene->BRDF_LUT);
 			RenderTransparentMeshes(Context, View, PassData.MeshPassParams);
-			RenderParticles(Context, View);
+			RenderParticles(Context, View, PassData.MeshPassParams.Fogged, PassData.MeshPassParams.Air);
 		});
 	}
 

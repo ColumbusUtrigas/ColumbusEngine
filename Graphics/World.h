@@ -323,6 +323,41 @@ namespace Columbus
 		iVector2 GetHeightmapSize();
 	};
 
+	// Fog in a box or a ball, on top of the level's or instead of it: mist over a pond, dust in a hall, a cab without
+	// any. It also sets how much of the sky fog in it sees, its own and the level's: a tunnel's none. Only drawn where the level's fog is on (HVolumetricFogSettings)
+	struct AFogVolume : public AVolume
+	{
+		CREFLECT_BODY_STRUCT_VIRTUAL(AFogVolume);
+		using Super = AVolume;
+
+		EFogVolumeShape Shape = EFogVolumeShape::Box;
+
+		float   Density       = 0.05f; // extinction per metre
+		Vector3 Colour        = Vector3(0.95f, 0.97f, 1.0f);
+		float   Softness      = 0.5f;
+		float   HeightFalloff = 0.0f;
+		float   ReplaceOther  = 0.0f;
+		int     Priority      = 0;
+
+		float   SkyLight      = 1.0f; // times the level's
+		float   Ambient       = 0.0f; // light from all around, added
+		Vector3 AmbientColour = Vector3(1.0f, 1.0f, 1.0f);
+
+		float NoiseAmount = 0.6f;
+		float NoiseSize   = 4.0f;
+		float Churn       = 0.2f;
+		float WindAmount  = 0.3f;
+
+		HStableFogVolumeId FogVolumeHandle;
+
+	public:
+		AFogVolume();
+
+		virtual void OnCreate() override;
+		virtual void OnDestroy() override;
+		virtual void OnUpdateRenderState() override;
+	};
+
 	struct ALight : public AThing
 	{
 		CREFLECT_BODY_STRUCT_VIRTUAL(ALight);
@@ -978,6 +1013,8 @@ CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AIrradianceVolume, Columbu
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AReflectionCaptureBox, Columbus::AVolume, 1, "703A6FA3-BB8C-4EAE-A6F9-A6F20C3B445F");
 CREFLECT_DECLARE_STRUCT(Columbus::HFoliageLayer, 1, "DE76C513-1BB2-4051-A48A-8D3656896BB9");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AFoliageVolume, Columbus::AVolume, 1, "5CE3209A-3478-4D46-8671-052A81AB85A1");
+CREFLECT_DECLARE_ENUM(Columbus::EFogVolumeShape, "2E8C41B7-6D0A-4F93-B1C5-90F7A3D2684E");
+CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::AFogVolume, Columbus::AVolume, 1, "8D5B7F12-3A9E-4C60-A7D4-1BE96C08F235");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ALight, Columbus::AThing, 1, "51A293E0-F98F-47E0-948F-A1D839611B6F");
 CREFLECT_DECLARE_STRUCT(Columbus::HDecalLayers, 1, "C3E1A7B9-2F64-4D0E-8B5A-71D9E6F0A2C4");
 CREFLECT_DECLARE_STRUCT_WITH_PARENT_VIRTUAL(Columbus::ADecal, Columbus::AThing, 2, "A809BEA6-6318-4C85-95EE-34414AB36EBB");

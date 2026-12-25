@@ -70,6 +70,7 @@ namespace Columbus::Editor
 		bool Hidden = false;
 		bool NoArrayResize = false;
 		bool CommitOnEnter = false;
+		bool Logarithmic   = false; // a slider with room for small values, to five decimals
 		bool HasSliderLimits = false;
 		float SliderMin = 0.0f;
 		float SliderMax = 0.0f;
@@ -160,6 +161,7 @@ namespace Columbus::Editor
 		Result.Hidden = strstr(Meta, "Hidden") != nullptr;
 		Result.NoArrayResize = strstr(Meta, "NoArrayResize") != nullptr;
 		Result.CommitOnEnter = strstr(Meta, "EnterCommits") != nullptr;
+		Result.Logarithmic   = strstr(Meta, "Logarithmic") != nullptr;
 		Result.IsPicker = strstr(Meta, "Picker") != nullptr;
 		Result.IsColor = strstr(Meta, "Colour") != nullptr && strstr(Meta, "ColourChannels") == nullptr;
 		Result.IsHDR = strstr(Meta, "HDR") != nullptr;
@@ -2271,7 +2273,8 @@ namespace Columbus::Editor
 		{
 			PropertyLabel(GetDisplayName(Field.Name), Metadata.Tooltip.empty() ? nullptr : Metadata.Tooltip.c_str());
 			float* Value = (float*)FieldData;
-			const std::string Format = Metadata.Units.empty() ? std::string("%.3f") : "%.3f " + Metadata.Units;
+			// ImGui rounds what it edits to the decimals it shows
+			const std::string Format = std::string(Metadata.Logarithmic ? "%.5f" : "%.3f") + (Metadata.Units.empty() ? "" : " " + Metadata.Units);
 			if (Metadata.NoEdit)
 			{
 				ImGui::Text(Format.c_str(), *Value);
@@ -2288,7 +2291,7 @@ namespace Columbus::Editor
 
 			bool bChanged;
 			if (Metadata.HasSliderLimits)
-				bChanged = ImGui::SliderFloat("##value", Value, Metadata.SliderMin, Metadata.SliderMax, Format.c_str());
+				bChanged = ImGui::SliderFloat("##value", Value, Metadata.SliderMin, Metadata.SliderMax, Format.c_str(), Metadata.Logarithmic ? ImGuiSliderFlags_Logarithmic : ImGuiSliderFlags_None);
 			else if (Metadata.HasMin || Metadata.HasMax)
 				bChanged = ImGui::DragFloat("##value", Value, 0.01f, Metadata.HasMin ? Metadata.Min : -FLT_MAX, Metadata.HasMax ? Metadata.Max : FLT_MAX, Format.c_str(), ImGuiSliderFlags_AlwaysClamp);
 			else

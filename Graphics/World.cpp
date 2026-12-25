@@ -1886,7 +1886,10 @@ namespace Columbus
 		GlobalTime += DeltaTime;
 		FrameDeltaTime = DeltaTime;
 		if (SceneGPU)
+		{
 			SceneGPU->Time = GlobalTime;
+			SceneGPU->WindTravel += SceneGPU->Wind.Direction * (SceneGPU->Wind.Speed * DeltaTime);
+		}
 
 		for (size_t i = 0; i < AllThings.Size(); i++)
 		{
@@ -3009,6 +3012,49 @@ namespace Columbus
 		return Direction.Length() > 0.001f ? Direction.Normalized() : Vector3(1, 0, 0);
 	}
 
+	AFogVolume::AFogVolume()
+	{
+		DebugColour = Vector4(0.75f, 0.8f, 0.9f, 0.12f);
+	}
+
+	void AFogVolume::OnCreate()
+	{
+		Super::OnCreate();
+		FogVolumeHandle = World->SceneGPU->FogVolumes.Add(GPUFogVolume{});
+	}
+
+	void AFogVolume::OnDestroy()
+	{
+		World->SceneGPU->FogVolumes.Remove(FogVolumeHandle);
+		Super::OnDestroy();
+	}
+
+	void AFogVolume::OnUpdateRenderState()
+	{
+		Super::OnUpdateRenderState();
+		GPUFogVolume* Volume = World->SceneGPU->FogVolumes.Get(FogVolumeHandle);
+		if (Volume == nullptr)
+			return;
+
+		Volume->Compact = GPUFogVolumeCompact{
+			.WorldToLocal  = TransGlobal.GetMatrix().GetInverted(),
+			.Albedo        = Colour,
+			.Density       = Math::Max(Density, 0.0f),
+			.Softness      = Math::Clamp(Softness, 0.0f, 1.0f),
+			.NoiseAmount   = Math::Clamp(NoiseAmount, 0.0f, 1.0f),
+			.NoiseSize     = Math::Max(NoiseSize, 0.05f),
+			.WindAmount    = WindAmount,
+			.Churn         = Math::Max(Churn, 0.0f),
+			.Replace       = Math::Clamp(ReplaceOther, 0.0f, 1.0f),
+			.Shape         = (u32)Shape,
+			.HeightFalloff = Math::Max(HeightFalloff, 0.0f),
+			.Ambient       = AmbientColour * Math::Max(Ambient, 0.0f),
+			.SkyLight      = Math::Max(SkyLight, 0.0f),
+		};
+		Volume->WorldBounds = Box(Vector3(-0.5f), Vector3(0.5f)).CalcTransformedBox(TransGlobal.GetMatrix());
+		Volume->Priority    = Priority;
+	}
+
 	void AWind::OnUpdateRenderState()
 	{
 		Super::OnUpdateRenderState();
@@ -3739,6 +3785,30 @@ CREFLECT_STRUCT_BEGIN(AWind, "")
 	CREFLECT_STRUCT_FIELD(float, Speed, "Min(0) SliderMin(0.0) SliderMax(20.0) Units(m/s) Tooltip(2 a light breeze, 5 gentle, 10 fresh, 20 a gale)")
 	CREFLECT_STRUCT_FIELD(float, Gusts, "SliderMin(0.0) SliderMax(1.0) Tooltip(How far gusts take the speed up and down)")
 	CREFLECT_STRUCT_FIELD(float, Swell, "Min(0) SliderMin(0.0) SliderMax(4.0) Units(m) Tooltip(Height of the long waves from far away, only on open sea: water with an OpenDistance over 20 km)")
+CREFLECT_STRUCT_END()
+
+CREFLECT_ENUM_BEGIN(EFogVolumeShape, "")
+	CREFLECT_ENUM_FIELD(EFogVolumeShape::Box,    0)
+	CREFLECT_ENUM_FIELD(EFogVolumeShape::Sphere, 1)
+CREFLECT_ENUM_END()
+
+CREFLECT_DEFINE_VIRTUAL(AFogVolume);
+CREFLECT_STRUCT_BEGIN(AFogVolume, "")
+	CREFLECT_STRUCT_DEFINE_INSTANTIATE()
+	CREFLECT_STRUCT_FIELD(EFogVolumeShape, Shape, "")
+	CREFLECT_STRUCT_FIELD(float,   Density,       "Min(0) SliderMin(0.0) SliderMax(1.0) Logarithmic Units(1/m) Tooltip(Light lost per metre: 0.02 mist, 0.1 thick, 0.5 a cloud. The level's fog has to be on, its own Density may be 0)")
+	CREFLECT_STRUCT_FIELD(Vector3, Colour,        "Colour")
+	CREFLECT_STRUCT_FIELD(float,   Softness,      "SliderMin(0.0) SliderMax(1.0) Tooltip(How far from its edge it fades: 1 from the middle)")
+	CREFLECT_STRUCT_FIELD(float,   HeightFalloff, "Min(0) SliderMin(0.0) SliderMax(8.0) Tooltip(Thinner towards its top: e to the power of this)")
+	CREFLECT_STRUCT_FIELD(float,   ReplaceOther,  "SliderMin(0.0) SliderMax(1.0) Tooltip(1: only this fog is in it, none with Density 0, for rooms and cabs. 0: added to what is there)")
+	CREFLECT_STRUCT_FIELD(int,     Priority,      "Tooltip(Later ones replace earlier ones)")
+	CREFLECT_STRUCT_FIELD(float,   SkyLight,      "Min(0) SliderMin(0.0) SliderMax(1.0) Tooltip(How much of the sky all fog in it sees, times the level's: 0 in a tunnel or a room. Let boxes along a bend overlap)")
+	CREFLECT_STRUCT_FIELD(float,   Ambient,       "Min(0) SliderMin(0.0) SliderMax(2.0) Logarithmic Tooltip(Light from all around that all fog in it gets: the glow of a lit tunnel or a city at night)")
+	CREFLECT_STRUCT_FIELD(Vector3, AmbientColour, "Colour")
+	CREFLECT_STRUCT_FIELD(float,   NoiseAmount,   "SliderMin(0.0) SliderMax(1.0) Tooltip(0 even, 1 with clear gaps)")
+	CREFLECT_STRUCT_FIELD(float,   NoiseSize,     "Min(0.05) SliderMin(0.2) SliderMax(50.0) Units(m) Tooltip(Across a wisp)")
+	CREFLECT_STRUCT_FIELD(float,   Churn,         "Min(0) SliderMin(0.0) SliderMax(3.0) Units(m/s) Tooltip(Wisps move against each other, also without wind)")
+	CREFLECT_STRUCT_FIELD(float,   WindAmount,    "SliderMin(0.0) SliderMax(1.0) Tooltip(How much of the wind blows its wisps along)")
 CREFLECT_STRUCT_END()
 
 CREFLECT_DEFINE_VIRTUAL(ALevelThing);

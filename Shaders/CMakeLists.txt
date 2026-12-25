@@ -9,6 +9,8 @@ set_source_files_properties(
 set_source_files_properties(
     RayTracedReflections/RayTraceReflections.hlsl
     RayTracedGlobalIllumination/RayTracedGI.hlsl
+    VolumetricFog/FogAirSun.hlsl
+    VolumetricFog/FogSky.hlsl
     PROPERTIES NATIVE_16BIT_TYPES_CONDITION USE_SHARC
 )
 group_files_by_directory(SRCS ${SHADER_SOURCES})
@@ -80,8 +82,11 @@ compile_shader_hlsl_permutation_ranges(RefractionBlur.hlsl main:cs SHADER_BINARI
 compile_shader_hlsl(Particles.hlsl Vertex:vs,Pixel:ps SHADER_BINARIES)
 compile_shader_hlsl(Sky.hlsl Vertex:vs,Pixel:ps SHADER_BINARIES)
 compile_shader_hlsl(SkyLut.hlsl main:cs SHADER_BINARIES)
-compile_shader_hlsl(VolumetricFog/Inject.hlsl RayGen:rgen,Miss:rmiss,ClosestHit:rchit SHADER_BINARIES)
-compile_shader_hlsl(VolumetricFog/Composite.hlsl main:cs SHADER_BINARIES)
+compile_shader_hlsl_permutation_ranges(VolumetricFog/FogGrid.hlsl main:cs SHADER_BINARIES FOG_PASS 0 5)
+compile_shader_hlsl(VolumetricFog/FogAirSun.hlsl RayGen:rgen,Miss:rmiss,ClosestHit:rchit SHADER_BINARIES)
+compile_shader_hlsl(VolumetricFog/FogLight.hlsl RayGen:rgen,Miss:rmiss,ClosestHit:rchit SHADER_BINARIES)
+compile_shader_hlsl_permutation_ranges(VolumetricFog/FogSky.hlsl RayGen:rgen,Miss:rmiss,ClosestHit:rchit SHADER_BINARIES USE_SHARC 0 1)
+compile_shader_hlsl_permutation_ranges(VolumetricFog/FogApply.hlsl Vertex:vs,Pixel:ps SHADER_BINARIES GLOW 0 1)
 compile_shader_hlsl(TAA.hlsl main:cs SHADER_BINARIES)
 compile_shader_hlsl(Debug.hlsl Vertex:vs,Pixel:ps SHADER_BINARIES)
 compile_shader_hlsl(UI.hlsl Vertex:vs,Pixel:ps SHADER_BINARIES)

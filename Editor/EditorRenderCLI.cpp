@@ -456,7 +456,7 @@ namespace
 			return CLI::Invalid("Invalid effects sampling or physical dimensions.");
 		}
 		const auto& F = E.VolumetricFog;
-		if (F.FroxelPixelSize < 1 || F.FroxelPixelSize > 128 || F.FroxelSlices < 1 || F.FroxelSlices > 512 || F.IntegrationSteps < 1 || F.IntegrationSteps > 512 || F.ShadowSamples < 1 || F.ShadowSamples > 64 || F.MaxLights < 0 || F.MaxLights > 128 || F.SampleFilter < 0 || F.SampleFilter > 3 || F.MaxDistance <= 0 || F.TemporalBlend < 0 || F.TemporalBlend > 1 || F.Anisotropy <= -1 || F.Anisotropy >= 1 || F.Density < 0)
+		if (F.MaxDistance <= 0 || F.Anisotropy <= -1 || F.Anisotropy >= 1 || F.Density < 0 || F.HeightFalloff < 0 || F.NoiseSize <= 0 || F.AirHaze < 0)
 		{
 			return CLI::Invalid("Invalid volumetric fog settings.");
 		}

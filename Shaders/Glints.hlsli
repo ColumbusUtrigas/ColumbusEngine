@@ -7,7 +7,8 @@
 // The archive carries no licence file; check with the authors before shipping.
 //
 // Engine changes: wrapped in a namespace, the shader globals became arguments (density,
-// microfacet roughness) or constants below, array indices cast to int, float result.
+// microfacet roughness) or constants below, array indices cast to int, float result, the footprint's
+// ellipse and the binomial's numbers stay finite for any footprint.
 // SampleGlints2023NDF replaces D(h) in the light loop; BaseSpecularDistribution in BRDF.hlsli
 // calls it. The includer declares GlintNoiseMap: GLINT_NOISE_MAP_SIZE^2 packed uniform and
 // gaussian random numbers, see CreateGlintNoiseMap in GPUScene.cpp.
@@ -23,6 +24,7 @@ static const float RAD2DEG    = 57.2957795131;
 
 static const int   GLINT_NOISE_MAP_SIZE        = 512;
 static const float GLINT_SCREEN_SPACE_SCALE    = 1.5; // smallest glint in pixels; the authors' recommendation
+static const float GLINT_MAX_STRETCH           = 512;  // of a pixel's footprint: its long axis over its short one
 static const float GLINT_DENSITY_RANDOMIZATION = 2.0; // spread of flake density across the surface
 
 //=======================================================================================
@@ -104,33 +106,25 @@ float HashWithoutSine13(float3 p3)
 	return frac((p3.x + p3.y) * p3.z);
 }
 
-float2x2 Inverse(float2x2 A)
+// The ellipse of a pixel's footprint on the texture: the way of its long axis and the length of both
+void GetGradientEllipse(float2 duvdx, float2 duvdy, out float2 majorDirection, out float majorLength, out float minorLength)
 {
-	return float2x2(A[1][1], -A[0][1], -A[1][0], A[0][0]) / determinant(A);
-}
+	// Eigenvalues of J^T * J, without the difference of large numbers: that went below 0 where the texture is
+	// stretched a thousand times, and the pixel was lost
+	const float a = duvdx.x * duvdx.x + duvdy.x * duvdy.x;
+	const float b = duvdx.x * duvdx.y + duvdy.x * duvdy.y;
+	const float d = duvdx.y * duvdx.y + duvdy.y * duvdy.y;
 
-void GetGradientEllipse(float2 duvdx, float2 duvdy, out float2 ellipseMajor, out float2 ellipseMinor)
-{
-	float2x2 J = float2x2(duvdx, duvdy);
-	J = Inverse(J);
-	J = mul(J, transpose(J));
+	const float Half  = (a - d) * 0.5;
+	const float Root  = sqrt(Half * Half + b * b);
+	const float Major = (a + d) * 0.5 + Root;
 
-	float a = J[0][0];
-	float b = J[0][1];
-	float c = J[1][0];
-	float d = J[1][1];
+	majorLength = max(sqrt(Major), 1e-12);
+	minorLength = max(abs(duvdx.x * duvdy.y - duvdx.y * duvdy.x) / majorLength, majorLength / GLINT_MAX_STRETCH);
 
-	float T = a + d;
-	float D = a * d - b * c;
-	float L1 = T / 2.0 - pow(T * T / 3.99999 - D, 0.5);
-	float L2 = T / 2.0 + pow(T * T / 3.99999 - D, 0.5);
-
-	float2 A0 = float2(L1 - d, c);
-	float2 A1 = float2(L2 - d, c);
-	float r0 = 1.0 / sqrt(L1);
-	float r1 = 1.0 / sqrt(L2);
-	ellipseMajor = normalize(A0) * r0;
-	ellipseMinor = normalize(A1) * r1;
+	// Of its two forms the one that doesn't vanish; it points to -x
+	const float2 Axis = Half >= 0 ? float2(-Half - Root, -b) : float2(-abs(b), (b < 0 ? 1 : -1) * (Root - Half));
+	majorDirection = Root > 0 ? normalize(Axis) : float2(-1, 0);
 }
 
 float2 VectorToSlope(float3 v)
@@ -313,10 +307,10 @@ float SampleGlintGridSimplex(float2 uv, uint gridSeed, float2 slope, float footp
 	float3 microfacetCountBlended = microfacetCount * gridWeight;
 
 	// Compute binomial properties
-	float hitProba = MicrofacetRoughness * targetNDF; // probability of hitting desired half vector in NDF distribution
+	float hitProba = min(MicrofacetRoughness * targetNDF, 0.9999); // probability of hitting desired half vector in NDF distribution
 	float3 footprintOneHitProba = (1.0 - pow(1.0 - hitProba.rrr, microfacetCountBlended)); // probability of hitting at least one microfacet in footprint
 	float3 footprintMean = (microfacetCountBlended - 1.0) * hitProba.rrr; // Expected value of number of hits in the footprint given already one hit
-	float3 footprintSTD = sqrt((microfacetCountBlended - 1.0) * hitProba.rrr * (1.0 - hitProba.rrr)); // Standard deviation of number of hits in the footprint given already one hit
+	float3 footprintSTD = sqrt(max(microfacetCountBlended - 1.0, 0.0) * hitProba.rrr * (1.0 - hitProba.rrr)); // Standard deviation of number of hits in the footprint given already one hit
 	float3 binomialSmoothWidth = 0.1 * clamp(footprintOneHitProba * 10, 0.0, 1.0) * clamp((1.0 - footprintOneHitProba) * 10, 0.0, 1.0);
 
 	// Generate numbers of reflecting microfacets
@@ -431,18 +425,19 @@ void GetAnisoCorrectingGridTetrahedron(bool centerSpecialCase, inout float theta
 float SampleGlints2023NDF(float3 localHalfVector, float targetNDF, float maxNDF, float2 uv, float2 duvdx, float2 duvdy, float LogMicrofacetDensity, float MicrofacetRoughness)
 {
 	// ACCURATE PIXEL FOOTPRINT ELLIPSE
-	float2 ellipseMajor, ellipseMinor;
-	GetGradientEllipse(duvdx, duvdy, ellipseMajor, ellipseMinor);
-	float ellipseRatio = length(ellipseMajor) / length(ellipseMinor);
+	float2 majorDirection;
+	float majorLength, minorLength;
+	GetGradientEllipse(duvdx, duvdy, majorDirection, majorLength, minorLength);
+	float ellipseRatio = majorLength / minorLength;
 
 	// SHARED GLINT NDF VALUES
 	float halfScreenSpaceScaler = GLINT_SCREEN_SPACE_SCALE * 0.5;
-	float footprintArea = length(ellipseMajor) * halfScreenSpaceScaler * length(ellipseMinor) * halfScreenSpaceScaler * 4.0;
+	float footprintArea = majorLength * halfScreenSpaceScaler * minorLength * halfScreenSpaceScaler * 4.0;
 	float2 slope = localHalfVector.xy; // Orthogrtaphic slope projected grid
 	float rescaledTargetNDF = targetNDF / maxNDF;
 
 	// MANUAL LOD COMPENSATION
-	float lod = log2(length(ellipseMinor) * halfScreenSpaceScaler);
+	float lod = log2(minorLength * halfScreenSpaceScaler);
 	float lod0 = (int)lod; //lod >= 0.0 ? (int)(lod) : (int)(lod - 1.0);
 	float lod1 = lod0 + 1;
 	float divLod0 = pow(2.0, lod0);
@@ -458,7 +453,7 @@ float SampleGlints2023NDF(float3 localHalfVector, float targetNDF, float maxNDF,
 
 	// MANUAL ANISOTROPY ROTATION COMPENSATION
 	float2 v1 = float2(0.0, 1.0);
-	float2 v2 = normalize(ellipseMajor);
+	float2 v2 = majorDirection;
 	float theta = atan2(v1.x * v2.y - v1.y * v2.x, v1.x * v2.x + v1.y * v2.y) * RAD2DEG;
 	float thetaGrid = 90.0 / max(ratio0, 2.0);
 	float thetaBin = (int)(theta / thetaGrid) * thetaGrid;

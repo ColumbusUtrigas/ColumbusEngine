@@ -1,3 +1,7 @@
+#define GPU_SCENE_NO_BINDINGS
+#include "GPUScene.hlsli"
+#include "VolumetricFog/Fog.hlsli"
+
 [[vk::push_constant]]
 struct _Params
 {
@@ -6,6 +10,7 @@ struct _Params
     int2 SubImages;
     float SubImagesSpeed;
     float MotionVectorStrength; // < 0 if no motion vectors
+    uint Additive;
 } Params;
 
 struct GPUParticleCompact
@@ -19,6 +24,9 @@ struct GPUParticleCompact
 [[vk::binding(1, 0)]] Texture2D<float4> Texture                      : register(t1);
 [[vk::binding(2, 0)]] Texture2D<float4> MotionVectors                : register(t2);
 [[vk::binding(3, 0)]] SamplerState Sampler                           : register(s3);
+[[vk::binding(4, 0)]] StructuredBuffer<GPUSceneStruct> SceneBuffer;
+[[vk::binding(5, 0)]] Texture3D<float4> Fogged;
+[[vk::binding(6, 0)]] Texture3D<float4> Air;
 
 struct VS_TO_PS
 {
@@ -26,6 +34,7 @@ struct VS_TO_PS
 	float4 Colour : COLOR;
 	float2 UV     : TEXCOORD0;
     float  Age    : TEXCOORD1;
+    float3 World  : TEXCOORD2;
 };
 
 static const float2 Coord[6] =
@@ -99,7 +108,9 @@ VS_TO_PS Vertex(uint VertexID : SV_VertexID)
 	float4 VertexPosition = float4(float3(Coord[VertexIndex], 0) * Particle.Size_Age.xyz, 1);
     float4 WorldPosition = float4(Particle.Position_Rotation.xyz, 0);
 	
-    Out.Pos = mul(Params.ViewProjection, mul(mul(VertexPosition, Rotation), Params.BillboardMatrix) + WorldPosition) * float4(1, -1, 1, 1);
+    const float4 World = mul(mul(VertexPosition, Rotation), Params.BillboardMatrix) + WorldPosition;
+    Out.Pos   = mul(Params.ViewProjection, World) * float4(1, -1, 1, 1);
+    Out.World = World.xyz;
 	Out.UV = UV[VertexIndex];
 	Out.Colour = Particle.Colour;
     Out.Age = Particle.Size_Age.w;
@@ -107,7 +118,7 @@ VS_TO_PS Vertex(uint VertexID : SV_VertexID)
 	return Out;
 }
 
-float4 Pixel(VS_TO_PS In) : SV_TARGET
+float4 SampleParticle(VS_TO_PS In)
 {	
     float fFrame = frac(In.Age * Params.SubImagesSpeed) * Params.SubImages.x * Params.SubImages.y;
     uint frameA = (uint) floor(fFrame);
@@ -134,4 +145,17 @@ float4 Pixel(VS_TO_PS In) : SV_TARGET
 		// simpler path without motion vectors
         return In.Colour * Texture.Sample(Sampler, SubUV(In.UV, frameA, Params.SubImages));
     }
+}
+
+float4 Pixel(VS_TO_PS In) : SV_TARGET
+{
+    float4 Colour = SampleParticle(In);
+
+    // The fog in front of it. What is added to the scene has only its own light to lose
+    [branch] if (SceneBuffer[0].VolumetricFog.Enabled != 0)
+    {
+        const float4 Over = FogOver(Fogged, Air, Sampler, SceneBuffer[0].VolumetricFog, In.Pos.xy / float2(SceneBuffer[0].RenderSize), distance(In.World, SceneBuffer[0].CameraCur.CameraPosition.xyz));
+        Colour.rgb = Colour.rgb * Over.a + (Params.Additive != 0 ? 0 : Over.rgb);
+    }
+    return Colour;
 }

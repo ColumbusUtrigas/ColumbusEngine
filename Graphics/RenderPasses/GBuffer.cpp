@@ -1069,7 +1069,7 @@ namespace Columbus
 		RenderDeferredSky(Graph, View, Textures, DeferredContext, Textures.FinalBeforeTonemap);
 		RenderWater(Graph, View, Textures, DeferredContext);
 		KeepSceneForReflections(Graph, Textures, ReflectionSource);
-		Textures.FinalBeforeTonemap = RenderVolumetricFog(Graph, View, Textures, Textures.FinalBeforeTonemap);
+		RenderVolumetricFog(Graph, View, Textures);
 		RenderDeferredTransparency(Graph, View, Textures, DeferredContext);
 
 		// TODO: find a way to apply DoF after TAA

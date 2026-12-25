@@ -51,27 +51,20 @@ namespace Columbus
 		BLEND_SCALAR(ColourCorrection.Tint);
 
 		// Volumetric Fog
+		BLEND_IF_ENABLED_VECTOR(VolumetricFog.EnableVolumetricFog, VolumetricFog.Albedo);
 		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.Density);
 		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.HeightFalloff);
 		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.HeightOffset);
-		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.MaxDistance);
-		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.Anisotropy);
-		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.NoiseScale);
+		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.NoiseSize);
 		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.NoiseAmount);
+		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.TopVariation);
+		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.Churn);
+		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.Anisotropy);
 		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.ShadowStrength);
-		BLEND_IF_ENABLED_VECTOR(VolumetricFog.EnableVolumetricFog, VolumetricFog.Albedo);
-		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.TemporalBlend);
-		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.SkyTransmittance);
-		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.ShadowJitter);
-		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.FroxelJitter);
-		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.HistoryClip);
-
-		VolumetricFog.FroxelPixelSize = Math::Max(VolumetricFog.FroxelPixelSize, Other.VolumetricFog.FroxelPixelSize);
-		VolumetricFog.FroxelSlices = Math::Max(VolumetricFog.FroxelSlices, Other.VolumetricFog.FroxelSlices);
-		VolumetricFog.IntegrationSteps = Math::Max(VolumetricFog.IntegrationSteps, Other.VolumetricFog.IntegrationSteps);
-		VolumetricFog.SampleFilter = Math::Max(VolumetricFog.SampleFilter, Other.VolumetricFog.SampleFilter);
-		VolumetricFog.MaxLights = Math::Max(VolumetricFog.MaxLights, Other.VolumetricFog.MaxLights);
-		VolumetricFog.ShadowSamples = Math::Max(VolumetricFog.ShadowSamples, Other.VolumetricFog.ShadowSamples);
+		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.SkyLight);
+		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.Glow);
+		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.MaxDistance);
+		BLEND_IF_ENABLED(VolumetricFog.EnableVolumetricFog, VolumetricFog.AirHaze);
 
 		// Depth of Field
 		BLEND_IF_ENABLED(DepthOfField.EnableDoF, DepthOfField.FStop);
@@ -164,26 +157,24 @@ CREFLECT_STRUCT_END()
 
 CREFLECT_STRUCT_BEGIN(HVolumetricFogSettings)
 	CREFLECT_STRUCT_FIELD(bool, EnableVolumetricFog, "")
-	CREFLECT_STRUCT_FIELD(float, Density, "")
-	CREFLECT_STRUCT_FIELD(float, HeightFalloff, "")
-	CREFLECT_STRUCT_FIELD(float, HeightOffset, "")
-	CREFLECT_STRUCT_FIELD(float, MaxDistance, "")
-	CREFLECT_STRUCT_FIELD(float, Anisotropy, "")
-	CREFLECT_STRUCT_FIELD(float, NoiseScale, "")
-	CREFLECT_STRUCT_FIELD(float, NoiseAmount, "")
-	CREFLECT_STRUCT_FIELD(float, ShadowStrength, "")
-	CREFLECT_STRUCT_FIELD(int, FroxelPixelSize, "")
-	CREFLECT_STRUCT_FIELD(int, FroxelSlices, "")
-	CREFLECT_STRUCT_FIELD(int, IntegrationSteps, "")
-	CREFLECT_STRUCT_FIELD(int, SampleFilter, "")
-	CREFLECT_STRUCT_FIELD(int, MaxLights, "")
-	CREFLECT_STRUCT_FIELD(int, ShadowSamples, "")
-	CREFLECT_STRUCT_FIELD(float, TemporalBlend, "")
-	CREFLECT_STRUCT_FIELD(float, SkyTransmittance, "")
-	CREFLECT_STRUCT_FIELD(float, ShadowJitter, "")
-	CREFLECT_STRUCT_FIELD(float, FroxelJitter, "")
-	CREFLECT_STRUCT_FIELD(float, HistoryClip, "")
-	CREFLECT_STRUCT_FIELD(Vector4, Albedo, "Colour,HDR")
+
+	CREFLECT_STRUCT_FIELD(float,   Density,       "Min(0) SliderMin(0.0) SliderMax(0.1) Logarithmic Units(1/m) Tooltip(Light lost per metre at Height Offset: 0.0005 haze, 0.005 mist, 0.05 thick fog)")
+	CREFLECT_STRUCT_FIELD(float,   HeightFalloff, "Min(0) SliderMin(0.0) SliderMax(0.5) Logarithmic Tooltip(How fast it thins out upwards: 0.1 is e times thinner every 10 m)")
+	CREFLECT_STRUCT_FIELD(float,   HeightOffset,  "Units(m) Tooltip(The height where it has its Density)")
+	CREFLECT_STRUCT_FIELD(Vector4, Albedo,        "Colour,HDR")
+
+	CREFLECT_STRUCT_FIELD(float, NoiseSize,    "Min(0.1) SliderMin(1.0) SliderMax(200.0) Units(m) Tooltip(Across a wisp)")
+	CREFLECT_STRUCT_FIELD(float, NoiseAmount,  "SliderMin(0.0) SliderMax(1.0) Tooltip(0 even, 1 with clear gaps)")
+	CREFLECT_STRUCT_FIELD(float, TopVariation, "Min(0) SliderMin(0.0) SliderMax(50.0) Units(m) Tooltip(How far its top rises and falls, in swathes four wisps wide)")
+	CREFLECT_STRUCT_FIELD(float, Churn,        "Min(0) SliderMin(0.0) SliderMax(3.0) Units(m/s) Tooltip(Wisps move against each other, also without wind)")
+
+	CREFLECT_STRUCT_FIELD(float, Anisotropy,     "SliderMin(-0.9) SliderMax(0.9) Tooltip(Higher: brighter towards a light, darker away from it)")
+	CREFLECT_STRUCT_FIELD(float, ShadowStrength, "SliderMin(0.0) SliderMax(1.0)")
+	CREFLECT_STRUCT_FIELD(float, SkyLight,       "Min(0) SliderMin(0.0) SliderMax(2.0) Tooltip(How much of the sky the fog sees: 1 open land, 0.7 valleys and forest, 0.5 narrow streets, 0 indoors. AFogVolumes change it where they are)")
+	CREFLECT_STRUCT_FIELD(float, Glow,           "SliderMin(0.0) SliderMax(1.0) Tooltip(How much of what is behind fog is blurred: light that is scattered on its way)")
+
+	CREFLECT_STRUCT_FIELD(float, MaxDistance, "Min(1.0) SliderMin(20.0) SliderMax(8000.0) Units(m) Tooltip(Where the fog ends. Shorter makes finer cells: 100 for closed rooms)")
+	CREFLECT_STRUCT_FIELD(float, AirHaze,     "Min(0) SliderMin(0.0) SliderMax(5.0) Tooltip(The air that makes far mountains blue: 1 as in the sky, 0 none)")
 CREFLECT_STRUCT_END()
 
 CREFLECT_STRUCT_BEGIN(HEffectsSettings)
